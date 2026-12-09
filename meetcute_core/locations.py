@@ -27,7 +27,7 @@ _HOUSE = "House upgrades change the layout. Check the tile in the intended save.
 _ISLAND = "Ginger Island access and routes depend on save progress. Check this stop and its connecting route in-game."
 _PROGRESS = "Access depends on save progress. Check this location and its connecting route in-game."
 
-# Human-readable labels are kept separate from the exact, case-sensitive IDs.
+
 VANILLA_LOCATIONS = tuple(sorted((
     Location("AdventureGuild", "Adventurer's Guild", _PROGRESS),
     Location("JoshHouse", "Alex, Evelyn & George's house"),

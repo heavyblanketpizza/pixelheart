@@ -60,7 +60,7 @@ def _read_png(path):
                 if getattr(image, "n_frames", 1) != 1 or getattr(image, "is_animated", False):
                     raise ArtworkValidationError("Use a static PNG sheet, not an animated PNG.")
                 image.verify()
-            # Container verification alone does not decode every pixel.
+
             with Image.open(io.BytesIO(payload)) as image:
                 image.load()
                 decoded = image.copy()
@@ -126,8 +126,8 @@ def _save_copy(destination, payload):
         with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".meetcute-", suffix=".png", delete=False) as output:
             temporary = Path(output.name)
             output.write(payload)
-        # Replace only after encoding succeeds, so an existing prepared copy
-        # survives validation, encoding, or write failures.
+
+
         os.replace(temporary, destination)
     except OSError as exc:
         raise ArtworkValidationError(f"The prepared PNG could not be saved. Choose a writable destination: {exc}") from exc
@@ -177,8 +177,8 @@ def prepare_artwork(
         if any(dimension % pixelate for dimension in frame_size):
             raise ArtworkValidationError("Choose a pixelation factor that divides both frame dimensions evenly.")
         if image.size != size or pixelate != 1:
-            # Every frame boundary is aligned with the scaling grid. NEAREST
-            # does not sample adjacent frames or introduce blended edge pixels.
+
+
             prepared = image.resize(size, Image.Resampling.NEAREST)
             try:
                 if pixelate != 1:

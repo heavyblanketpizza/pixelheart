@@ -33,8 +33,8 @@ TILE_SIZE = 16
 def default_wiki_cache_dir() -> Path:
     """Use a stable per-user cache independent of the working project."""
     root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericCacheLocation)
-    # GenericCacheLocation is available on supported platforms; the fallback
-    # remains outside the current directory if the platform cannot provide it.
+
+
     base = Path(root) if root else Path.home() / ".cache"
     current, previous = base / "MEETC#TE" / "wiki-items", base / "Pixelheart" / "wiki-items"
     return previous if previous.is_dir() and not current.exists() else current
@@ -112,24 +112,28 @@ class ItemIconStore:
 
     def __init__(self, cache_dir: str | Path | None = None, wiki_cache_dir: str | Path | None = None):
         if cache_dir is None:
-            base = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
-            cache_dir = base / "item-icons"
-            if base.parts[-2:] == ("MeetCute", "MeetCute") and not cache_dir.exists():
-                previous = base.parent.parent / "Pixelheart" / "Pixelheart" / "item-icons"
-                if previous.is_dir():
-                    cache_dir = previous
+            location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+            if location:
+                base = Path(location)
+                cache_dir = base / "item-icons"
+                if base.parts[-2:] == ("MeetCute", "MeetCute") and not cache_dir.exists():
+                    previous = base.parent.parent / "Pixelheart" / "Pixelheart" / "item-icons"
+                    if previous.is_dir():
+                        cache_dir = previous
+            else:
+                cache_dir = Path.home() / ".meetcute" / "item-icons"
         self.cache_dir = Path(cache_dir)
         self.wiki_cache_dir = Path(wiki_cache_dir) if wiki_cache_dir is not None else default_wiki_cache_dir()
         try:
             self._wiki_sources = wiki_image_sources()
         except WikiItemError:
-            # Optional artwork must not prevent opening a project.
+
             self._wiki_sources = {}
         self._icons: OrderedDict[tuple, QIcon] = OrderedDict()
         self._textures: OrderedDict[str, QImage | None] = OrderedDict()
-        # Keep small crops (or a missing marker) across the availability pass
-        # and visible-list rendering. A full catalog costs at most ~25 MiB in
-        # pixel data, even when its items reference many large mod atlases.
+
+
+
         self._sprites: OrderedDict[tuple[str, int], QImage | None] = OrderedDict()
         self._wiki_sprites: OrderedDict[str, QImage | None] = OrderedDict()
 
@@ -137,16 +141,17 @@ class ItemIconStore:
         return self.cache_dir / (hashlib.sha256(texture.casefold().encode("utf-8")).hexdigest() + ".png")
 
     def _texture(self, texture: str) -> QImage | None:
-        if texture in self._textures:
-            self._textures.move_to_end(texture)
-            return self._textures[texture]
+        key = texture.casefold()
+        if key in self._textures:
+            self._textures.move_to_end(key)
+            return self._textures[key]
         try:
-            path = self._cache_path(texture)
+            path = self._cache_path(key)
             image = _read_texture(path) if path.exists() else None
         except ValueError:
             image = None
-        self._textures[texture] = image
-        # Two base atlases fit comfortably; avoid holding arbitrary mod packs.
+        self._textures[key] = image
+
         while len(self._textures) > 4:
             self._textures.popitem(last=False)
         return image
@@ -191,13 +196,13 @@ class ItemIconStore:
         try:
             path = cached_item_icon(item_id, self.wiki_cache_dir)
             if path is not None:
-                # The cache reader validates a bounded PNG first. A wiki image
-                # is the complete item icon, never an atlas tile to crop.
+
+
                 candidate = QImage(str(path))
                 if not candidate.isNull() and 0 < candidate.width() <= 256 and 0 < candidate.height() <= 256:
                     image = candidate
         except WikiItemError:
-            # An unavailable cache never prevents editing or local imports.
+
             pass
         self._wiki_sprites[item_id] = image
         while len(self._wiki_sprites) > MAX_CATALOG_ITEMS:
@@ -274,27 +279,38 @@ class ItemIconStore:
             self._icons.popitem(last=False)
         return result
 
-    @staticmethod
-    def _placeholder(record, size: int) -> QPixmap:
-        """A text badge identifies an unavailable sprite; never imitation art."""
+    _PLACEHOLDER_TINTS = (
+        ("#f3ece0", "#b8aa95", "#3f372d"),
+        ("#eaece2", "#9ca892", "#2f3d2b"),
+        ("#f5e9e4", "#c59d90", "#592f26"),
+        ("#eaeef0", "#9ba9b0", "#2c3d45"),
+        ("#f2ecdf", "#bda882", "#4c3b1e"),
+        ("#eee9f0", "#ab9eb3", "#3e3147"),
+        ("#e9f0eb", "#94ad9b", "#2a4232"),
+        ("#f0ebe5", "#aea598", "#38332c"),
+    )
+
+    @classmethod
+    def _placeholder(cls, record, size: int) -> QPixmap:
+        """A warm-paper text badge identifies an unavailable sprite; never imitation art."""
         pixmap = QPixmap(size, size)
         pixmap.fill(Qt.GlobalColor.transparent)
         digest = hashlib.sha256(str(record.get("category", 0)).encode()).digest()
-        hue = (digest[0] * 360) // 256
-        background = QColor.fromHsl(hue, 65, 228)
-        foreground = QColor.fromHsl(hue, 60, 80)
+        bg_hex, border_hex, fg_hex = cls._PLACEHOLDER_TINTS[digest[0] % len(cls._PLACEHOLDER_TINTS)]
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(background.darker(110), 1))
-        painter.setBrush(background)
-        painter.drawRoundedRect(QRectF(1, 1, size - 2, size - 2), 7, 7)
-        words = str(record.get("name") or record.get("id") or "?").split()
-        initials = "".join(word[0] for word in words[:2]).upper()
+        painter.setPen(QPen(QColor(border_hex), 2))
+        painter.setBrush(QColor(bg_hex))
+        painter.drawRoundedRect(QRectF(1.5, 1.5, size - 3, size - 3), 4, 4)
+        raw_name = str(record.get("name") or "").strip()
+        raw_id = str(record.get("id") or "").strip()
+        words = (raw_name or raw_id or "?").split()
+        initials = "".join(word[0] for word in words[:2]).upper() or "?"
         font = QFont()
         font.setPixelSize(max(11, size // 3))
         font.setBold(True)
         painter.setFont(font)
-        painter.setPen(foreground)
+        painter.setPen(QColor(fg_hex))
         painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, initials)
         painter.end()
         return pixmap
@@ -340,7 +356,7 @@ class ItemIconStore:
                 image = _read_texture(path)
                 cache_path = self._cache_path(texture)
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
-                # Save decoded pixels, discarding ancillary PNG metadata.
+
                 descriptor, temporary = tempfile.mkstemp(suffix=".png", dir=self.cache_dir)
                 os.close(descriptor)
                 try:
@@ -359,10 +375,11 @@ class ItemIconStore:
                 self._icons.clear()
                 self._sprites.clear()
                 raise IconImportError(f"Could not cache item icons: {exc}") from exc
-        self._textures.clear()
-        self._icons.clear()
-        self._sprites.clear()
-        self.prepare(records)
+        if imported > 0:
+            self._textures.clear()
+            self._icons.clear()
+            self._sprites.clear()
+            self.prepare(records)
         ready = sum(self.has_icon(record) for record in records)
         out_of_bounds = sum(
             bool((meta := _metadata(record)) and meta["texture"] not in missing and not self.has_icon(record))

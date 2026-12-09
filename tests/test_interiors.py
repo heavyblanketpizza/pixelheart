@@ -274,8 +274,8 @@ class InteriorTests(unittest.TestCase):
             self.assertTrue(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])))
             buildings = self.gids(root, "Buildings")
             width = draft.data["width"]
-            # A native window occupies the top and middle rows. The baseboard
-            # must still prevent the player walking into the cleared wall area.
+
+
             for y in (2, 3):
                 self.assertEqual(buildings[y * width + 2], 0)
             self.assertNotEqual(buildings[4 * width + 2], 0)
@@ -399,7 +399,7 @@ class InteriorTests(unittest.TestCase):
         data = self.design()
         data["atlas"]["columns"] = 2
         data["atlas"]["tile_count"] = 3
-        # Integer division alone sees 2 columns and 3 tiles, though this is not a sheet.
+
         with Image.new("RGBA", (33, 24), "blue") as image:
             image.save(self.root / data["atlas"]["asset"])
         self.assertTrue(interior_export_issues(data, self.root))

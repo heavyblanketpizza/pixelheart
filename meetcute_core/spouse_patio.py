@@ -26,7 +26,7 @@ MAX_FRAMES = 32
 STAND_TILE = 7
 INTERNAL_NAME = "SpousePatio"
 OWN_KEY = "own"
-# The game's tilesheets offered as patio pieces, when the installation has them.
+
 GAME_SHEETS = (("Outdoors", "spring_outdoorsTileSheet"), ("Town", "spring_town"),
                ("Indoor pieces", "townInterior"))
 SEASONS = ("spring", "summer", "fall", "winter")
@@ -261,7 +261,7 @@ def patio_tmx(patio):
                                          "height": str(sheet["rows"] * 16)})
         gids[key] = first
         first += count
-    # Invisible metadata sheet: Paths index 7 is where the game stands the spouse.
+
     paths = ET.SubElement(root, "tileset", {"firstgid": str(first), "name": "meetcute_paths", "tilewidth": "16",
                                             "tileheight": "16", "tilecount": "8", "columns": "8"})
     ET.SubElement(paths, "image", {"source": "paths.png", "width": "128", "height": "16"})
@@ -301,7 +301,7 @@ def compile_patio(patio, identity, root, prefix):
     return {"files": files, "patches": patches, "npc_field": field}
 
 
-# --- Reading the installed game (previews and starting points only) ---------
+
 
 def _content(folder):
     from .game_scene_assets import content_root

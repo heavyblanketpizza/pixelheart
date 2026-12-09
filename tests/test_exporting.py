@@ -105,8 +105,8 @@ class ExportTests(unittest.TestCase):
     def test_archive_includes_output_permissions_and_unofficial_disclaimer(self):
         with zipfile.ZipFile(io.BytesIO(build_mod_archive(self.data, self.portrait, self.sprite))) as archive:
             readme = archive.read("[CP] Mira/README.txt").decode("utf-8")
-        # Whitespace is presentation; the granted permissions and restrictions
-        # must travel with every exported pack.
+
+
         notice = " ".join(readme.split())
         for required in (
             "use, copy, modify, and distribute MEETC#TE-owned template material",

@@ -20,13 +20,13 @@ from .routine import STOPS_SCHEMA, build_stops, stops_detail
 
 
 MAX_LINES = 20
-MAX_RULES = 100                       # the core's cap per collection
+MAX_RULES = 100
 WEATHERS = ("sunny", "rainy", "snowy")
 RELATIONSHIPS = ("unmarried", "dating", "married")
-READY_FIRST = "Mark the required story event ready before including this rule."   # the core's wording
+READY_FIRST = "Mark the required story event ready before including this rule."
 CAPTIONS = {"dialogues": "Story reactions", "spouse_dialogue": "Marriage dialogue"}
-DAY_END = 1560                        # 2:00 AM in game minutes; nothing can follow a stop there
-# The app's "+ Return to farmhouse": the game's own bed destination, so no farmhouse tile is guessed.
+DAY_END = 1560
+
 FARMHOUSE = {"location": "bed", "x": 0, "y": 0, "facing": "down", "activity": "Return to the spouse's home"}
 
 
@@ -71,32 +71,38 @@ ROUTINE_WHEN = _when("A married routine ends with the game's return to the farmh
 
 MARRIED_SPEC = ToolSpec(
     "write_married_life",
-    "Write what they say at home after the wedding: a morning, rainy morning, evening or rainy evening line, each "
-    "filling every random slot for that moment. Write all four at once. Each needs romance to be open. "
-    "Use 'when' only for a more specific version, such as a winter morning or one after a heart event.",
+    "Write, rewrite or remove what they say at home after the wedding: a morning, rainy morning, evening or rainy evening "
+    "line, each filling every random slot for that moment. Write all four at once. Each needs romance to be open. "
+    "Use 'when' only for a more specific version, such as a winter morning or one after a heart event. Set remove to true "
+    "to delete the matching line.",
     _object({"lines": {"type": "array", "description": f"1 to {MAX_LINES} lines.",
                        "items": _object({"moment": {"type": "string", "enum": list(MOMENTS)},
-                                         "text": {"type": "string"},
-                                         "when": {"anyOf": [HOME_WHEN, {"type": "null"}]}})}}),
+                                         "text": {"type": ["string", "null"], "description": "Spoken line; may be null when remove is true."},
+                                         "when": {"anyOf": [HOME_WHEN, {"type": "null"}]},
+                                         "remove": {"type": ["boolean", "null"], "description": "Set true to delete this married-life rule."}})}}),
 )
 CONDITIONAL_SPEC = ToolSpec(
     "write_conditional_lines",
-    "Write lines that replace the weekday greetings while a condition holds: a season, weather, weekday, minimum "
-    "hearts, dating or married, after a heart event, or a farmhouse size. Later rules win over earlier ones. "
-    "Give each a short name the creator will recognise. Lines that always apply belong in write_dialogue.",
+    "Write, rewrite or remove lines that replace the weekday greetings while a condition holds: a season, weather, weekday, "
+    "minimum hearts, dating or married, after a heart event, or a farmhouse size. Later rules win over earlier ones. "
+    "Give each a short name the creator will recognise. Set remove to true to delete the rule matching 'when'. "
+    "Lines that always apply belong in write_dialogue.",
     _object({"rules": {"type": "array", "description": f"1 to {MAX_LINES} rules.",
-                       "items": _object({"name": {"type": "string", "description": "Up to 100 characters."},
-                                         "text": {"type": "string"},
-                                         "when": WHEN})}}),
+                       "items": _object({"name": {"type": ["string", "null"], "description": "Up to 100 characters (may be null when remove is true)."},
+                                         "text": {"type": ["string", "null"], "description": "Spoken line; may be null when remove is true."},
+                                         "when": WHEN,
+                                         "remove": {"type": ["boolean", "null"], "description": "Set true to delete the matching conditional line."}})}}),
 )
 ROUTINE_SPEC = ToolSpec(
     "plan_conditional_routine",
-    "Plan a routine that replaces their everyday one while a condition holds: rainy days, a season, a weekday, a "
-    "friendship level, dating or married, after a heart event, or a farmhouse size. Give the whole day's stops in "
-    "time order, with the same times and place ids as plan_routine. A married routine ends with the game's return to "
+    "Plan, rewrite or remove a routine that replaces their everyday one while a condition holds: rainy days, a season, a "
+    "weekday, a friendship level, dating or married, after a heart event, or a farmhouse size. Give the whole day's stops "
+    "in time order, with the same times and place ids as plan_routine. A married routine ends with the game's return to "
     "the farmhouse automatically. A routine with the same conditions is rewritten; later routines win over earlier ones. "
+    "Set remove to true (with empty stops) to delete the matching conditional routine. "
     "The creator places each stop on the map afterwards.",
-    _object({"when": ROUTINE_WHEN, "stops": STOPS_SCHEMA}),
+    _object({"when": ROUTINE_WHEN, "stops": STOPS_SCHEMA,
+             "remove": {"type": ["boolean", "null"], "description": "Set true (with stops: []) to delete the routine matching 'when'."}}),
 )
 
 
@@ -230,12 +236,34 @@ def _draft_notes(character, kind, drafts, *, subject=None):
     return detail, message
 
 
-def _outcome(document, kind, count, rewritten, drafts):
-    detail = f"{count} line{'' if count == 1 else 's'} written"
+def _remove_keys(character, life, kind, keys, keyer) -> int:
+    records = life[kind]
+    target_set = set(keys)
+    kept = [row for row in records if keyer(row) not in target_set]
+    removed = len(records) - len(kept)
+    if removed == 0:
+        raise ToolError("No matching rule exists to remove.")
+    life[kind] = kept
+    character["life"] = life
+    return removed
+
+
+def _outcome(document, kind, count, rewritten, drafts, *, removed=0):
+    parts = []
+    if count:
+        parts.append(f"{count} line{'' if count == 1 else 's'} written")
     if rewritten:
-        detail += f" · {rewritten} rewritten"
+        parts.append(f"{rewritten} rewritten")
+    if removed:
+        parts.append(f"{removed} removed")
+    detail = " · ".join(parts)
     more_detail, more_message = _draft_notes(document["character"], kind, drafts)
-    receipt = {"section": "dialogue", "title": "Updated " + CAPTIONS[kind], "detail": detail + more_detail}
+    receipt = {
+        "section": "dialogue",
+        "title": "Updated " + CAPTIONS[kind],
+        "detail": detail + more_detail,
+        "life_kind": kind,
+    }
     return ToolOutcome(document, receipt, f"Done. {detail}." + more_message)
 
 
@@ -245,24 +273,29 @@ def write_married_life(document, input, context):
         raise ToolError(f"Give between 1 and {MAX_LINES} lines.")
     character = document["character"]
     life, events, source = _life(character), _events(character), provenance_source(context.model_label)
-    planned, seen = [], {}
+    planned, to_remove, seen = [], [], {}
     for index, line in enumerate(lines, start=1):
         if not isinstance(line, dict):
             raise ToolError(f"Line {index} must be an object with moment, text and when.")
         moment = line.get("moment")
         if moment not in MOMENTS:
             raise ToolError(f"Line {index}: choose moment from " + ", ".join(MOMENTS) + ".")
-        check_text(line.get("text"), index)
         conditions = _conditions(line.get("when"), events, home=True)
         key = (moment, _key(conditions))
         if key in seen:
             raise ToolError(f"Lines {seen[key]} and {index} are for the same moment with the same conditions.")
         seen[key] = index
+        if line.get("remove") is True:
+            to_remove.append(key)
+            continue
+        check_text(line.get("text"), index)
         planned.append((key, {"moment": moment, "text": line["text"], "name": _name(MOMENTS[moment], conditions, events, home=True),
                               "conditions": conditions, "source": source}))
-    rewritten, pending = _write(character, life, "spouse_dialogue", planned, lambda row: (row.get("moment"), _key(row["conditions"])))
-    drafts = _settle(character, "spouse_dialogue", pending)
-    return _outcome(document, "spouse_dialogue", len(planned), rewritten, drafts)
+    keyer = lambda row: (row.get("moment"), _key(row["conditions"]))
+    removed = _remove_keys(character, life, "spouse_dialogue", to_remove, keyer) if to_remove else 0
+    rewritten, pending = _write(character, life, "spouse_dialogue", planned, keyer) if planned else (0, [])
+    drafts = _settle(character, "spouse_dialogue", pending) if pending else []
+    return _outcome(document, "spouse_dialogue", len(planned), rewritten, drafts, removed=removed)
 
 
 def write_conditional_lines(document, input, context):
@@ -271,14 +304,10 @@ def write_conditional_lines(document, input, context):
         raise ToolError(f"Give between 1 and {MAX_LINES} rules.")
     character = document["character"]
     life, events, source = _life(character), _events(character), provenance_source(context.model_label)
-    planned, seen = [], {}
+    planned, to_remove, seen = [], [], {}
     for index, rule in enumerate(rules, start=1):
         if not isinstance(rule, dict):
             raise ToolError(f"Rule {index} must be an object with name, text and when.")
-        name = rule.get("name")
-        if not isinstance(name, str) or not name.strip() or len(name) > 100:
-            raise ToolError(f"Rule {index}: give a short name, up to 100 characters.")
-        check_text(rule.get("text"), index)
         conditions = _conditions(rule.get("when"), events, home=False)
         if conditions == new_conditions():
             raise ToolError(f"Rule {index}: give at least one condition; lines that always apply belong in write_dialogue.")
@@ -286,10 +315,19 @@ def write_conditional_lines(document, input, context):
         if key in seen:
             raise ToolError(f"Rules {seen[key]} and {index} have the same conditions.")
         seen[key] = index
+        if rule.get("remove") is True:
+            to_remove.append(key)
+            continue
+        name = rule.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 100:
+            raise ToolError(f"Rule {index}: give a short name, up to 100 characters.")
+        check_text(rule.get("text"), index)
         planned.append((key, {"name": name.strip(), "text": rule["text"], "conditions": conditions, "source": source}))
-    rewritten, pending = _write(character, life, "dialogues", planned, lambda row: _key(row["conditions"]))
-    drafts = _settle(character, "dialogues", pending)
-    return _outcome(document, "dialogues", len(planned), rewritten, drafts)
+    keyer = lambda row: _key(row["conditions"])
+    removed = _remove_keys(character, life, "dialogues", to_remove, keyer) if to_remove else 0
+    rewritten, pending = _write(character, life, "dialogues", planned, keyer) if planned else (0, [])
+    drafts = _settle(character, "dialogues", pending) if pending else []
+    return _outcome(document, "dialogues", len(planned), rewritten, drafts, removed=removed)
 
 
 def plan_conditional_routine(document, input, context):
@@ -299,8 +337,19 @@ def plan_conditional_routine(document, input, context):
     if conditions == new_conditions():
         raise ToolError("Give at least one condition; the everyday routine belongs in plan_routine.")
     key = _key(conditions)
+    if input.get("remove") is True:
+        _remove_keys(character, life, "routines", [key], lambda row: _key(row["conditions"]))
+        name = _name("Routine", conditions, events)
+        detail = f"Removed {name}"
+        receipt = {
+            "section": "schedule",
+            "title": "Updated Conditional routines",
+            "detail": detail,
+            "life_kind": "routines",
+        }
+        return ToolOutcome(document, receipt, f"Done. {detail}.")
     current = next((row for row in life["routines"] if _key(row["conditions"]) == key), None)
-    # Tiles the creator has placed beat the defaults: this routine's own first, then the everyday one, then the rest.
+
     placed = [*(_rows(current["stops"]) if current is not None else []), *_rows(character.get("schedule")),
               *(stop for row in life["routines"] if row is not current for stop in _rows(row["stops"]))]
     stops = build_stops(document, input.get("stops"), placed)
@@ -322,7 +371,12 @@ def plan_conditional_routine(document, input, context):
         message += (" It does not finish at home: the last stop is already at 2:00 AM, so move it earlier "
                     "if they should sleep at the farmhouse.")
     more_detail, more_message = _draft_notes(character, "routines", drafts, subject="It is a draft")
-    receipt = {"section": "schedule", "title": "Updated Conditional routines", "detail": detail + more_detail}
+    receipt = {
+        "section": "schedule",
+        "title": "Updated Conditional routines",
+        "detail": detail + more_detail,
+        "life_kind": "routines",
+    }
     return ToolOutcome(document, receipt, message + more_message)
 
 

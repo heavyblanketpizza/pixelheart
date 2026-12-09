@@ -29,8 +29,8 @@ DOWNLOAD_TIMEOUT_SECONDS = 30
 _SOURCE_ROOT = Path(__file__).resolve().parent.parent
 _ALLOWED_HOSTS = frozenset({"stardewvalleywiki.com", "media.githubusercontent.com"})
 
-# Only source metadata belongs here, never the downloaded game artwork.
-# Ordinary NPC page icons cannot substitute for complete sheet templates.
+
+
 WIKI_TEMPLATES = {
     "abigail": {
         "name": "Abigail",
@@ -124,8 +124,8 @@ def _download_png(url, *, cancelled=None):
                 if length < 0 or length > MAX_DOWNLOAD_BYTES:
                     raise WikiArtworkError("The reference template exceeds the 5 MB download limit.")
             payload = bytearray()
-            # HTTPResponse.read1 returns available bytes without waiting to fill
-            # a large buffer, so cancellation/deadline checks run between reads.
+
+
             read = getattr(response, "read1", response.read)
             while True:
                 _check_cancelled(cancelled)

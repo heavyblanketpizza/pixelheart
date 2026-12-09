@@ -44,7 +44,7 @@ class PlaytestingTests(unittest.TestCase):
                                   time_start=900, beats=[{**new_beat(), 'text': 'An authored scene.'}])
             character['events'].append(event)
             previous = event['id']
-        # Older projects may still contain the removed wizard's planning metadata.
+
         document['creator'] = {'version': 1, 'brief': {'name': 'Rowan'}, 'chapters': []}
         return document
 

@@ -63,6 +63,7 @@ class EventAftermath(QWidget):
         self.linked_detail.setAccessibleName("Linked daily life behavior")
         self.linked_detail.setMinimumHeight(80)
         self.linked_detail.setMaximumHeight(130)
+        self.linked_detail.hide()
         layout.addWidget(self.linked_detail)
         self.open_button = button("Open selected rule", self.open_linked)
         layout.addWidget(self.open_button)
@@ -135,9 +136,9 @@ class EventAftermath(QWidget):
         layout.addWidget(self.references)
         root.addWidget(references)
         root.addStretch()
-        # Native detail panes are often narrower than the whole application.
-        # Text wraps without making the parent scroll sideways; combos keep a
-        # bounded size hint even when a saved rule has a long title.
+
+
+
         for heading in self.findChildren(QLabel):
             heading.setWordWrap(True)
             heading.setMinimumWidth(0)
@@ -279,7 +280,9 @@ class EventAftermath(QWidget):
         self.open_button.setEnabled(row is not None)
         if row is None:
             self.linked_detail.setPlainText("No daily-life rule is linked to this event yet.")
+            self.linked_detail.hide()
             return
+        self.linked_detail.show()
         conditions = row.get("conditions", {})
         gates = ["After this event is complete"]
         for key in ("season", "weather", "weekday", "relationship"):

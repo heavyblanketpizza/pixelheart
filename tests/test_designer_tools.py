@@ -28,6 +28,32 @@ class RegistryTests(unittest.TestCase):
             self.assertIs(schema["additionalProperties"], False)
             self.assertEqual(sorted(schema["required"]), sorted(schema["properties"]))
 
+    def test_read_character_full_and_section_detail(self):
+        document = new_project()
+        long_line = "Honeyed breeze " * 15
+        document["character"]["dialogues"][0]["text"] = long_line
+        document["character"]["gifts"]["reactions"] = {"love": "My absolute favorite!$h"}
+        full = run_tool("read_character", document, {"section": "full"}).message
+        self.assertIn(long_line, full)
+        self.assertIn("My absolute favorite!$h", full)
+        dialogue_only = run_tool("read_character", document, {"section": "dialogue"}).message
+        self.assertIn(long_line, dialogue_only)
+        gifts_only = run_tool("read_character", document, {"section": "gifts"}).message
+        self.assertIn("My absolute favorite!$h", gifts_only)
+
+    def test_check_character_reports_hearts_blockers_and_open_birthdays(self):
+        document = new_project()
+        document["character"]["season"] = "spring"
+        document["character"]["day"] = 14  # Haley's birthday
+        outcome = run_tool("check_character", document, {"birthday_season": None})
+        self.assertIsNone(outcome.receipt)
+        self.assertIn("Progress: 0/8 hearts earned", outcome.message)
+        self.assertIn("Next step:", outcome.message)
+        self.assertIn("Export blockers", outcome.message)
+        self.assertIn("Haley", outcome.message)
+        self.assertIn("Open birthdays in Spring", outcome.message)
+        self.assertNotIn(" 14,", outcome.message.split("Open birthdays in Spring")[1].splitlines()[0])
+
 
 
 class IdentityToolTests(unittest.TestCase):
@@ -39,7 +65,7 @@ class IdentityToolTests(unittest.TestCase):
                          ("Mira", "NewCharacter", "fall", 3, False))
         self.assertEqual(outcome.receipt["title"], "Updated About them")
         self.assertIn("Internal name stays NewCharacter", outcome.receipt["detail"])
-        self.assertEqual(document["character"]["name"], "New character")   # input untouched
+        self.assertEqual(document["character"]["name"], "New character")
 
     def test_invalid_values_report_the_core_message(self):
         with self.assertRaises(ToolError) as caught:
@@ -49,6 +75,24 @@ class IdentityToolTests(unittest.TestCase):
     def test_all_null_is_an_error(self):
         with self.assertRaises(ToolError):
             run_tool("set_identity", new_project(), dict(NULL_IDENTITY))
+
+    def test_reserved_vanilla_birthday_is_rejected_with_open_alternatives(self):
+        with self.assertRaises(ToolError) as caught:
+            run_tool("set_identity", new_project(), {**NULL_IDENTITY, "birthday_season": "spring", "birthday_day": 14})
+        message = str(caught.exception)
+        self.assertIn("Haley", message)
+        self.assertIn("open day in Spring", message)
+        self.assertIn("13", message)
+
+    def test_unknown_home_map_is_rejected(self):
+        with self.assertRaises(ToolError) as caught:
+            run_tool("set_identity", new_project(), {**NULL_IDENTITY, "home_map": "MoonBase"})
+        self.assertIn("Unknown place 'MoonBase'", str(caught.exception))
+
+    def test_changing_home_map_updates_default_home_tile(self):
+        outcome = run_tool("set_identity", new_project(), {**NULL_IDENTITY, "home_map": "Saloon"})
+        char = outcome.document["character"]
+        self.assertEqual((char["home_map"], char["home_x"], char["home_y"]), ("Saloon", 16, 18))
 
     def test_storyline_brief_merges(self):
         document = new_project()
@@ -126,6 +170,33 @@ class DialogueToolTests(unittest.TestCase):
     def test_model_label_is_made_portable(self):
         self.assertEqual(provenance_source("Qwen/qwen2.5:7b")["source_name"], "AI designer · Qwen-qwen2.5-7b")
 
+    def test_safe_percent_is_allowed_and_percent_commands_rejected(self):
+        outcome = run_tool("write_dialogue", new_project(), {
+            "lines": [{"when": {**NULL_WHEN, "occasion": "introduction"}, "text": "I'm 100% ready for spring!$h"}],
+            "mode": "replace",
+        })
+        self.assertEqual(outcome.document["character"]["dialogues"][0]["text"], "I'm 100% ready for spring!$h")
+        for bad in ("Try %fork", "Look %revealtaste", "Oops %%"):
+            with self.assertRaises(ToolError):
+                run_tool("write_dialogue", new_project(), {
+                    "lines": [{"when": {**NULL_WHEN, "occasion": "introduction"}, "text": bad}],
+                    "mode": "replace",
+                })
+
+    def test_remove_mode_deletes_matching_dialogue_lines(self):
+        doc = run_tool("write_dialogue", new_project(), {
+            "lines": [{"when": {**NULL_WHEN, "occasion": "weekday", "day": "Mon"}, "text": "Monday."}],
+            "mode": "fill",
+        }).document
+        removed = run_tool("write_dialogue", doc, {
+            "lines": [{"when": {**NULL_WHEN, "occasion": "weekday", "day": "Mon"}, "text": None}],
+            "mode": "remove",
+        })
+        triggers = [row["trigger"] for row in removed.document["character"]["dialogues"]]
+        self.assertNotIn("Mon", triggers)
+        self.assertIn("Introduction", triggers)
+        self.assertEqual(removed.receipt["detail"], "1 line removed")
+
 
 class GiftToolTests(unittest.TestCase):
     def test_search_lists_matches_with_ids(self):
@@ -156,6 +227,35 @@ class GiftToolTests(unittest.TestCase):
         self.assertIn("309 · Acorn", str(caught.exception))
         with self.assertRaises(ToolError):
             run_tool("set_gifts", new_project(), {"love": ["309"], "like": ["309"], "dislike": [], "hate": []})
+
+    def test_search_browses_category_supports_multi_query_and_shows_universal_taste(self):
+        by_cat = run_tool("search_items", new_project(), {"query": None, "category": "Flowers"}).message
+        self.assertIn("· Flowers · universal:", by_cat)
+        by_singular = run_tool("search_items", new_project(), {"query": "", "category": "Flower"}).message
+        self.assertIn("· Flowers · universal:", by_singular)
+        multi = run_tool("search_items", new_project(), {"query": "acorn, diamond", "category": None}).message
+        self.assertIn("309 · Acorn · Seeds · universal: dislike", multi)
+        self.assertIn("72 · Diamond · Gems · universal: like", multi)
+
+    def test_set_gifts_supports_neutral_overrides_and_custom_reactions(self):
+        outcome = run_tool("set_gifts", new_project(), {
+            "love": ["309"],
+            "like": [],
+            "dislike": [],
+            "hate": [],
+            "neutral": ["72"],
+            "reactions": {"love": "An acorn just for me!$h", "like": None, "dislike": None, "hate": "No thanks.$a", "neutral": None},
+        })
+        gifts = outcome.document["character"]["gifts"]
+        self.assertEqual(gifts["neutral"], ["72"])
+        self.assertEqual(gifts["reactions"], {"love": "An acorn just for me!$h", "hate": "No thanks.$a"})
+        self.assertIn("1 neutral", outcome.receipt["detail"])
+        self.assertIn("2 reactions", outcome.receipt["detail"])
+        with self.assertRaises(ToolError):
+            run_tool("set_gifts", new_project(), {
+                "love": ["309"], "like": [], "dislike": [], "hate": [], "neutral": None,
+                "reactions": {"love": "Bad / slash", "like": None, "dislike": None, "hate": None, "neutral": None},
+            })
 
 
 class RoutineToolTests(unittest.TestCase):
@@ -230,6 +330,91 @@ class EventToolTests(unittest.TestCase):
         with self.assertRaises(ToolError) as caught:
             run_tool("write_heart_event", document, {"hearts": 14, "name": "N", "location": "Town", "premise": "p", "conflict": "c", "outcome": "", "script": []})
         self.assertIn("cannot reach 11 hearts", str(caught.exception))
+
+    def test_ten_heart_event_succeeds_on_non_romanceable_npc(self):
+        document = new_project()
+        document["character"]["romanceable"] = False
+        outcome = run_tool("write_heart_event", document, {
+            "hearts": 10, "name": "True Friends", "location": "Saloon",
+            "premise": "A toast", "conflict": "Old doubts", "outcome": "Trust",
+            "script": self.script(("Cheers, @!", "happy")),
+        })
+        event = outcome.document["character"]["events"][0]
+        self.assertEqual((event["hearts"], event["story"]["relationship"]), (10, "any"))
+        # Updating an existing event whose relationship was previously "dating" also resets safely to "any".
+        event["story"]["relationship"] = "dating"
+        updated = run_tool("write_heart_event", outcome.document, {
+            "hearts": 10, "name": "True Friends", "location": "Saloon",
+            "premise": "A toast", "conflict": "Old doubts", "outcome": "Trust",
+            "script": [],
+        })
+        self.assertEqual(updated.document["character"]["events"][0]["story"]["relationship"], "any")
+        self.assertIn("1 line", updated.receipt["detail"])
+
+    def test_rich_beats_music_and_no_duplicate_feeling_codes(self):
+        document = new_project()
+        outcome = run_tool("write_heart_event", document, {
+            "hearts": 4, "name": "Rainy Song", "location": "Saloon",
+            "premise": "Music in the rain", "conflict": "Stage fright", "outcome": "Courage",
+            "music": "saloon1", "season": "fall", "weather": "rainy", "time_start": 1800, "time_end": 2300,
+            "script": [
+                {"kind": "emote", "speaker": "npc", "emote": "music"},
+                {"kind": "pause", "duration": 600},
+                {"kind": "dialogue", "speaker": "npc", "text": "Listen closely!$h", "feeling": "happy"},
+                {"kind": "friendship", "amount": 50},
+                {"kind": "choice", "speaker": "npc", "text": "Did you like that melody?", "choices": [
+                    {"label": "It was wonderful.", "response": "Thank you!$h", "feeling": "happy", "friendship": 50},
+                    {"label": "A bit loud.", "response": "Fair enough.", "feeling": "neutral", "friendship": -10},
+                ]},
+            ],
+        })
+        event = outcome.document["character"]["events"][0]
+        story = event["story"]
+        self.assertEqual((story["music"], story["season"], story["weather"], story["time_start"], story["time_end"]),
+                         ("saloon1", "fall", "rainy", 1800, 2300))
+        self.assertEqual([b["kind"] for b in story["beats"]], ["emote", "pause", "dialogue", "friendship", "choice"])
+        self.assertEqual(story["beats"][0]["emote"], 56)
+        self.assertEqual(story["beats"][1]["duration"], 600)
+        self.assertEqual(story["beats"][2]["text"], "Listen closely!$h")  # no $h$h!
+        self.assertEqual(story["beats"][3]["amount"], 50)
+        self.assertEqual(story["beats"][4]["choices"][0]["text"], "Thank you!$h")
+        self.assertEqual(story["beats"][4]["choices"][0]["friendship"], 50)
+        self.assertEqual(outcome.receipt["hearts"], 4)
+        self.assertEqual(outcome.receipt["event_id"], event["id"])
+
+        # Can remove the heart event cleanly
+        removed = run_tool("write_heart_event", outcome.document, {"hearts": 4, "remove": True})
+        self.assertEqual(removed.document["character"]["events"], [])
+        self.assertIn("Removed 4-heart event", removed.receipt["detail"])
+
+    def test_neutral_feeling_strips_trailing_feeling_code(self):
+        document = new_project()
+        outcome = run_tool("write_heart_event", document, {
+            "hearts": 2, "name": "Calm Talk", "location": "Town",
+            "premise": "A quiet chat", "conflict": "Hesitation", "outcome": "Clarity",
+            "script": [
+                {"kind": "dialogue", "speaker": "npc", "text": "Hello!$h", "feeling": "neutral"},
+                {"kind": "choice", "speaker": "npc", "text": "All good?", "choices": [
+                    {"label": "Yes", "response": "Glad to hear it!$l", "feeling": "neutral", "friendship": 10},
+                    {"label": "Mostly", "response": "Take your time.$s", "feeling": "happy", "friendship": 5},
+                ]},
+            ],
+        })
+        beats = outcome.document["character"]["events"][0]["story"]["beats"]
+        self.assertEqual(beats[0]["text"], "Hello!")
+        self.assertEqual(beats[1]["choices"][0]["text"], "Glad to hear it!")
+        self.assertEqual(beats[1]["choices"][1]["text"], "Take your time.$h")
+
+    def test_plan_routine_uses_safe_indoor_default_tiles(self):
+        outcome = run_tool("plan_routine", new_project(), {
+            "stops": [
+                {"time": "9:00", "location": "Blacksmith", "activity": "browse"},
+                {"time": "12:00", "location": "SeedShop", "activity": "shop"},
+                {"time": "17:00", "location": "Saloon", "activity": "dinner"},
+            ]
+        })
+        coords = [(s["location"], s["x"], s["y"]) for s in outcome.document["character"]["schedule"]]
+        self.assertEqual(coords, [("Blacksmith", 6, 15), ("SeedShop", 10, 20), ("Saloon", 16, 18)])
 
 
 if __name__ == "__main__":

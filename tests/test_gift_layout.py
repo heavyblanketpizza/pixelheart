@@ -46,8 +46,8 @@ class GiftLayoutTests(QtTestCase):
         self.temporary.cleanup()
 
     def settle_layout(self):
-        # Resizing a viewport can change its scrollbar, triggering another
-        # layout pass before the final tile geometry is available.
+
+
         for _ in range(4):
             self.app.processEvents()
 

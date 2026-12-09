@@ -29,8 +29,8 @@ _MAX_TEXT = 16 * 1024 * 1024
 _MAX_REFERENCE = 2 * 1024 * 1024
 _CATALOG_CACHE = OrderedDict()
 _ACTOR = re.compile(r'[A-Za-z][A-Za-z0-9_.-]{0,191}\Z')
-# These named dispatches are implemented by the game rather than explicit fork
-# operands. Keep this small registry typed and scoped to its source asset.
+
+
 _DISPATCH = {
     ('cutscene', 'bandFork'): ('Temp', ('poppy', 'heavy', 'techno', 'honkytonk')),
     ('question', 'chooseCharacter'): ('SebastianRoom', ('warrior', 'healer')),
@@ -268,8 +268,8 @@ def _project(row, npc, entry_key, hearts):
             names.add(actor['name'])
         else:
             warnings.append('Off-screen, duplicate or excess source actors remain in the reference; their editable staging needs review.')
-    # Only exact single-value clauses are projected. Every other gate remains in
-    # the original key, with a pending review guard, never guessed or rounded.
+
+
     unconverted_conditions = []
     predecessors = _references(row['conditions'])
     condition_counts = {}
@@ -297,7 +297,7 @@ def _project(row, npc, entry_key, hearts):
             story['season'] = args[0]
             continue
         if command in ('e', 'SawEvent'):
-            continue  # Resolved conservatively only when applying selected drafts.
+            continue
         unconverted_conditions.append(' '.join(values))
     if unconverted_conditions:
         warnings.append('Conditions retained for manual review: ' + '; '.join(unconverted_conditions))
@@ -305,8 +305,8 @@ def _project(row, npc, entry_key, hearts):
         warnings.append('The original Spouse condition includes engagement or marriage; the suggested married chapter does not change draft relationship access.')
     if predecessors:
         warnings.append('Event-seen conditions are source dependencies. Only one unambiguous selected predecessor can become an editor link.')
-    # Off-screen source actors may still have useful editable dialogue. Their
-    # absent staging remains a readiness issue; never invent or clamp a tile.
+
+
     source_names = {actor['name'] for actor in row['actors']}
     transcript, unsupported, blocked, positions = [], set(), not bool(row['offset']), {a['name']: [a['x'], a['y']] for a in story['actors']}
     omitted_linear = {'skippable', 'faceDirection', 'showFrame', 'stopAnimation', 'playSound', 'stopMusic',
@@ -366,17 +366,17 @@ def _project(row, npc, entry_key, hearts):
             blocked = True
             continue
         elif command == 'warp' and len(args) in (3, 4) and args[0] in source_names and all(_number(v) is not None for v in args[1:]):
-            # Position-changing commands are not represented as fake relative
-            # moves. Retain subsequent linear speech but suppress that actor's
-            # movement until the author has rebuilt their staging.
+
+
+
             positions.pop(args[0], None)
             unsupported.add(command)
             continue
         if beat is None and command == 'move' and len(args) == 4 and args[0] in source_names and all(_number(v) is not None for v in args[1:]) and int(args[3]) in range(4):
-            # A synchronous source move can be linear but outside this editor's
-            # staging model. Omit it, preserve speech, and stop projecting later
-            # offsets from the now-unknown position. Async/multi-actor moves do
-            # not enter this path and remain a sequencing boundary.
+
+
+
+
             positions.pop(args[0], None)
             unsupported.add(command)
             continue
@@ -385,11 +385,11 @@ def _project(row, npc, entry_key, hearts):
             story['beats'].append(beat)
         else:
             unsupported.add(command)
-            # Known linear visuals/state effects are omitted with the guard.
-            # This does not simulate hardcoded visuals or assume their effects
-            # are exportable. Unknown
-            # semantics, transfers, async moves, questions and forks end the
-            # editable prefix, so conditional paths never become one sequence.
+
+
+
+
+
             if command not in omitted_linear:
                 blocked = True
                 warnings.append(f'Editable beats stop before command {index + 1} ({command}); later commands remain reference only.')
@@ -431,8 +431,8 @@ def load_vanilla_story(template_id, game_root, *, cancelled=None):
             selected[index] = 'continuation'
         elif any(a['name'] == name for a in row['actors']):
             selected[index] = 'appearance'
-    # Root relationship chains alone propagate automatic inclusion. Cameos must
-    # not pull every other NPC's arc into the selected character's template.
+
+
     core = {index for index, category in selected.items() if category != 'appearance'}
     forward = set(core)
 
@@ -440,8 +440,8 @@ def load_vanilla_story(template_id, game_root, *, cancelled=None):
         matches = []
         for target in row['branches']:
             candidates = ids.get(target, [])
-            # A scene can change locations before forking; prefer the actual
-            # named transfer, then the current asset, keeping ambiguity visible.
+
+
             destinations = [c[1] for c in row['commands'] if len(c) >= 2 and c[0] in ('changeLocation', 'changeToTemporaryMap')]
             locations = ['Temp' if any(c[0] == 'changeToTemporaryMap' for c in row['commands'] if c) else '', *destinations, row['location']]
             scoped = next(([i for i in candidates if rows[i]['location'] == location] for location in locations
@@ -468,8 +468,8 @@ def load_vanilla_story(template_id, game_root, *, cancelled=None):
         for index, row in enumerate(rows):
             if index not in core and any(core_ids.intersection(group) for group in _references(row['conditions'])):
                 _, _, _, shared = _facts(row, name)
-                # Do not relabel scenes explicitly about other friendship
-                # targets; they remain optional appearances if relevant.
+
+
                 foreign = any(v and v[0] in ('f', 'Friendship') and name not in v[1::2] for v in row['conditions'])
                 if not foreign and not shared and (template_id, row['location'], row['event_id']) not in _OPTIONAL_SCENES:
                     selected[index] = 'continuation'
@@ -479,8 +479,8 @@ def load_vanilla_story(template_id, game_root, *, cancelled=None):
         if not new:
             break
         core.update(new)
-    # Optional appearances may have their own referenced branch data, still
-    # optional, without broadening primary relationship discovery.
+
+
     for index in list(selected):
         for match in branch_matches(rows[index]):
             selected.setdefault(match, 'branch')
@@ -663,7 +663,7 @@ def apply_vanilla_story(character, bundle, event_keys, *, replace_starter=False)
         for beat in story.get('beats', []):
             if beat['actor'] == npc['name']:
                 beat['actor'] = '$npc'
-        # Review cannot be bypassed by editing the preview's guard or stage.
+
         guard = new_planned_effect(_ADAPTATION)
         guard['id'] = _stable(event_id, 'adaptation-review')
         story['planned_effects'] = [effect for effect in story.get('planned_effects', [])
@@ -683,8 +683,8 @@ def apply_vanilla_story(character, bundle, event_keys, *, replace_starter=False)
         arc.update(id=arc_id, name=f"Inspired by {npc['name']}", description='A local vanilla reference adapted into an original relationship arc.')
         arc['story'].update(stage='outline', target='farmer', vanilla_npc=npc['id'])
         result['relationships'].append(arc)
-    # Full keys distinguish condition variants; an ID with multiple catalog
-    # candidates is deliberately never guessed, even if only one was selected.
+
+
     source_ids = {}
     for entry in rows:
         source_ids.setdefault(entry.get('event_id'), []).append(entry['key'])
@@ -727,9 +727,9 @@ def _vanilla_initialization(character, bundle, event_keys):
     replacement['storyline'] = normalize_storyline(replacement.get('storyline'))
     replacement['storyline']['chapters'] = []
     replacement['storyline'].pop('starter_origin', None)
-    # Reuse all append validation, source retention, stable identities and draft
-    # guards. Building before reporting impact makes the preview reviewable and
-    # ensures bad selections or limits can never cause a partial replacement.
+
+
+
     replacement = apply_vanilla_story(replacement, bundle, event_keys)
     old_events = {event.get('id'): event for event in character.get('events', [])
                   if isinstance(event.get('id'), str)}

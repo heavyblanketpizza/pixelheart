@@ -53,7 +53,7 @@ def _schematic_layers():
     back = ImageDraw.Draw(background)
     front = ImageDraw.Draw(foreground)
 
-    # A small adjoining bedroom glimpse establishes the open western side.
+
     back.rectangle((0, 16, 31, 63), fill="#99866c")
     for x in (5, 13, 21, 29):
         back.line((x, 17, x, 62), fill="#a79378")
@@ -65,8 +65,8 @@ def _schematic_layers():
             back.line((x, y + 15, x + 15, y + 15), fill="#78664f")
             back.line((x + 15, y, x + 15, y + 15), fill="#877257")
 
-    # Ceiling, east edge and the short western pillar are fixed farmhouse
-    # context. Nothing here is an editable wall within the room insert.
+
+
     back.rectangle((0, 2, 139, 15), fill="#8e7658")
     back.rectangle((0, 5, 135, 10), fill="#b5a080")
     back.line((0, 4, 134, 4), fill="#ccb797")
@@ -82,14 +82,14 @@ def _schematic_layers():
     back.line((18, 74, 28, 74), fill="#66513e")
     back.line((20, 18, 20, 71), fill="#b7a184")
 
-    # Keep the complete authored 6 × 9 rectangle transparent. In particular,
-    # its last floor row must remain visible above the foreground trim.
+
+
     left, top = (coordinate * 16 for coordinate in SPOUSE_CONTEXT_ORIGIN)
     width, height = (size * 16 for size in SPOUSE_CONTEXT_ROOM_SIZE)
     back.rectangle((left, top, left + width - 1, top + height - 1), fill=(0, 0, 0, 0))
 
-    # The top eight pixels of local floor row 8 remain clear, matching the
-    # illustrated cutaway boundary rather than blocking the entire row.
+
+
     front.rectangle((32, 152, 139, 159), fill="#8e7658")
     front.line((32, 152, 137, 152), fill="#5c4c39")
     front.line((32, 153, 137, 153), fill="#ccb797")

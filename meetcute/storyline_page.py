@@ -54,6 +54,17 @@ def _form(layout, entries):
     return form
 
 
+def _set_tone(widget, tone=""):
+    value = tone or ""
+    if widget.property("tone") != value:
+        widget.setProperty("tone", value)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+        widget.update()
+
+
 class StoryStarterDialog(QDialog):
     """Editable, disposable preview; accepting does not itself change a project."""
 
@@ -66,8 +77,9 @@ class StoryStarterDialog(QDialog):
         self.setWindowTitle("Choose a story starter")
         self.resize(760, 600)
         root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(14)
-        root.addWidget(label("A structure to make your own", "sectionTitle"))
+        root.addWidget(label("A structure to make your own", "title"))
         root.addWidget(label("Choose the moments you need. Titles, heart suggestions, and relationship phases are editable before adding drafts.", "muted", True))
         self.starter = _choices([(entry["name"], key) for key, entry in STORY_STARTERS.items()])
         self.starter.setAccessibleName("Story starter")
@@ -79,6 +91,7 @@ class StoryStarterDialog(QDialog):
         self.description = label("", "hint", True)
         root.addWidget(self.description)
         self.table = QTableWidget(0, 4)
+        self.table.setObjectName("scheduleTable")
         self.table.setHorizontalHeaderLabels(["Include", "Chapter", "Hearts", "Phase"])
         self.table.setAccessibleName("Editable story starter preview")
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -296,7 +309,8 @@ class StorylinePage(QWidget):
         parts_layout.addWidget(self.event_list)
         self.event_summary = label("", "muted", True)
         parts_layout.addWidget(self.event_summary)
-        event_actions = QGridLayout()
+        event_actions = QHBoxLayout()
+        event_actions.setSpacing(6)
         self.new_event_button = button("+ New event", self.add_event_to_chapter, "primary")
         self.unlink_button = button("Unlink", self.unlink_event, "quiet")
         self.unlink_button.setToolTip("Remove this chapter link. The event remains in the project.")
@@ -304,10 +318,13 @@ class StorylinePage(QWidget):
         self.event_earlier.setAccessibleName("Move chapter event earlier")
         self.event_later = button("↓", lambda: self.move_event(1))
         self.event_later.setAccessibleName("Move chapter event later")
-        event_actions.addWidget(self.new_event_button, 0, 0, 1, 2)
-        event_actions.addWidget(self.unlink_button, 0, 2, 1, 2)
-        event_actions.addWidget(self.event_earlier, 1, 2)
-        event_actions.addWidget(self.event_later, 1, 3)
+        for control in (self.event_earlier, self.event_later):
+            control.setFixedWidth(34)
+        event_actions.addWidget(self.new_event_button)
+        event_actions.addStretch()
+        event_actions.addWidget(self.event_earlier)
+        event_actions.addWidget(self.event_later)
+        event_actions.addWidget(self.unlink_button)
         parts_layout.addLayout(event_actions)
         link_row = QHBoxLayout()
         self.event_picker = QComboBox()
@@ -498,7 +515,9 @@ class StorylinePage(QWidget):
                 self.event_list.setCurrentRow(0)
         ready = sum(events.get(identity, {}).get("story", {}).get("stage") == "ready" for identity in linked)
         missing = sum(identity not in events for identity in linked)
-        self.event_list.setFixedHeight(max(74, min(220, len(linked) * 52 + 8)))
+        target_height = max(74, min(230, len(linked) * 56 + 12)) if linked else 74
+        self.event_list.setMinimumHeight(min(target_height, 110))
+        self.event_list.setMaximumHeight(max(target_height + 24, 110) if linked else 96)
         self.event_summary.setText(f"{ready} of {len(linked)} parts ready for export" + (f" · {missing} missing references" if missing else ""))
         self.event_summary.setToolTip("Gameplay testing is recorded in Play in Stardew.")
         picker_id = self.event_picker.currentData()
@@ -560,13 +579,14 @@ class StorylinePage(QWidget):
                                       if self.arc_list.item(i).checkState() == Qt.CheckState.Checked]
         self.changed.emit()
 
-    def show_notice(self, message):
+    def show_notice(self, message, tone="info"):
         self.notice.setText(message)
+        _set_tone(self.notice, tone)
         self.notice.show()
 
     def add_chapter(self):
         if len(self.records) >= 100:
-            self.show_notice("A storyline can hold up to 100 chapters.")
+            self.show_notice("A storyline can hold up to 100 chapters.", "warning")
             return
         chapter = new_chapter()
         self.records.append(chapter)
@@ -618,6 +638,7 @@ class StorylinePage(QWidget):
                 self.workshop.events.refresh()
                 self.cleared_starter = None
                 self.undo_button.hide()
+                self.notice.hide()
                 if self.records:
                     self.set_current_chapter(self.records[0]["id"])
                 else:
@@ -630,6 +651,7 @@ class StorylinePage(QWidget):
         self.records.insert(min(index, len(self.records)), chapter)
         self.removed = None
         self.undo_button.hide()
+        self.notice.hide()
         self.set_current_chapter(chapter["id"])
         self.changed.emit()
 
@@ -644,7 +666,7 @@ class StorylinePage(QWidget):
         try:
             updated = clear_story_starter(character)
         except ValueError as exc:
-            self.show_notice(str(exc))
+            self.show_notice(str(exc), "error")
             return False
         before = {"storyline": self.dump(), "events": deepcopy(self.workshop.events.records)}
         self.data = normalize_storyline(updated["storyline"])
@@ -718,7 +740,7 @@ class StorylinePage(QWidget):
         try:
             dialog = StoryStarterDialog(character, self, starter=starter, relationship_id=relationship_id)
         except ValueError as exc:
-            self.show_notice(str(exc))
+            self.show_notice(str(exc), "error")
             return
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.apply_starter_preview(dialog.edited_preview(), dialog.selected_chapter_ids())
@@ -729,11 +751,11 @@ class StorylinePage(QWidget):
         try:
             updated = apply_story_starter(self.workshop.character(), preview, chapter_ids=chapter_ids)
         except ValueError as exc:
-            self.show_notice(str(exc))
+            self.show_notice(str(exc), "error")
             return False
         storyline = normalize_storyline(updated.get("storyline"))
         if storyline == self.data and updated.get("events", []) == self.workshop.events.records:
-            self.show_notice("Those milestones are already in the storyline. Your existing writing is unchanged.")
+            self.show_notice("Those milestones are already in the storyline. Your existing writing is unchanged.", "warning")
             return False
         self.data = storyline
         self.workshop.events.records = deepcopy(updated.get("events", []))
@@ -768,8 +790,8 @@ class StorylinePage(QWidget):
             scroll = self.brief_scroll
         widget.setFocus()
         scroll.ensureWidgetVisible(widget)
-        # The tab or brief editor may just have become visible. Its viewport
-        # dimensions settle on the next layout pass, after this call returns.
+
+
         QTimer.singleShot(0, self, lambda: scroll.ensureWidgetVisible(widget))
 
     def resizeEvent(self, event):

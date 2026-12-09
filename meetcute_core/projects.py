@@ -210,7 +210,7 @@ def _json_copy(value):
 def _relative_path(reference: str) -> Path:
     if not isinstance(reference, str) or not reference or "\x00" in reference:
         raise ProjectError("Artwork paths must be nonempty relative text paths.")
-    # Interpret separators consistently even when a Windows project opens on Unix.
+
     normalized = reference.replace("\\", "/")
     path = Path(normalized)
     if (PureWindowsPath(reference).anchor or
@@ -287,8 +287,8 @@ def _validate_character(character):
     for key in ("id", "created_at", "updated_at"):
         if key in character and (not isinstance(character[key], str) or not character[key] or "\x00" in character[key]):
             raise ProjectError(f"Character {key} must be nonempty text.")
-    # Validate known fields without dropping extension metadata. Empty identity
-    # fields are useful while authoring; export validation explains their errors.
+
+
     authored = {key: value for key, value in character.items() if key in EDITABLE_FIELDS}
     for key in ("name", "internal_name", "home_map"):
         if isinstance(authored.get(key), str) and not authored[key].strip():
@@ -299,7 +299,7 @@ def _validate_character(character):
                              if isinstance(entry, dict) else entry for entry in authored[key]]
     if isinstance(authored.get("gifts"), dict):
         authored["gifts"] = {key: value for key, value in authored["gifts"].items()
-                             if key in {"love", "like", "dislike", "hate"}}
+                             if key in {"love", "like", "dislike", "hate", "neutral", "reactions"}}
     try:
         return validate_draft(authored)
     except DraftValidationError as exc:
@@ -314,7 +314,7 @@ def _document(value) -> dict:
     if "character" not in document:
         if "format" in document or "version" in document or not {"id", "name", "internal_name"}.intersection(document):
             raise ProjectError("This file does not contain a MEETC#TE character project.")
-        # Early standalone character dictionaries had no document envelope.
+
         artwork = document.pop("artwork", {"portrait": None, "sprite": None})
         document = {"character": document, "artwork": artwork}
     if document.get("format", PROJECT_FORMAT) not in (PROJECT_FORMAT, "pixelheart-project"):
@@ -324,13 +324,13 @@ def _document(value) -> dict:
         raise ProjectError(f"Unsupported MEETC#TE project version: {version!r}.")
     validated = _validate_character(document["character"])
     defaults = new_project()["character"]
-    # Existing characters keep the identities already used in Stardew saves.
+
     defaults.pop("game_namespace")
-    # Migrate legacy pronoun-only projects once. Future edits to authoring
-    # pronouns must not silently change the explicit game gender.
+
+
     if "gender" not in document["character"]:
         defaults["gender"] = infer_legacy_gender(document["character"].get("pronouns"))
-    # Missing legacy collections should stay empty, not gain new authored content.
+
     defaults.update({key: [] for key in NESTED_FIELDS - {"gifts"}})
     if "internal_name" not in document["character"]:
         name = document["character"].get("name", "NewCharacter")
@@ -343,11 +343,11 @@ def _document(value) -> dict:
         character["storyline"] = validated["storyline"]
     for key in _NESTED_KEYS:
         if key in {"events", "relationships"}:
-            # These normalizers already retain every metadata field, including
-            # unknown fields inside actors and scene beats.
+
+
             character[key] = validated.get(key, [])
         else:
-            character[key] = [{**normalized, **entry}
+            character[key] = [{**entry, **normalized}
                               for entry, normalized in zip(character[key], validated.get(key, []))]
     artwork = document.get("artwork", {})
     if not isinstance(artwork, dict):

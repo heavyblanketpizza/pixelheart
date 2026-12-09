@@ -5,10 +5,10 @@ import hashlib
 from pathlib import Path
 import tempfile
 
-from PySide6.QtCore import Signal, QSaveFile, QIODevice, QStandardPaths
+from PySide6.QtCore import QEvent, QIODevice, QSaveFile, QStandardPaths, Qt, Signal
 from PySide6.QtWidgets import (
-    QWidget, QDialog, QVBoxLayout, QHBoxLayout, QComboBox, QDialogButtonBox,
-    QFileDialog, QTabBar, QMenu, QLabel,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QMenu, QMessageBox, QTabBar, QVBoxLayout, QWidget,
 )
 
 from meetcute_core.artwork import MAX_ARTWORK_BYTES, inspect_artwork, prepare_artwork, ArtworkValidationError
@@ -21,6 +21,7 @@ from .artwork_browser import SheetBrowser
 from .artwork_templates import ArtworkTemplateDialog, template_source_metadata
 from .artwork_review import ArtworkReviewDialog
 from .pixel_painter import PixelPainterDialog
+from .skin import COLORS
 from meetcute_core.artwork_review import load_review_sheet
 from .widgets import label, button, card, ArtworkPreview
 
@@ -92,20 +93,28 @@ class ArtworkPage(QWidget):
         super().__init__()
         self.window = window
         self.cards = {}
+        self._drop_frames = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(20)
-        start = QHBoxLayout()
-        start.addWidget(label("Bring your own sheets, or start with a familiar NPC.", "muted", True), 1)
+        root.setSpacing(14)
+        helper_bar = QFrame()
+        helper_bar.setObjectName("panel")
+        helper_layout = QHBoxLayout(helper_bar)
+        helper_layout.setContentsMargins(14, 10, 14, 10)
+        helper_layout.setSpacing(8)
+        helper_layout.addWidget(
+            label("Bring your own sheets, start with a familiar NPC, or inspect every frame in detail.", "muted", True),
+            1,
+        )
         self.template_button = button("From my game…", self.choose_template)
-        start.addWidget(self.template_button)
-        root.addLayout(start)
-        review_row = QHBoxLayout()
-        review_row.addWidget(label("Inspect every frame, compare a reference, and save an offline review.", "hint", True), 1)
-        self.review_button = button("Detailed review…", lambda: self.open_review(), "primary")
+        self.template_button.setToolTip("Start with a familiar NPC's portraits and sprites from your game.")
+        helper_layout.addWidget(self.template_button)
+        self.review_button = button("Detailed review…", lambda: self.open_review())
         self.review_button.setAccessibleName("Open detailed artwork review")
-        review_row.addWidget(self.review_button)
-        root.addLayout(review_row)
+        self.review_button.setToolTip("Inspect every frame, compare a reference, and save an offline review.")
+        self.review_button.setEnabled(False)
+        helper_layout.addWidget(self.review_button)
+        root.addWidget(helper_bar)
         appearances = QWidget()
         appearance_layout = QVBoxLayout(appearances)
         appearance_layout.setContentsMargins(0, 0, 0, 0)
@@ -130,11 +139,15 @@ class ArtworkPage(QWidget):
             ("sprite", "A life in motion", "4 columns of 16 × 32 frames. One PNG, at least 64 × 128 px; 64 × 416 for romance."),
         ]:
             frame, content = card(title, description)
+            frame.setAcceptDrops(True)
+            frame.installEventFilter(self)
+            self._drop_frames[frame] = kind
             for caption in frame.findChildren(QLabel):
                 if caption.objectName() == "muted":
                     caption.setMinimumHeight(34)
             actions = QHBoxLayout()
-            actions.addWidget(button("Upload " + kind + " sheet", lambda checked=False, k=kind: self.upload(k), "primary"))
+            upload_btn = button("Upload " + kind + " sheet", lambda checked=False, k=kind: self.upload(k))
+            actions.addWidget(upload_btn)
             paint = button("Paint…", lambda checked=False, k=kind: self.paint(k))
             paint.setAccessibleName("Paint the " + kind + " sheet")
             actions.addWidget(paint)
@@ -148,7 +161,14 @@ class ArtworkPage(QWidget):
             select.setAccessibleName(kind.title() + " export source")
             select.currentIndexChanged.connect(lambda index, k=kind: self.select_source(k))
             content.addWidget(select)
-            options = button("Sheet options", lambda: None, "quiet")
+            options = button("Sheet options", lambda: None, "sheetOptions")
+            options.setStyleSheet(
+                f"QPushButton#sheetOptions {{ border-image: none; background: {COLORS['paper']}; border: 1px solid {COLORS['rule_strong']}; border-radius: 4px; color: {COLORS['text']}; font-weight: 500; padding: 4px 26px 4px 10px; min-height: 22px; text-align: left; }}"
+                f"QPushButton#sheetOptions:hover {{ border-image: none; background: {COLORS['hover']}; border-color: {COLORS['cedar_dark']}; }}"
+                f"QPushButton#sheetOptions:pressed {{ border-image: none; background: {COLORS['pressed']}; border-color: {COLORS['wood_outer']}; }}"
+                f"QPushButton#sheetOptions:focus {{ border-image: none; border: 1.5px solid {COLORS['gold']}; outline: none; }}"
+                f"QPushButton#sheetOptions::menu-indicator {{ subcontrol-origin: padding; subcontrol-position: right center; right: 6px; }}"
+            )
             menu = QMenu(options)
             review = menu.addAction("Detailed review…")
             review.triggered.connect(lambda checked=False, k=kind: self.open_review(k))
@@ -161,9 +181,10 @@ class ArtworkPage(QWidget):
             remove.triggered.connect(lambda checked=False, k=kind: self.remove(k))
             options.setMenu(menu)
             options.setAccessibleName(kind.title() + " sheet options")
-            content.addWidget(options)
+            content.addWidget(options, 0, Qt.AlignmentFlag.AlignLeft)
             content.addStretch()
-            self.cards[kind] = {"preview": preview, "info": info, "select": select, "prepare": prepare, "remove": remove,
+            self.cards[kind] = {"frame": frame, "upload": upload_btn, "preview": preview, "info": info,
+                                "select": select, "prepare": prepare, "remove": remove,
                                 "options": options, "export": export, "paint": paint}
             row.addWidget(frame, 1)
         root.addLayout(row)
@@ -188,7 +209,78 @@ class ArtworkPage(QWidget):
                 self.appearance_tabs.setCurrentIndex(index)
                 return
 
+    def _set_button_role(self, widget, role):
+        if widget.objectName() == role:
+            return
+        widget.setObjectName(role)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _set_drop_highlight(self, frame, active):
+        if frame.property("dropTarget") != active:
+            frame.setProperty("dropTarget", active)
+            frame.style().unpolish(frame)
+            frame.style().polish(frame)
+
+    def _dropped_png_path(self, mime_data):
+        if mime_data is None or not mime_data.hasUrls():
+            return None
+        for url in mime_data.urls():
+            if url.isLocalFile():
+                local = url.toLocalFile()
+                if local.lower().endswith(".png"):
+                    return local
+        return None
+
+    def eventFilter(self, watched, event):
+        kind = self._drop_frames.get(watched)
+        if kind is not None:
+            event_type = event.type()
+            if event_type in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+                if self._dropped_png_path(event.mimeData()) is not None:
+                    event.acceptProposedAction()
+                    self._set_drop_highlight(watched, True)
+                    return True
+            elif event_type == QEvent.Type.DragLeave:
+                self._set_drop_highlight(watched, False)
+                return True
+            elif event_type == QEvent.Type.Drop:
+                self._set_drop_highlight(watched, False)
+                path = self._dropped_png_path(event.mimeData())
+                if path is not None:
+                    event.acceptProposedAction()
+                    self.import_sheet_file(kind, path)
+                    return True
+        return super().eventFilter(watched, event)
+
+    def _merged_source_history(self, previous):
+        if not isinstance(previous, dict):
+            return []
+        history = deepcopy(previous.get("source_history", []))
+        source = previous.get("source")
+        if isinstance(source, dict) and source not in history:
+            history.append(deepcopy(source))
+        return history
+
+    def _refresh_appearance_tabs(self):
+        variants = self.window.document["artwork"].get("variants", {})
+        for index in range(self.appearance_tabs.count()):
+            variant = self.appearance_tabs.tabData(index)
+            if variant is None:
+                self.appearance_tabs.setTabText(index, "Default")
+                self.appearance_tabs.setTabToolTip(index, "Default character artwork.")
+                continue
+            name = APPEARANCE_VARIANTS[variant]
+            overrides = variants.get(variant, {})
+            has_override = bool(overrides.get("portrait") or overrides.get("sprite"))
+            self.appearance_tabs.setTabText(index, f"{name} •" if has_override else name)
+            self.appearance_tabs.setTabToolTip(
+                index,
+                f"{name} has custom artwork." if has_override else f"{name} inherits Default artwork.",
+            )
+
     def refresh(self, *_):
+        self._refresh_appearance_tabs()
         if self.variant is None:
             description = "Default artwork is required. Optional seasonal appearances use it wherever you haven't supplied a separate sheet."
         elif self.variant == "beach":
@@ -196,6 +288,7 @@ class ArtworkPage(QWidget):
         else:
             description = f"Optional {self.variant} appearance. Upload either or both sheets; unassigned artwork uses Default."
         self.appearance_info.setText(description)
+        populated = {}
         for kind, widgets in self.cards.items():
             record = self.artwork_set().get(kind)
             select = widgets["select"]
@@ -225,10 +318,12 @@ class ArtworkPage(QWidget):
             widgets["remove"].setText("Use default" if self.variant else "Remove sheet")
             widgets["export"].setEnabled(False)
             widgets["options"].setVisible(bool(record))
+            has_sheet = False
             try:
                 inherited = bool(self.variant and not record)
                 path = resolve_artwork(self.window.document, self.window.project_file, kind, variant=None if inherited else self.variant) if self.window.project_file else None
                 if path:
+                    has_sheet = True
                     info = inspect_artwork(path)
                     widgets["preview"].set_image(path)
                     origin = "Using Default · " if inherited else ""
@@ -246,13 +341,18 @@ class ArtworkPage(QWidget):
                     widgets["options"].show()
                 else:
                     widgets["preview"].set_image()
-                    widgets["info"].setText("Default sheet hasn't been uploaded yet." if inherited else "Upload a complete sheet to see all its frames.")
+                    widgets["info"].setText("Default sheet hasn't been uploaded yet." if inherited else "Upload or drop a complete PNG sheet to see all its frames.")
                     widgets["info"].setToolTip("")
                     widgets["info"].setVisible(inherited)
             except (ProjectError, ArtworkValidationError) as exc:
                 widgets["preview"].set_image()
                 widgets["info"].setText(str(exc))
                 widgets["info"].show()
+            populated[kind] = has_sheet
+            self._set_button_role(widgets["upload"], "" if has_sheet else "primary")
+        has_any = any(populated.values())
+        self.review_button.setEnabled(has_any)
+        self._set_button_role(self.review_button, "primary" if all(populated.values()) else "")
 
     def create_review(self, kind=None):
         """Resolve a copy: even legacy provenance normalization stays read-only."""
@@ -330,10 +430,14 @@ class ArtworkPage(QWidget):
                     copied = self.window.project_file.parent / relative
                     if hashlib.sha256(copied.read_bytes()).hexdigest() != expected_hash:
                         raise ProjectError("The exported artwork changed after preview. Load the template again before using it.")
-                records[kind] = {
+                record = {
                     "original": relative, "prepared": None, "selected": "original",
                     "source": source,
                 }
+                history = self._merged_source_history(self.artwork_set().get(kind))
+                if history:
+                    record["source_history"] = history
+                records[kind] = record
             self.artwork_set(create=True).update(records)
             self.changed.emit()
             self.refresh()
@@ -377,7 +481,7 @@ class ArtworkPage(QWidget):
         except (ArtworkValidationError, ProjectError, OSError) as exc:
             self.window.show_error("Could not save PNG copy", str(exc))
 
-    def _painting_references(self, kind, record):
+    def _painting_references(self, kind, record, *, parent_getter=None):
         """Tracing sources offered in the painter: the original upload and the game's villagers."""
         references = []
         original = record if isinstance(record, str) else record.get("original") if isinstance(record, dict) else None
@@ -386,7 +490,8 @@ class ArtworkPage(QWidget):
             references.append(("Original upload", lambda: (open_png(path.read_bytes()), "Original upload")))
 
         def from_game():
-            dialog = ArtworkTemplateDialog(APPEARANCE_VARIANTS.get(self.variant, "Default"), self)
+            owner = parent_getter() if parent_getter is not None else self
+            dialog = ArtworkTemplateDialog(APPEARANCE_VARIANTS.get(self.variant, "Default"), owner or self, comparison=True)
             try:
                 if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.loaded:
                     return None
@@ -403,6 +508,18 @@ class ArtworkPage(QWidget):
             return
         project_file = self.window.project_file
         record = self.artwork_set().get(kind)
+        if isinstance(record, dict) and record.get("painted") and record.get("selected", "original") != "painted":
+            selected_name = "prepared copy" if record.get("selected") == "prepared" else "original upload"
+            answer = QMessageBox.question(
+                self,
+                f"Replace painted {kind} sheet?",
+                f"You already have a painted {kind} sheet, while the {selected_name} is currently selected. "
+                f"Painting now will start from the {selected_name} and replace your existing painted version if you save. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         inherited = bool(self.variant and not record)
         base_record = self.window.document["artwork"].get(kind) if inherited else record
         try:
@@ -418,9 +535,16 @@ class ArtworkPage(QWidget):
             return
         appearance = APPEARANCE_VARIANTS.get(self.variant, "Default")
         context = f"{appearance} appearance" + (" · starting from Default" if inherited else "")
-        dialog = PixelPainterDialog(document, kind=kind, title=f"Paint the {kind} sheet", context=context,
-                                    save_text="Use painted sheet", max_bytes=MAX_ARTWORK_BYTES,
-                                    references=self._painting_references(kind, base_record), parent=self)
+        painter_holder = []
+        dialog = PixelPainterDialog(
+            document, kind=kind, title=f"Paint the {kind} sheet", context=context,
+            save_text="Use painted sheet", max_bytes=MAX_ARTWORK_BYTES,
+            references=self._painting_references(
+                kind, base_record, parent_getter=lambda: painter_holder[0] if painter_holder else self
+            ),
+            parent=self,
+        )
+        painter_holder.append(dialog)
         if restored:
             dialog.show_message("Your layers from last time are back.")
         try:
@@ -453,29 +577,32 @@ class ArtworkPage(QWidget):
         finally:
             dialog.deleteLater()
 
+    def import_sheet_file(self, kind, path):
+        if not path:
+            return False
+        try:
+            inspect_artwork(path)
+            if not self.window.ensure_saved():
+                return False
+            previous = self.artwork_set().get(kind)
+            relative = import_artwork(path, self.window.project_file, kind)
+            record = {"original": relative, "prepared": None, "selected": "original"}
+            history = self._merged_source_history(previous)
+            if history:
+                record["source_history"] = history
+            self.artwork_set(create=True)[kind] = record
+            self.changed.emit()
+            self.refresh()
+            return True
+        except (ArtworkValidationError, ProjectError, OSError) as exc:
+            self.window.show_error("Artwork needs attention", str(exc))
+            return False
+
     def upload(self, kind):
         path, _ = QFileDialog.getOpenFileName(self, "Choose a complete " + kind + " sheet", "", "PNG artwork (*.png)")
         if not path:
             return
-        try:
-            inspect_artwork(path)
-            if not self.window.ensure_saved():
-                return
-            previous = self.artwork_set().get(kind)
-            relative = import_artwork(path, self.window.project_file, kind)
-            record = {"original": relative, "prepared": None, "selected": "original"}
-            if isinstance(previous, dict):
-                history = deepcopy(previous.get("source_history", []))
-                source = previous.get("source")
-                if isinstance(source, dict) and source not in history:
-                    history.append(deepcopy(source))
-                if history:
-                    record["source_history"] = history
-            self.artwork_set(create=True)[kind] = record
-            self.changed.emit()
-            self.refresh()
-        except (ArtworkValidationError, ProjectError) as exc:
-            self.window.show_error("Artwork needs attention", str(exc))
+        self.import_sheet_file(kind, path)
 
     def prepare(self, kind):
         if not self.window.project_file:
@@ -495,7 +622,7 @@ class ArtworkPage(QWidget):
             try:
                 if dialog.exec() != QDialog.DialogCode.Accepted:
                     return
-                # Imports use content-addressed names and safe containment checks.
+
                 relative = import_artwork(dialog.prepared, self.window.project_file, kind)
                 if isinstance(record, str):
                     record = {"original": record}

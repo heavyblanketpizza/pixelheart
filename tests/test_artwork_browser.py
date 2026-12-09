@@ -268,7 +268,7 @@ class SheetBrowserTests(QtTestCase):
             rendered = browser.preview.grab().toImage()
             ratio = rendered.devicePixelRatio()
             position = cell.center()
-            # An unselected cell renders the original sheet pixels, not a collage.
+
             self.assertEqual(rendered.pixelColor(round(position.x() * ratio), round(position.y() * ratio)).getRgb(), colors[last])
             QTest.mouseClick(browser.preview, Qt.MouseButton.LeftButton, pos=position)
             self.assertEqual(browser.current_frame, last)
@@ -279,6 +279,28 @@ class SheetBrowserTests(QtTestCase):
             self.assertEqual(browser.preview.height(), focused_height)
             self.assert_frame_color(browser, last, colors[last])
             self.assertEqual(path.read_bytes(), original)
+
+    def test_small_sheet_cells_use_thin_selection_border_and_same_sheet_reload_retains_state(self):
+        browser = self.browser("sprite")
+        path, _ = self.sheet("sprite", rows=13)
+        other, _ = self.sheet("sprite", rows=4)
+        browser.set_image(path)
+        browser.show()
+        self.application.processEvents()
+        browser.sheet_layout.setChecked(True)
+        browser.select_frame(21)
+        cell = browser.preview.sheet_cell_rect(21).adjusted(0, 0, -1, -1)
+        outer_w, inner_w = browser.preview._selection_pen_widths(cell)
+        self.assertLessEqual(outer_w, 2)
+        self.assertEqual(inner_w, 1)
+        # Reloading the same image path and dimensions retains current_frame and sheet_layout.
+        browser.set_image(path)
+        self.assertEqual(browser.current_frame, 21)
+        self.assertTrue(browser.sheet_layout.isChecked())
+        # Loading a different sheet resets both.
+        browser.set_image(other)
+        self.assertEqual(browser.current_frame, 0)
+        self.assertFalse(browser.sheet_layout.isChecked())
 
 
 if __name__ == "__main__":

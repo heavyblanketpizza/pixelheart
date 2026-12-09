@@ -187,7 +187,7 @@ class FurnitureCollectionEditorTests(QtTestCase):
         self.assertFalse(canvas.interaction_overlays()[-1]["present"])
         dialog.draft.rotate_furniture(identity)
         self.assertEqual((canvas.interaction_overlays()[0]["x"], canvas.interaction_overlays()[0]["y"]), (7, 7))
-        canvas.grab()  # Exercise the actual painter with the current guides.
+        canvas.grab()
 
 
 if __name__ == "__main__":

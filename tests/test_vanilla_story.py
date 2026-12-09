@@ -197,10 +197,10 @@ class VanillaStoryTests(unittest.TestCase):
 
     def test_cancellation_symlinks_and_asset_cache_invalidation(self):
         town = self.root / 'Data/Events/Town.xnb'
-        # Two same-size writes can land in the same filesystem clock tick.
+
         with patch('meetcute_core.vanilla_story.stat_key', return_value=('same metadata',)):
             bundle = self.load({'Town': {'a/f Abigail 500': scene()}})
-            bundle['source']['assets'].clear()  # Editing the result cannot change the cache.
+            bundle['source']['assets'].clear()
             with self.assertRaises(ValueError):
                 load_vanilla_story('abigail', self.root, cancelled=lambda: True)
             town.write_bytes(dictionary_xnb({'b/f Abigail 500': scene()}))
@@ -356,6 +356,43 @@ class VanillaStoryTests(unittest.TestCase):
         with self.assertRaises(VanillaStoryError) as context:
             preview_vanilla_initialization(character, bundle, keys)
         self.assertEqual(context.exception.issues[0]['field'], 'life.dialogues')
+
+    def test_dialog_resets_event_title_on_reload_and_updates_source_on_reference_scene_failure(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        from meetcute.vanilla_story import VanillaSourceDialog, VanillaStoryDialog
+
+        app = QApplication.instance() or QApplication([])
+        settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
+        with patch("meetcute.vanilla_story.game_import_settings", return_value=settings), \
+                patch("meetcute.vanilla_story.discover_game_root", return_value=None), \
+                patch("meetcute.vanilla_story.load_vanilla_story", side_effect=ValueError("No install")):
+            dialog = VanillaStoryDialog(new_project()["character"])
+            self.addCleanup(dialog.deleteLater)
+            dialog.event_title.setText("Abigail · 2 hearts · Pelican Town")
+            dialog.reload()
+            self.assertEqual(dialog.event_title.text(), "Choose an event to inspect its original scene.")
+            dialog.reject()
+            while dialog.worker is not None or dialog.scene_worker is not None:
+                app.processEvents()
+
+            reference = {
+                "key": "1", "event_id": "1", "event_key": "1/f Abigail 500",
+                "location": "Town", "hearts": 2, "phase": "friendship",
+                "npc": {"id": "abigail", "name": "Abigail"},
+                "actors": [{"name": "Abigail", "x": 10, "y": 10, "facing": 2}],
+                "transcript": "Abigail: Hello.", "warnings": [], "script": "none/0 0/Abigail 10 10 2/end",
+            }
+            source_dialog = VanillaSourceDialog(reference)
+            self.addCleanup(source_dialog.deleteLater)
+            source_dialog.scene_failed(source_dialog._scene_token, "Locate Stardew Valley")
+            self.assertEqual(source_dialog.source.text(), "Game source unavailable")
+            self.assertEqual(source_dialog.change_source_button.text(), "Locate game…")
+            source_dialog.reject()
+            while source_dialog.worker is not None or source_dialog.scene_worker is not None:
+                app.processEvents()
 
 
 if __name__ == '__main__':

@@ -222,8 +222,8 @@ class InteriorLibraryUndoTests(QtTestCase):
         from meetcute_core.interiors import normalize_interior
         self.remember()
         dialog = self.editor()
-        # The original one-tile-wide chair fits at the room's right edge. It
-        # exists only in undo history when its refreshed width becomes two.
+
+
         self.assertTrue(dialog.place_furniture_once("(F)Test.Chair", 11, 7, 0))
         dialog.remove_selected()
         self.choose_slate(dialog)

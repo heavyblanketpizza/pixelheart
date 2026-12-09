@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 
 from .game_scene_assets import content_root
+from .installation import format_smapi_version, loads_smapi_json
 
 MAX_METADATA_BYTES = 2 * 1024 * 1024
 SYSTEM_CANDIDATES = (Path("/Applications/Stardew Valley.app"),)
@@ -63,18 +64,26 @@ def _content_patcher(mods):
     scanned = 0
     for directory, subdirs, files in os.walk(mods, followlinks=False):
         depth = len(Path(directory).relative_to(mods).parts)
-        subdirs[:] = [] if depth >= 2 else [name for name in subdirs if not name.startswith(".")]
+        subdirs[:] = [] if depth >= 2 else [
+            name for name in subdirs
+            if not name.startswith(".") and not (Path(directory) / name).is_symlink()
+        ]
         scanned += 1
         if scanned > 512:
             break
-        if "manifest.json" not in files:
+        manifest_name = next((name for name in files if name.lower() == "manifest.json"), None)
+        if manifest_name is None:
+            continue
+        subdirs[:] = []
+        raw = _read_small(Path(directory) / manifest_name, 1024 * 1024)
+        if not raw:
             continue
         try:
-            manifest = json.loads(_read_small(Path(directory) / "manifest.json", 1024 * 1024) or "null")
+            manifest = loads_smapi_json(raw)
         except ValueError:
             continue
         if isinstance(manifest, dict) and str(manifest.get("UniqueID", "")).casefold() == _CONTENT_PATCHER:
-            return str(manifest.get("Version") or "unknown")
+            return format_smapi_version(manifest.get("Version"))
     return None
 
 

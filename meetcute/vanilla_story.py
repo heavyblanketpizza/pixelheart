@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal, QThread, QTimer, QSignalBlocker
+from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
     QListWidget, QListWidgetItem, QPlainTextEdit, QSizePolicy, QSplitter,
@@ -31,6 +32,32 @@ from .story_icons import story_icon
 
 LEGACY_GAME_KEY = "localGame/installationFolder"
 CATEGORIES = {"heart_event": "Heart event", "continuation": "Follow-up", "branch": "Branch", "appearance": "Other appearance"}
+_MONO_FAMILIES = (
+    "Menlo", "SF Mono", "Monaco", "Consolas", "Cascadia Mono",
+    "DejaVu Sans Mono", "Liberation Mono", "Courier New",
+)
+
+
+def _fixed_font_family() -> str | None:
+    installed = set(QFontDatabase.families())
+    for candidate in _MONO_FAMILIES:
+        if candidate in installed:
+            return candidate
+    fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family().strip()
+    if fixed and fixed.casefold() != "monospace" and fixed in installed:
+        return fixed
+    return None
+
+
+def _set_tone(widget, tone=""):
+    value = tone or ""
+    if widget.property("tone") != value:
+        widget.setProperty("tone", value)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+        widget.update()
 
 
 def _story_counts(counts, *, drafts=False):
@@ -91,8 +118,8 @@ def _scenery(entry, preferred, exported, farmer_gender, cancelled):
         "story": {"actors": deepcopy(entry.get("actors", [])), "music": entry.get("music", "none")},
     }
     document = new_project()
-    # Never let the selected project NPC's aliases substitute private artwork
-    # for an original game actor in this source reference.
+
+
     document["character"].update(name="Source reference", internal_name="SourceReference")
     result = resolve_scene_preview(document, None, source_event, game_root=folder, farmer_gender=farmer_gender)
     if cancelled():
@@ -122,8 +149,8 @@ class _ReferenceStage(StageCanvas):
     """Keep source positions immutable while allowing camera inspection."""
 
     def fit(self):
-        # This stage shares the dialog with a transcript, so its compact height
-        # needs less vertical context than the full authoring workspace.
+
+
         xs = [actor.get("x", 0) for actor in self.actors] or [8]
         ys = [actor.get("y", 0) for actor in self.actors] or [6]
         columns, rows = max(18, max(xs) - min(xs) + 6), max(8, max(ys) - min(ys) + 6)
@@ -157,8 +184,8 @@ class VanillaStoryDialog(QDialog):
         self._pending_catalog = self._pending_scene = None
         self.settings = game_import_settings()
         connection = game_connection()
-        # The shared game connection wins; this dialog's older remembered
-        # folder is only a fallback for installations it discovered itself.
+
+
         self.game_root = connection.folder() if connection.state() == "connected" else self._setting(LEGACY_GAME_KEY)
         self.export_root = self._setting(LocalGameSourceWidget.SETTINGS_KEY)
         self.setWindowTitle("Original vanilla event" if reference is not None else "Story from a vanilla NPC")
@@ -208,6 +235,7 @@ class VanillaStoryDialog(QDialog):
         selection_layout.addWidget(self.show_appearances)
         self.events = QListWidget()
         self.events.setWordWrap(True)
+        self.events.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.events.setMinimumWidth(190)
         self.events.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.events.setAccessibleName("Vanilla scenes to use as a template")
@@ -230,13 +258,20 @@ class VanillaStoryDialog(QDialog):
         stage = QWidget()
         stage_layout = QVBoxLayout(stage)
         stage_layout.setContentsMargins(0, 0, 0, 0)
+        stage_layout.setSpacing(4)
         self.canvas = _ReferenceStage()
         self.canvas.set_header_visible(False)
         self.canvas.setAccessibleName("Original event staging, read-only")
-        # The compact fit uses eight tile rows; leave room for 16px tiles and
-        # the canvas's 30px footer without cropping the cast.
         self.canvas.setMinimumHeight(160)
         stage_layout.addWidget(self.canvas, 1)
+        stage_controls = QHBoxLayout()
+        stage_controls.setContentsMargins(0, 0, 0, 0)
+        stage_controls.addStretch()
+        self.fit_cast_button = button("Fit cast", self.canvas.fit, "quiet")
+        self.fit_map_button = button("Fit map", self.canvas.fit_map, "quiet")
+        stage_controls.addWidget(self.fit_cast_button)
+        stage_controls.addWidget(self.fit_map_button)
+        stage_layout.addLayout(stage_controls)
         camera = QHBoxLayout()
         self.farmer = QComboBox()
         self.farmer.addItem("Woman farmer", "female")
@@ -244,8 +279,6 @@ class VanillaStoryDialog(QDialog):
         self.farmer.setAccessibleName("Farmer gender for source scene and dialogue preview")
         camera.addWidget(self.farmer)
         camera.addStretch()
-        camera.addWidget(button("Fit cast", self.canvas.fit, "quiet"))
-        camera.addWidget(button("Fit map", self.canvas.fit_map, "quiet"))
         detail_layout.addLayout(camera)
         self.stage_panel = stage
         stage.hide()
@@ -256,6 +289,12 @@ class VanillaStoryDialog(QDialog):
         for key, title in (("transcript", "Scene"), ("conditions", "Conditions"), ("warnings", "Adaptation notes"), ("script", "Original script")):
             text = QPlainTextEdit()
             text.setReadOnly(True)
+            if key == "script":
+                mono_family = _fixed_font_family()
+                if mono_family:
+                    text.setFont(QFont(mono_family))
+                    escaped = mono_family.replace("\\", "\\\\").replace('"', '\\"')
+                    text.setStyleSheet(f'QPlainTextEdit {{ font-family: "{escaped}"; }}')
             text.setAccessibleName("Original event " + title.lower())
             self.texts[key] = text
             self.details.addTab(text, story_icon({"transcript": "scene", "conditions": "trigger", "warnings": "aftermath", "script": "storyline"}[key]), title)
@@ -288,6 +327,10 @@ class VanillaStoryDialog(QDialog):
         self.mode.currentIndexChanged.connect(self.update_summary)
         self.farmer.currentIndexChanged.connect(self.refresh_event)
         QTimer.singleShot(0, self, self.reload)
+
+    def _set_status(self, text, tone=""):
+        self.status.setText(text)
+        _set_tone(self.status, tone)
 
     def _setting(self, key):
         value = self.settings.value(key, "")
@@ -329,10 +372,11 @@ class VanillaStoryDialog(QDialog):
         self.bundle = None
         self.entries = []
         self.events.clear()
+        self.event_title.setText("Choose an event to inspect its original scene.")
         for text in self.texts.values():
             text.clear()
         self.mapping.setText(f"{self.npc.currentText()} → {self.target_character.get('name') or 'your character'} · editable adaptation drafts")
-        self.status.setText("Reading original relationship events…")
+        self._set_status("Reading original relationship events…")
         self._pending_catalog = (self._catalog_token, self.npc.currentData(), self.game_root, self.export_root)
         if self.worker is not None:
             self.worker.requestInterruption()
@@ -372,14 +416,14 @@ class VanillaStoryDialog(QDialog):
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Unchecked if entry.get("optional") else Qt.CheckState.Checked)
                 self.events.addItem(item)
-        self.status.setText("Original scenes stay as references. Imported drafts need adaptation review before export.")
+        self._set_status("Original scenes stay as references. Imported drafts need adaptation review before export.")
         self.filter_events()
         self.update_summary()
 
     def catalog_failed(self, token, message):
         if self.closing or token != self._catalog_token:
             return
-        self.status.setText("Couldn’t read these events. " + message)
+        self._set_status("Couldn’t read these events. " + message, "error")
         self.source.setText("Game source unavailable")
         self.change_source_button.setText("Locate game…")
 
@@ -491,7 +535,7 @@ class VanillaStoryDialog(QDialog):
         self.texts["script"].setPlainText("\n\n──────────\n\n".join(scripts))
         self._scene_token += 1
         self._pending_scene = (self._scene_token, deepcopy(entry), self.game_root, self.export_root, self.farmer.currentData())
-        self.status.setText("Loading original scene artwork…")
+        self._set_status("Loading original scene artwork…")
         self.stage_panel.hide()
         if self.scene_worker is not None:
             self.scene_worker.requestInterruption()
@@ -526,16 +570,20 @@ class VanillaStoryDialog(QDialog):
             self.canvas.fit_map()
         self.stage_panel.setVisible(assets.get("background") is not None)
         if assets.get("background") is None:
-            self.status.setText("The original script is available; map artwork for this scene is unavailable.")
+            self._set_status("The original script is available; map artwork for this scene is unavailable.", "warning")
         elif len(visible) < len(actors):
-            self.status.setText("Offstage actors are omitted from the map preview. Their original positions remain in the source script.")
+            self._set_status("Offstage actors are omitted from the map preview. Their original positions remain in the source script.", "warning")
         else:
-            self.status.setText("Read-only original scene." if self.reference is not None else
-                               "Original scenes stay as references. Imported drafts need adaptation review before export.")
+            self._set_status("Read-only original scene." if self.reference is not None else
+                             "Original scenes stay as references. Imported drafts need adaptation review before export.")
 
     def scene_failed(self, token, message):
         if not self.closing and token == self._scene_token:
-            self.status.setText("The original script is available; its map preview could not load. " + message)
+            self._set_status("The original script is available; its map preview could not load. " + message, "warning")
+            if self.reference is not None:
+                self.source.setText("Game source unavailable")
+                self.source.setToolTip("")
+                self.change_source_button.setText("Locate game…")
 
     def scene_finished(self):
         worker, self.scene_worker = self.scene_worker, None
@@ -552,8 +600,8 @@ class VanillaStoryDialog(QDialog):
         if self.reference is not None or self.use_button is None or not self.use_button.isEnabled():
             return
         try:
-            # Validate the complete selection without changing the project;
-            # the workshop applies it to its latest snapshot after acceptance.
+
+
             if self.mode.currentData() == "initialize":
                 impact = preview_vanilla_initialization(self.target_character, self.bundle, self.selected_event_keys())
                 initialize_vanilla_story(self.target_character, self.bundle, self.selected_event_keys())
@@ -562,7 +610,7 @@ class VanillaStoryDialog(QDialog):
             else:
                 apply_vanilla_story(self.target_character, self.bundle, self.selected_event_keys())
         except ValueError as exc:
-            self.status.setText(str(exc))
+            self._set_status(str(exc), "error")
             return
         super().accept()
 
@@ -599,7 +647,7 @@ class VanillaStoryDialog(QDialog):
                 if worker is not None:
                     worker.requestInterruption()
             self.buttons.setEnabled(False)
-            self.status.setText("Stopping local preview…")
+            self._set_status("Stopping local preview…")
         self._finish_close()
 
     def _finish_close(self):

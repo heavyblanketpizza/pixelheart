@@ -104,7 +104,7 @@ def rectangle_mask(x0, y0, x1, y1, *, filled, bounds):
 
 def ellipse_mask(x0, y0, x1, y1, *, filled, bounds):
     left, top, right, bottom = _ordered(x0, y0, x1, y1)
-    # Draw unclipped first so a partly off-canvas ellipse keeps its true shape.
+
     shape = Image.new("L", (right - left + 1, bottom - top + 1))
     ImageDraw.Draw(shape).ellipse((0, 0, right - left, bottom - top), fill=255 if filled else None, outline=255, width=1)
     clipped = _clip((left, top, right + 1, bottom + 1), bounds)

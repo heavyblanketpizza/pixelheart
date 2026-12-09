@@ -11,11 +11,11 @@ from pathlib import Path
 
 from PIL import Image
 from PIL.ImageQt import ImageQt
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QListWidget,
-    QListWidgetItem, QMenu, QPushButton, QScrollArea, QSpinBox, QToolButton, QVBoxLayout, QWidget,
+    QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSpinBox, QToolButton, QVBoxLayout, QWidget,
 )
 
 from meetcute_core.spouse_patio import (
@@ -41,6 +41,15 @@ def to_pixmap(image):
 def game_folder():
     connection = game_connection()
     return connection.folder() if connection.state() == "connected" else None
+
+
+def _patio_has_content(patio) -> bool:
+    if not isinstance(patio, dict):
+        return False
+    layers = patio.get("layers", {})
+    if any(cell is not None for name in LAYERS for cell in layers.get(name, [])):
+        return True
+    return bool(patio.get("animation", {}).get("frames"))
 
 
 class PatioPalette(QWidget):
@@ -105,10 +114,11 @@ class PatioPalette(QWidget):
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, "Choose where\npieces come from.")
             return
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.drawPixmap(self.rect(), self.pixmap)
         cell = 16 * self.SCALE
         x, y, width, height = self.selection
-        painter.setPen(QPen(QColor(COLORS["text"]), 3))
+        painter.setPen(QPen(QColor(COLORS["accent"]), 2))
         painter.drawRect(x * cell + 1, y * cell + 1, width * cell - 2, height * cell - 2)
 
 
@@ -122,6 +132,7 @@ class PatioCanvas(QWidget):
     def __init__(self):
         super().__init__()
         self.pixmap = QPixmap()
+        self.sprite = QPixmap()
         self.origin = (16, 16)
         self.scale = 3
         self.stand = (2, 3)
@@ -154,7 +165,8 @@ class PatioCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(event.rect(), QColor("#ebe6dc"))
+        painter.fillRect(event.rect(), QColor(COLORS["canvas_bg"]))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.drawPixmap(self.rect(), self.pixmap)
         area = self.cell_rect(0, 0).united(self.cell_rect(SIZE - 1, SIZE - 1))
         for x, y in self.missing:
@@ -163,17 +175,24 @@ class PatioCanvas(QWidget):
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(target, Qt.AlignmentFlag.AlignCenter, "?")
         if self.show_grid:
-            painter.setPen(QPen(QColor(56, 41, 66, 70), 1))
+            grid_color = QColor(COLORS["outline"])
+            grid_color.setAlpha(70)
+            painter.setPen(QPen(grid_color, 1))
             for x in range(SIZE):
                 for y in range(SIZE):
                     painter.drawRect(self.cell_rect(x, y))
-        painter.setPen(QPen(QColor(COLORS["text"]), 2))
+        painter.setPen(QPen(QColor(COLORS["canvas_frame"]), 2))
         painter.drawRect(area.adjusted(-1, -1, 1, 1))
-        stand = self.cell_rect(*self.stand).adjusted(6, 6, -6, -6)
-        painter.setPen(QPen(QColor("#d03a3a"), 3))
+        stand_cell = self.cell_rect(*self.stand)
+        stand = stand_cell.adjusted(6, 6, -6, -6)
+        painter.setPen(QPen(QColor(COLORS["accent"]), 3))
         painter.drawEllipse(stand)
+        if not self.sprite.isNull():
+            sprite_rect = QRect(stand_cell.left(), stand_cell.top() - stand_cell.height(),
+                                stand_cell.width(), stand_cell.height() * 2)
+            painter.drawPixmap(sprite_rect, self.sprite)
         if self.hover is not None:
-            painter.setPen(QPen(QColor("#ae5479"), 2))
+            painter.setPen(QPen(QColor(COLORS["accent"]), 2))
             painter.drawRect(self.cell_rect(*self.hover).adjusted(1, 1, -1, -1))
 
     def mousePressEvent(self, event):
@@ -223,6 +242,7 @@ class SpriteFrames(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.fillRect(event.rect(), QColor(COLORS["highlight"]))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.drawPixmap(self.rect(), self.pixmap)
         painter.setPen(QPen(QColor(COLORS["rule"]), 1))
         for index in range(self.columns * self.rows):
@@ -290,11 +310,14 @@ class PatioEditor(QWidget):
         self.layer = view.get("layer", "Back")
         self.tool = view.get("tool", "paint")
         self.own_sheet = view.get("own_sheet") or (self.patio or {}).get("sheets", {}).get(OWN_KEY)
+        self._initial_source = view.get("source", "")
         self.choices = []
         self._textures = {}
         self._context = None
         self._stroke = False
         self._stroke_changed = False
+        self._disposed = False
+        self._preview_playing = True
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
@@ -302,10 +325,41 @@ class PatioEditor(QWidget):
         root.addLayout(self.stack_host, 1)
         self._build_empty()
         self._build_editor(view)
-        game_connection().changed.connect(self.refresh_game)
+        if sprite_path is not None:
+            self.set_sprite(sprite_path)
+        self._game_connection = game_connection()
+        self._game_changed_connection = self._game_connection.changed.connect(self.refresh_game)
         self.refresh_game()
 
-    # --- layout ---------------------------------------------------------
+    def dispose(self):
+        if self._disposed:
+            return
+        self._disposed = True
+        self.preview_timer.stop()
+        conn = getattr(self, "_game_changed_connection", None)
+        if conn is not None:
+            self._game_changed_connection = None
+            try:
+                QObject.disconnect(conn)
+            except (RuntimeError, TypeError):
+                pass
+
+    def hideEvent(self, event):
+        self.preview_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if (not self._disposed and self.patio is not None and self._preview_playing
+                and self.patio["animation"]["frames"] and self.sprite_frames.columns
+                and not self.preview_timer.isActive()):
+            self.advance_preview(restart=True)
+
+    def closeEvent(self, event):
+        self.dispose()
+        super().closeEvent(event)
+
+
 
     def _build_empty(self):
         self.empty, content = card("They don't have a patio yet",
@@ -331,7 +385,7 @@ class PatioEditor(QWidget):
         self.stack_host.addWidget(self.empty_page)
 
     def _build_editor(self, view):
-        # One scroll area for the whole patio, so a short window never overlaps its parts.
+
         self.editor = QScrollArea()
         self.editor.setWidgetResizable(True)
         self.editor.setFrameShape(QScrollArea.Shape.NoFrame)
@@ -427,6 +481,7 @@ class PatioEditor(QWidget):
         self.source.currentIndexChanged.connect(self.select_source)
         side.addWidget(self.source)
         self.palette = PatioPalette()
+        self.palette.selected.connect(lambda: self.set_tool("paint"))
         palette_scroll = QScrollArea()
         palette_scroll.setWidget(self.palette)
         palette_scroll.setMinimumWidth(16 * PatioPalette.SCALE * 8 + 24)
@@ -445,6 +500,7 @@ class PatioEditor(QWidget):
         body.addLayout(side)
         layout.addLayout(body, 1)
         self.notice = label("", "notice", True)
+        self.notice.hide()
         layout.addWidget(self.notice)
         layout.addWidget(self._build_activity())
         self.stack_host.addWidget(self.editor)
@@ -492,6 +548,17 @@ class PatioEditor(QWidget):
         self.frame_list.currentRowChanged.connect(self.select_frame)
         chosen.addWidget(self.frame_list)
         frame_row = QHBoxLayout()
+        frame_row.setSpacing(6)
+        self.move_frame_left_button = button("◀", lambda: self.move_frame(-1), "quiet")
+        self.move_frame_left_button.setAccessibleName("Move frame earlier")
+        self.move_frame_left_button.setToolTip("Move selected frame earlier")
+        self.move_frame_left_button.setFixedWidth(34)
+        frame_row.addWidget(self.move_frame_left_button)
+        self.move_frame_right_button = button("▶", lambda: self.move_frame(1), "quiet")
+        self.move_frame_right_button.setAccessibleName("Move frame later")
+        self.move_frame_right_button.setToolTip("Move selected frame later")
+        self.move_frame_right_button.setFixedWidth(34)
+        frame_row.addWidget(self.move_frame_right_button)
         self.duration = QSpinBox()
         self.duration.setRange(1, 60000)
         self.duration.setSingleStep(50)
@@ -514,10 +581,16 @@ class PatioEditor(QWidget):
             line.addWidget(label(axis, "muted"))
             line.addWidget(widget)
             offsets.addLayout(line)
+        self.reset_offset_button = button("Reset offset", self.reset_offset, "quiet")
+        self.reset_offset_button.setToolTip("Reset pixel nudge back to 0, 0")
+        offsets.addWidget(self.reset_offset_button)
         self.preview = label("")
         self.preview.setFixedSize(FRAME_SIZE[0] * 3 + 16, FRAME_SIZE[1] * 3 + 16)
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         offsets.addWidget(self.preview)
+        self.play_preview_button = button("Pause", self.toggle_preview_playback, "quiet")
+        self.play_preview_button.setAccessibleName("Play or pause patio animation preview")
+        offsets.addWidget(self.play_preview_button)
         offsets.addStretch()
         panel.addLayout(offsets)
         content.addWidget(self.animation_panel)
@@ -527,7 +600,7 @@ class PatioEditor(QWidget):
         self.preview_timer.timeout.connect(self.advance_preview)
         return frame
 
-    # --- state ----------------------------------------------------------
+
 
     @property
     def root(self):
@@ -540,6 +613,8 @@ class PatioEditor(QWidget):
     def set_sprite(self, path):
         self.sprite_frames.load(path if path and Path(path).is_file() else None)
         self.no_sprite.setVisible(not self.sprite_frames.columns)
+        self.canvas.sprite = self.sprite_frames.frame(0)
+        self.canvas.update()
         self.refresh_frames()
 
     def refresh_game(self):
@@ -560,7 +635,8 @@ class PatioEditor(QWidget):
         self.start_game_action.setEnabled(bool(folder))
         self._textures.clear()
         self._context = None
-        previous = self.source.currentText()
+        previous = self.source.currentText() or self._initial_source
+        self._initial_source = ""
         self.choices = []
         if folder:
             try:
@@ -578,14 +654,18 @@ class PatioEditor(QWidget):
         self.select_source()
         self.show_state()
 
-    def show_state(self):
+    def show_state(self, *, reset_activity=False):
         self.empty_page.setVisible(self.patio is None)
         self.editor.setVisible(self.patio is not None)
         if self.patio is None:
+            self.preview_timer.stop()
             return
         animation = self.patio["animation"]
         self.activity.blockSignals(True)
-        self.activity.setCurrentIndex(1 if animation["frames"] else self.activity.currentIndex())
+        if animation["frames"]:
+            self.activity.setCurrentIndex(1)
+        elif reset_activity:
+            self.activity.setCurrentIndex(0)
         self.activity.blockSignals(False)
         self.animation_panel.setVisible(self.activity.currentData() == "animate")
         for widget, value in ((self.offset_x, animation["offset"][0]), (self.offset_y, animation["offset"][1])):
@@ -633,7 +713,7 @@ class PatioEditor(QWidget):
             outside = context["front"].copy()
             outside.paste((0, 0, 0, 0), (*origin, origin[0] + SIZE * 16, origin[1] + SIZE * 16))
         else:
-            image, origin = Image.new("RGBA", ((SIZE + 2) * 16, (SIZE + 2) * 16), "#e0dacf"), (16, 16)
+            image, origin = Image.new("RGBA", ((SIZE + 2) * 16, (SIZE + 2) * 16), COLORS["checker_b"]), (16, 16)
             outside = None
         image.paste((0, 0, 0, 0), (*origin, origin[0] + SIZE * 16, origin[1] + SIZE * 16))
         image.alpha_composite(back, origin)
@@ -647,22 +727,22 @@ class PatioEditor(QWidget):
         self.canvas.load(image, origin)
         self._fit_canvas_area()
         issues = patio_issues(self.patio, self.character, self.root)
-        self.notice.setText(next((message for level, _field, message in issues if level == "error"), ""))
-        self.notice.setVisible(bool(self.notice.text()))
+        error_message = next((message for level, _field, message in issues if level == "error"), "")
+        self._set_notice(error_message, tone="error" if error_message else "")
 
     def change_zoom(self, *_):
         self.canvas.set_scale(self.zoom.currentData())
         self._fit_canvas_area()
 
     def _fit_canvas_area(self):
-        self.canvas_area.setMinimumHeight(min(self.canvas.height() + 8, 720))
+        self.canvas_area.setMinimumHeight(min(self.canvas.height() + 8, 340))
 
     def commit(self):
         if self.patio is not None:
             self.render()
         self.changed.emit(prune_sheets(deepcopy(self.patio)) if self.patio is not None else None)
 
-    # --- starting points --------------------------------------------------
+
 
     def start_from_farm(self):
         folder = game_folder()
@@ -715,23 +795,48 @@ class PatioEditor(QWidget):
         if self.own_sheet and self.patio is None:
             patio["sheets"].setdefault(OWN_KEY, dict(self.own_sheet))
         self.patio = normalize_patio(patio)
-        self.show_state()
+        self.show_state(reset_activity=True)
         self.commit()
 
     def remove_patio(self):
+        if self.patio is None:
+            return
+        if _patio_has_content(self.patio):
+            answer = QMessageBox.question(
+                self,
+                "Remove spouse patio",
+                "Remove this patio and clear its painted tiles and animation?\n\n"
+                "You can still undo this from Edit → Undo.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         self.patio = None
-        self.show_state()
+        self.show_state(reset_activity=True)
         self.commit()
 
+    def _set_notice(self, message, *, tone=""):
+        self.notice.setText(message)
+        if self.notice.property("tone") != tone:
+            self.notice.setProperty("tone", tone)
+            style = self.notice.style()
+            if style is not None:
+                style.unpolish(self.notice)
+                style.polish(self.notice)
+        self.notice.setVisible(bool(message))
+
     def show_problem(self, message):
-        target = self.notice if self.patio is not None else self.empty_game_note
-        target.setText(message)
-        target.show()
+        if self.patio is not None:
+            self._set_notice(message, tone="error")
+        else:
+            self.empty_game_note.setText(message)
+            self.empty_game_note.show()
 
     def find_game(self):
         open_find_game(self.window())
 
-    # --- palette ----------------------------------------------------------
+
 
     def current_choice(self):
         index = self.source.currentIndex()
@@ -828,7 +933,7 @@ class PatioEditor(QWidget):
         finally:
             dialog.deleteLater()
 
-    # --- painting ---------------------------------------------------------
+
 
     def set_layer(self, name):
         self.layer = name
@@ -890,7 +995,7 @@ class PatioEditor(QWidget):
         if fill(self.patio, self.layer, key, sheet, self.palette.tiles()[0][0]):
             self.commit()
 
-    # --- activity ---------------------------------------------------------
+
 
     def change_activity(self, *_):
         animate = self.activity.currentData() == "animate"
@@ -926,6 +1031,50 @@ class PatioEditor(QWidget):
         self.duration.blockSignals(False)
         self.duration.setEnabled(valid)
         self.remove_frame_button.setEnabled(valid)
+        self.move_frame_left_button.setEnabled(valid and row > 0)
+        self.move_frame_right_button.setEnabled(valid and row < len(frames) - 1)
+        self._sync_preview_controls()
+
+    def move_frame(self, delta):
+        if self.patio is None:
+            return
+        frames = self.patio["animation"]["frames"]
+        row = self.frame_list.currentRow()
+        target = row + delta
+        if not (0 <= row < len(frames) and 0 <= target < len(frames)):
+            return
+        frames[row], frames[target] = frames[target], frames[row]
+        self.refresh_frames()
+        self.frame_list.setCurrentRow(target)
+        self.commit()
+
+    def _sync_preview_controls(self):
+        frames = self.patio["animation"]["frames"] if self.patio else []
+        has_anim = bool(frames) and bool(self.sprite_frames.columns)
+        self.play_preview_button.setEnabled(has_anim)
+        self.play_preview_button.setText("Pause" if self._preview_playing else "Play")
+        offset = self.patio["animation"]["offset"] if self.patio else [0, 0]
+        self.reset_offset_button.setEnabled(offset != [0, 0])
+
+    def toggle_preview_playback(self):
+        self._preview_playing = not self._preview_playing
+        self._sync_preview_controls()
+        if self._preview_playing:
+            self.advance_preview(restart=True)
+        else:
+            self.preview_timer.stop()
+
+    def reset_offset(self):
+        if self.patio is None or self.patio["animation"]["offset"] == [0, 0]:
+            return
+        for widget in (self.offset_x, self.offset_y):
+            widget.blockSignals(True)
+            widget.setValue(0)
+            widget.blockSignals(False)
+        self.patio["animation"]["offset"] = [0, 0]
+        self._sync_preview_controls()
+        self.advance_preview(restart=False)
+        self.commit()
 
     def add_frame(self, sprite):
         if self.patio is None or len(self.patio["animation"]["frames"]) >= 32:
@@ -952,6 +1101,7 @@ class PatioEditor(QWidget):
     def change_offset(self, *_):
         if self.patio is not None:
             self.patio["animation"]["offset"] = [self.offset_x.value(), self.offset_y.value()]
+            self._sync_preview_controls()
             self.advance_preview(restart=False)
             self.commit()
 
@@ -967,7 +1117,14 @@ class PatioEditor(QWidget):
             x, y = self.patio["animation"]["offset"]
             painter.drawPixmap(8 + x * 3 // 4, 8 + y * 3 // 4, frame)
             painter.end()
-            if restart:
+            if restart and self._preview_playing and not self._disposed:
                 self._preview_frame += 1
-                self.preview_timer.start(max(30, duration))
+                if self.isVisible():
+                    self.preview_timer.start(max(30, duration))
+                else:
+                    self.preview_timer.stop()
+            elif not self._preview_playing or self._disposed:
+                self.preview_timer.stop()
+        else:
+            self.preview_timer.stop()
         self.preview.setPixmap(canvas)

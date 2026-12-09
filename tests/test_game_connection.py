@@ -67,7 +67,7 @@ class GameConnectionTests(QtTestCase):
         self.assertEqual(connection.state(), "connected")
 
     def test_unplugged_drive_is_reported_not_raised(self):
-        self.settings.setValue(SETTINGS_KEY, str(self.folder / "Unplugged" / "Stardew Valley"))
+        self.settings.setValue(SETTINGS_KEY, "/Volumes/UnpluggedStardewTestDrive/Stardew Valley")
         connection = GameConnection(self.settings)
         self.assertEqual(connection.state(), "unplugged")
         self.assertIn("isn't connected right now", connection.message())

@@ -157,7 +157,7 @@ def _safe_path(root, relative, *, directory=False):
                 raise LocalTemplateError("Choose a regular reference folder.")
             if not expect_directory and not stat.S_ISREG(details.st_mode):
                 raise LocalTemplateError("Reference assets must be regular files.")
-        # Keep containment explicit if path handling is extended in the future.
+
         path.resolve(strict=True).relative_to(root)
         return path
     except LocalTemplateError:
@@ -291,8 +291,8 @@ def _dialogue_result(template_id, name, asset, payload, data, base, cancelled):
                 "8000 characters, without Content Patcher tokens. Nothing was imported."
             )
     source = _source(asset, payload, base)
-    # Use general key explanations. A mod can replace any line, so the archive's
-    # command-specific teaching notes need not describe this user's actual text.
+
+
     entries = _annotated_entries(data, {"examples": []})
     for entry in entries:
         if entry["title"] == "Archived dialogue entry":
@@ -328,8 +328,8 @@ def load_local_artwork(template_id, export_root, *, cancelled=None) -> dict:
         except ArtworkValidationError as exc:
             raise LocalTemplateError("The exported artwork must be a complete, readable static PNG within the artwork size limits.") from exc
         _check_sheet(kind, info["width"], info["height"])
-        # Detect edits during inspection so recorded provenance matches the file
-        # which was validated, rather than mixing two versions of an export.
+
+
         if _read_bounded(root, path, MAX_ARTWORK_BYTES, cancelled) != payload:
             raise LocalTemplateError("The exported artwork changed while loading. Finish exporting and retry.")
         result[kind] = path
@@ -374,8 +374,8 @@ def load_game_dialogue(content, name, *, cancelled=None) -> dict:
         data = string_dictionary(payload, maximum=MAX_DIALOGUE_ENTRIES)
     except XnbError as exc:
         raise LocalTemplateError(f"{name}'s dialogue couldn't be read from your game.") from exc
-    # Some vanilla keys are blank or use spaces the editor can't represent;
-    # skip just those lines instead of refusing the whole villager.
+
+
     supported = {key: value for key, value in data.items() if _supported_entry(key, value)}
     result = _dialogue_result(name.casefold(), name, asset, payload, supported, GAME_SOURCE, cancelled)
     result["skipped"] = len(data) - len(supported)
@@ -397,12 +397,12 @@ def load_game_artwork(content, name, destination, *, cancelled=None) -> dict:
             image = texture_image(payload)
         except XnbError as exc:
             raise LocalTemplateError(f"{name}'s {kind} couldn't be read from your game.") from exc
-        # References only need whole frames; export checks still apply on import.
+
         _check_sheet(kind, image.width, image.height, portrait_rows=1, sprite_rows=4)
         output = Path(destination) / f"{name}-{kind}.png"
         image.save(output, "PNG")
         result[kind] = output
-        # Import verifies the PNG it copies; keep the game file's hash alongside.
+
         result[f"{kind}_source"] = {**_source(asset, payload, GAME_SOURCE),
                                     "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
                                     "game_sha256": hashlib.sha256(payload).hexdigest()}

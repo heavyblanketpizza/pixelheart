@@ -16,6 +16,57 @@ from . import ToolError, ToolOutcome
 
 
 MAX_STOPS = 30
+# Safe in-bounds walkable default tiles for vanilla Stardew Valley 1.6 maps so
+# newly planned stops never land out-of-bounds on compact interiors (e.g. Saloon).
+DEFAULT_TILES: dict[str, tuple[int, int]] = {
+    "Town": (32, 62),
+    "Beach": (28, 22),
+    "Forest": (68, 20),
+    "Mountain": (31, 20),
+    "BusStop": (14, 18),
+    "Backwoods": (24, 16),
+    "Railroad": (28, 42),
+    "Woods": (28, 16),
+    "Desert": (26, 26),
+    "Farm": (64, 15),
+    "IslandSouth": (18, 22),
+    "IslandWest": (76, 40),
+    "IslandNorth": (36, 58),
+    "IslandEast": (22, 28),
+    "Saloon": (16, 18),
+    "SeedShop": (10, 20),
+    "ArchaeologyHouse": (14, 11),
+    "Blacksmith": (6, 15),
+    "ScienceHouse": (8, 20),
+    "AnimalShop": (13, 16),
+    "FishShop": (5, 7),
+    "Hospital": (10, 15),
+    "ManorHouse": (5, 8),
+    "CommunityCenter": (32, 16),
+    "JojaMart": (14, 22),
+    "MovieTheater": (13, 12),
+    "AdventureGuild": (6, 14),
+    "WizardHouse": (8, 17),
+    "JoshHouse": (10, 18),
+    "SamHouse": (8, 18),
+    "HaleyHouse": (10, 18),
+    "ElliottHouse": (6, 7),
+    "LeahHouse": (6, 7),
+    "Trailer": (12, 7),
+    "Trailer_Big": (14, 15),
+    "Tent": (2, 3),
+    "BathHouse_Entry": (5, 7),
+    "BathHouse_Pool": (12, 24),
+    "SandyHouse": (6, 7),
+    "Sewer": (16, 18),
+    "Mine": (18, 10),
+    "FarmHouse": (6, 7),
+    "Greenhouse": (10, 18),
+    "Sunroom": (4, 6),
+    "SebastianRoom": (5, 7),
+    "HarveyRoom": (5, 8),
+}
+FALLBACK_TILE = (8, 8)
 STOPS_SCHEMA = {
     "type": "array",
     "description": f"1 to {MAX_STOPS} stops.",
@@ -35,6 +86,7 @@ PLACES_SPEC = ToolSpec(
     "List the places a stop or a dialogue occasion can use: the game's locations as 'id · name · note', "
     "then the places the creator designed. Use the ids exactly as listed.",
     {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+    read_only=True,
 )
 ROUTINE_SPEC = ToolSpec(
     "plan_routine",
@@ -50,6 +102,23 @@ def _project_places(document):
     rows = world.get("locations") if isinstance(world.get("locations"), list) else []
     return {row["internal_name"]: row.get("name") or "Untitled place" for row in rows
             if isinstance(row, dict) and row.get("internal_name") and not row.get("spouse_room")}
+
+
+def default_tile(location: str, document: dict | None = None) -> tuple[int, int]:
+    """A safe default (x, y) tile for a location until the creator places the stop on the map."""
+    if location in DEFAULT_TILES:
+        return DEFAULT_TILES[location]
+    if isinstance(document, dict) and isinstance(document.get("world"), dict):
+        for row in document["world"].get("locations") or []:
+            if isinstance(row, dict) and row.get("internal_name") == location:
+                interior = row.get("interior")
+                if isinstance(interior, dict):
+                    width = interior.get("width")
+                    height = interior.get("height")
+                    if isinstance(width, int) and isinstance(height, int) and width >= 2 and height >= 2:
+                        return max(1, width // 2), max(1, height // 2)
+                return (6, 6)
+    return FALLBACK_TILE
 
 
 def known_places(document) -> dict[str, str]:
@@ -76,7 +145,7 @@ def build_stops(document, stops, existing=()) -> list[dict]:
     """The model's stops as validated schedule records, or a ToolError it can act on.
 
     Each stop borrows its tile from an ``existing`` stop at the same place when there is one, else the home
-    tile when the place is the character's home map, else the editor's default; the creator places them
+    tile when the place is the character's home map, else a safe per-location default; the creator places them
     on the map afterwards.
     """
     if not isinstance(stops, list) or not 1 <= len(stops) <= MAX_STOPS:
@@ -100,13 +169,14 @@ def build_stops(document, stops, existing=()) -> list[dict]:
             raise ToolError(f"Unknown place '{location}'. Use list_places to see the places you can choose.")
         activity = stop.get("activity")
         activity = activity.strip() if isinstance(activity, str) else ""
+        default_x, default_y = default_tile(location, document)
         match = next((row for row in existing if row.get("location") == location), None)
         if match is not None:
-            x, y, facing = match.get("x", 32), match.get("y", 62), match.get("facing", "down")
+            x, y, facing = match.get("x", default_x), match.get("y", default_y), match.get("facing", "down")
         elif location == character.get("home_map"):
-            x, y, facing = character.get("home_x", 32), character.get("home_y", 62), "down"
+            x, y, facing = character.get("home_x", default_x), character.get("home_y", default_y), "down"
         else:
-            x, y, facing = 32, 62, "down"
+            x, y, facing = default_x, default_y, "down"
         records.append({"id": str(uuid.uuid4()), "time": game_time(minutes), "location": location,
                         "x": x, "y": y, "facing": facing, "activity": activity})
     try:

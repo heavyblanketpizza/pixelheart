@@ -43,8 +43,8 @@ class InteriorRoomDragTests(QtTestCase):
         self.app.processEvents()
 
     def tearDown(self):
-        # An accepted enter may finish with Esc instead of a drop. Complete the
-        # native drag dispatch before deleting its process-wide current target.
+
+
         self.app.sendEvent(self.canvas, QDragLeaveEvent())
         for widget in (self.canvas, self.source):
             widget.close()
@@ -91,15 +91,15 @@ class InteriorRoomDragTests(QtTestCase):
             def source(self):
                 return actual_source
 
-        # Tests specify the proposed top-left; the user holds a preset at its
-        # center, including when snapping onto an adjacent room's edge.
+
+
         width, height = self.canvas.room_dimensions()
         point = self.point(x + width // 2, y + height // 2)
         if event_type is QDropEvent:
             point = QPointF(point)
         event = SourcedEvent(point, Qt.DropAction.CopyAction, mime,
                              Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
-        event._test_mime = mime  # QDropEvent keeps a non-owning MIME pointer.
+        event._test_mime = mime
         self.app.sendEvent(self.canvas, event)
         return event
 
@@ -210,8 +210,8 @@ class InteriorRoomDragTests(QtTestCase):
             with self.subTest(width=width):
                 self.canvas.room_dimensions = lambda: (width, 6)
                 before = self.state()
-                # The pointer is on canvas tile zero. The wider preset's
-                # actual center would otherwise be outside the canvas.
+
+
                 proposed_x = -width // 2
                 self.assertTrue(self.dispatch(QDragEnterEvent, proposed_x, 5).isAccepted())
                 self.assertTrue(self.canvas.preview_valid)
@@ -241,7 +241,7 @@ class InteriorRoomDragTests(QtTestCase):
         QTest.mousePress(self.canvas, Qt.MouseButton.LeftButton, pos=self.point(13, 5))
         self.move_pointer(self.point(15, 8))
         self.assertEqual(self.canvas._room_preview, (12, 5, 3, 4))
-        # Repeated pointer events within a tile retain the snapped outline.
+
         self.move_pointer(self.point(15, 8) + QPoint(1, 1))
         self.assertEqual(self.canvas._room_preview, (12, 5, 3, 4))
         self.assertTrue(self.canvas.preview_valid)

@@ -10,7 +10,7 @@ class SummaryTests(unittest.TestCase):
         document = new_project(story_starter="friendship")
         character = document["character"]
         character.update(name="Mira", tagline="Keeps bees", occupation="Beekeeper", season="summer", day=14)
-        character["gifts"]["love"] = ["309"]            # Acorn
+        character["gifts"]["love"] = ["309"]
         text = summarize(document)
         for expected in ("Name: Mira", "Tagline: Keeps bees", "Birthday: Summer 14", "Storyline brief",
                          "Conversations (1 line)", "Introduction: Hello! It's lovely to meet you.",
@@ -38,11 +38,11 @@ class SummaryTests(unittest.TestCase):
         document["character"]["dialogues"] = [{"id": str(i), "trigger": f"K{i}", "text": "word " * 15} for i in range(2000)]
         text = summarize(document, limit=2000)
         self.assertLessEqual(len(text), 2000)
-        self.assertIn("more lines", text)          # dialogue trimmed first, tail sections kept
+        self.assertIn("more lines", text)
         self.assertIn("Artwork:", text)
         tiny = summarize(document, limit=300)
         self.assertLessEqual(len(tiny), 300)
-        self.assertTrue(tiny.endswith("…(more)"))  # the hard cut, when even the trimmed form is too long
+        self.assertTrue(tiny.endswith("…(more)"))
 
 
 if __name__ == "__main__":

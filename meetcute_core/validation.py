@@ -29,8 +29,8 @@ ENUM_FIELDS = {
 }
 INT_FIELDS = {"day": (1, 28), "home_x": (0, 1000), "home_y": (0, 1000)}
 NESTED_FIELDS = {"dialogues", "schedule", "gifts", "events", "relationships"}
-EDITABLE_FIELDS = set(TEXT_FIELDS) | set(ENUM_FIELDS) | set(INT_FIELDS) | NESTED_FIELDS | {"romanceable", "life", "storyline"}
-READ_ONLY_FIELDS = {"id", "status", "created_at", "updated_at", "portrait_url", "sprite_url"}
+EDITABLE_FIELDS = set(TEXT_FIELDS) | set(ENUM_FIELDS) | set(INT_FIELDS) | NESTED_FIELDS | {"romanceable", "life", "storyline", "engagement_dialogue"}
+READ_ONLY_FIELDS = {"id", "status", "created_at", "updated_at", "portrait_url", "sprite_url", "game_namespace"}
 MAX_GIFTS_PER_TASTE = 5000
 
 
@@ -61,9 +61,9 @@ def validate_draft(data):
             errors[key] = "Null characters are not allowed."
         elif key in {"name", "internal_name", "home_map"} and not value.strip():
             errors[key] = "This field is required."
-        elif key == "internal_name" and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", value):
+        elif key == "internal_name" and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", value.strip()):
             errors[key] = "Start with a letter; use only letters, numbers, and underscores."
-        elif key == "home_map" and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", value):
+        elif key == "home_map" and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", value.strip()):
             errors[key] = "Start the map ID with a letter; use letters, numbers, underscores, dots, or hyphens."
         else:
             cleaned[key] = value.strip() if key != "bio" else value
@@ -107,6 +107,20 @@ def validate_draft(data):
         errors.update({issue["field"]: issue["message"] for issue in planning_errors})
         if not planning_errors:
             cleaned["storyline"] = normalize_storyline(data["storyline"])
+    if "engagement_dialogue" in data:
+        raw_eng = data["engagement_dialogue"]
+        if isinstance(raw_eng, list):
+            if len(raw_eng) > 2 or any(not isinstance(item, str) or len(item) > 2000 or "\x00" in item for item in raw_eng):
+                errors["engagement_dialogue"] = "Use up to two engagement dialogue lines of at most 2000 characters."
+            else:
+                cleaned["engagement_dialogue"] = list(raw_eng)
+        elif isinstance(raw_eng, dict):
+            if set(raw_eng) - {"0", "1"} or any(not isinstance(item, str) or len(item) > 2000 or "\x00" in item for item in raw_eng.values()):
+                errors["engagement_dialogue"] = "Use keys '0' and '1' with engagement dialogue text of at most 2000 characters."
+            else:
+                cleaned["engagement_dialogue"] = dict(raw_eng)
+        else:
+            errors["engagement_dialogue"] = "Use up to two engagement dialogue lines."
     if errors:
         raise DraftValidationError(errors)
     return cleaned
@@ -117,25 +131,39 @@ def validate_nested(key, value):
         raise DraftValidationError({key + suffix: message})
 
     if key == "gifts":
-        categories = {"love", "like", "dislike", "hate"}
-        if not isinstance(value, dict) or set(value) - categories:
-            fail("Use love, like, dislike, and hate gift lists.")
+        categories = ("love", "like", "dislike", "hate")
+        all_tastes = (*categories, "neutral")
+        allowed = set(all_tastes) | {"reactions"}
+        if not isinstance(value, dict) or set(value) - allowed:
+            fail("Use love, like, dislike, hate, neutral, and reactions gift fields.")
         result = {}
-        for category in categories:
+        for category in all_tastes:
+            if category == "neutral" and category not in value:
+                continue
             items = value.get(category, [])
             if not isinstance(items, list) or len(items) > MAX_GIFTS_PER_TASTE:
                 fail(f"Use a list with up to {MAX_GIFTS_PER_TASTE} gifts.", "." + category)
             if any(not isinstance(item, str) or not item.strip() or len(item) > 120 or "\x00" in item for item in items):
                 fail("Each gift must be nonempty text of at most 120 characters.", "." + category)
             result[category] = list(dict.fromkeys(item.strip() for item in items))
+        if "reactions" in value:
+            reactions = value["reactions"]
+            if not isinstance(reactions, dict) or set(reactions) - set(all_tastes):
+                fail("Gift reactions must map love, like, dislike, hate, or neutral to text.", ".reactions")
+            cleaned_reactions = {}
+            for taste, line in reactions.items():
+                if not isinstance(line, str) or len(line) > 2000 or "\x00" in line:
+                    fail("Each gift reaction must be text of at most 2000 characters.", f".reactions.{taste}")
+                cleaned_reactions[taste] = line
+            result["reactions"] = cleaned_reactions
         return result
 
     limits = {"dialogues": MAX_DIALOGUES, "schedule": 100, "events": 100, "relationships": 100}
     if not isinstance(value, list) or len(value) > limits[key]:
         fail(f"Use a list with up to {limits[key]} entries.")
     if key in {"events", "relationships"}:
-        # Authoring records retain extension metadata. Playability is checked
-        # separately, so an unfinished idea can always be saved.
+
+
         from .story import normalize_event, normalize_relationship, structure_issues
         normalize = normalize_event if key == "events" else normalize_relationship
         results = []

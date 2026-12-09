@@ -108,7 +108,14 @@ class LocalGameSourceWidget(QWidget):
         self.commands = QPlainTextEdit()
         self.commands.setReadOnly(True)
         self.commands.setAccessibleName("Content Patcher export commands")
-        self.commands.setMaximumHeight(70 if kind == "artwork" else 48)
+        if kind == "artwork":
+            line_h = self.commands.fontMetrics().lineSpacing()
+            min_h = max(82, line_h * 3 + 24)
+            self.commands.setMinimumHeight(min_h)
+            self.commands.setMaximumHeight(max(104, min_h + 22))
+        else:
+            self.commands.setMinimumHeight(48)
+            self.commands.setMaximumHeight(64)
         command_row.addWidget(self.commands, 1)
         self.copy_button = button("Copy commands", self.copy_commands)
         command_row.addWidget(self.copy_button)

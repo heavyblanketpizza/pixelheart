@@ -62,7 +62,7 @@ def inspect_tilesheet_bytes(payload):
             if getattr(image, "n_frames", 1) != 1:
                 raise WorldError("Choose a still PNG tilesheet, not an animated PNG.")
             image.verify()
-        # verify() checks container integrity; load() checks the actual pixels.
+
         with Image.open(io.BytesIO(payload)) as image:
             image.load()
     except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
@@ -82,6 +82,7 @@ class TileMapDraft:
         self.width, self.height = PRESETS[preset]
         self.layers = {name: [0] * (self.width * self.height) for name in LAYERS}
         self.history = []
+        self.redo_history = []
         self._stroke = None
         self._stroke_recorded = False
 
@@ -98,6 +99,7 @@ class TileMapDraft:
             state = self.snapshot()
         self.history.append(state)
         del self.history[:-50]
+        self.redo_history.clear()
 
     def begin_stroke(self):
         self._stroke = self.snapshot()
@@ -170,7 +172,18 @@ class TileMapDraft:
         self.end_stroke()
         if not self.history:
             return False
+        self.redo_history.append(self.snapshot())
+        del self.redo_history[:-50]
         self.width, self.height, self.layers = self.history.pop()
+        return True
+
+    def redo(self):
+        self.end_stroke()
+        if not self.redo_history:
+            return False
+        self.history.append(self.snapshot())
+        del self.history[:-50]
+        self.width, self.height, self.layers = self.redo_history.pop()
         return True
 
     def to_tmx(self, sheet):
@@ -234,7 +247,7 @@ def read_painted_map(path):
         layers = xml.findall("layer")
         if len(layers) != 4 or {layer.get("name") for layer in layers} != set(LAYERS):
             raise WorldError(message)
-        # Keep layer order too: reordering layers is a real rendering change.
+
         if [layer.get("name") for layer in layers] != list(LAYERS):
             raise WorldError(message)
         draft = TileMapDraft(preset)
@@ -269,15 +282,17 @@ class TilesetPalette(QWidget):
         self.sheet = None
         self.pixmap = QPixmap()
         self.current = 1
+        self.columns = self.COLUMNS
         self.setAccessibleName("Tilesheet palette; select a tile to paint")
-        self.setFixedWidth(self.COLUMNS * self.CELL)
-        self.setMinimumHeight(120)
+        self.setFixedSize(self.COLUMNS * self.CELL, 120)
 
     def load(self, sheet):
         self.sheet = sheet
         self.pixmap.loadFromData(sheet["bytes"], "PNG")
         self.current = 1
-        self.setFixedHeight(((sheet["tile_count"] + self.COLUMNS - 1) // self.COLUMNS) * self.CELL)
+        self.columns = max(1, int(sheet["columns"]))
+        rows = max(1, (sheet["tile_count"] + self.columns - 1) // self.columns)
+        self.setFixedSize(self.columns * self.CELL, rows * self.CELL)
         self.update()
         self.selected.emit(1)
 
@@ -288,28 +303,42 @@ class TilesetPalette(QWidget):
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Open your tilesheet\nto choose a tile.")
             return
-        start = max(0, event.rect().top() // self.CELL) * self.COLUMNS
-        end = min(self.sheet["tile_count"], (event.rect().bottom() // self.CELL + 1) * self.COLUMNS)
-        for index in range(start, end):
-            x, y = index % self.COLUMNS * self.CELL, index // self.COLUMNS * self.CELL
-            source = QRect(index % self.sheet["columns"] * 16, index // self.sheet["columns"] * 16, 16, 16)
-            painter.drawPixmap(QRect(x + 1, y + 1, 32, 32), self.pixmap, source)
-            painter.setPen(QPen(QColor(COLORS["text" if index + 1 == self.current else "rule"]), 3 if index + 1 == self.current else 1))
-            painter.drawRect(x + 1, y + 1, self.CELL - 2, self.CELL - 2)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        cols = self.columns
+        rows = (self.sheet["tile_count"] + cols - 1) // cols
+        start_row = max(0, event.rect().top() // self.CELL)
+        end_row = min(rows, event.rect().bottom() // self.CELL + 1)
+        start_col = max(0, event.rect().left() // self.CELL)
+        end_col = min(cols, event.rect().right() // self.CELL + 1)
+        for row in range(start_row, end_row):
+            for col in range(start_col, end_col):
+                index = row * cols + col
+                if index >= self.sheet["tile_count"]:
+                    continue
+                x, y = col * self.CELL, row * self.CELL
+                source = QRect(col * 16, row * 16, 16, 16)
+                painter.drawPixmap(QRect(x + 1, y + 1, 32, 32), self.pixmap, source)
+                selected = index + 1 == self.current
+                painter.setPen(QPen(QColor(COLORS["accent" if selected else "rule"]), 2 if selected else 1))
+                painter.drawRect(x + 1, y + 1, self.CELL - 2, self.CELL - 2)
 
     def mousePressEvent(self, event):
         if self.sheet is None or event.button() != Qt.MouseButton.LeftButton:
             return
-        index = int(event.position().y()) // self.CELL * self.COLUMNS + int(event.position().x()) // self.CELL
-        if 0 <= index < self.sheet["tile_count"]:
-            self.current = index + 1
-            self.update()
-            self.selected.emit(self.current)
+        col = int(event.position().x()) // self.CELL
+        row = int(event.position().y()) // self.CELL
+        if 0 <= col < self.columns and row >= 0:
+            index = row * self.columns + col
+            if 0 <= index < self.sheet["tile_count"]:
+                self.current = index + 1
+                self.update()
+                self.selected.emit(self.current)
 
 
 class MapCanvas(QWidget):
     changed = Signal()
     hovered = Signal(int, int)
+    left = Signal()
 
     def __init__(self, draft):
         super().__init__()
@@ -322,6 +351,7 @@ class MapCanvas(QWidget):
         self.scale = 2
         self.grid = True
         self.hover = None
+        self._stroke_button = None
         self.setMouseTracking(True)
         self.setAccessibleName("Map canvas; paint the selected layer")
         self.refresh_size()
@@ -338,14 +368,20 @@ class MapCanvas(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         cell = 16 * self.scale
-        painter.fillRect(event.rect(), QColor("#ebe6dc"))
+        painter.fillRect(event.rect(), QColor(COLORS["canvas_bg"]))
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        grid_pen = None
+        if self.grid:
+            grid_color = QColor(COLORS["outline"])
+            grid_color.setAlpha(60)
+            grid_pen = QPen(grid_color, 1)
         for y in range(self.draft.height):
             for x in range(self.draft.width):
                 target = QRect(x * cell, y * cell, cell, cell)
                 if not target.intersects(event.rect()):
                     continue
                 if (x + y) % 2:
-                    painter.fillRect(target, QColor("#e0dacf"))
+                    painter.fillRect(target, QColor(COLORS["checker_b"]))
                 if self.sheet is not None:
                     for layer in LAYERS:
                         if layer == "Paths" and self.layer != "Paths":
@@ -357,12 +393,12 @@ class MapCanvas(QWidget):
                             source = QRect(index % self.sheet["columns"] * 16, index // self.sheet["columns"] * 16, 16, 16)
                             painter.drawPixmap(target, self.pixmap, source)
                 painter.setOpacity(1)
-                if self.grid:
-                    painter.setPen(QPen(QColor(56, 41, 66, 65), 1))
+                if grid_pen is not None:
+                    painter.setPen(grid_pen)
                     painter.drawRect(target)
         if self.hover is not None:
             x, y = self.hover
-            painter.setPen(QPen(QColor("#ae5479"), 2))
+            painter.setPen(QPen(QColor(COLORS["accent"]), 2))
             painter.drawRect(x * cell + 1, y * cell + 1, cell - 2, cell - 2)
 
     def _tile_at(self, event):
@@ -384,6 +420,7 @@ class MapCanvas(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._stroke_button = event.button()
             self.draft.begin_stroke()
             self._paint(self._tile_at(event))
 
@@ -391,20 +428,26 @@ class MapCanvas(QWidget):
         self.hover = self._tile_at(event)
         if self.hover:
             self.hovered.emit(*self.hover)
-        if event.buttons() & Qt.MouseButton.LeftButton and self.tool != "fill":
+        if self._stroke_button == Qt.MouseButton.LeftButton and (event.buttons() & Qt.MouseButton.LeftButton) and self.tool != "fill":
             self._paint(self.hover)
         self.update()
 
     def mouseReleaseEvent(self, event):
-        self.draft.end_stroke()
+        if self._stroke_button is not None and event.button() == self._stroke_button:
+            self._stroke_button = None
+            self.draft.end_stroke()
 
     def leaveEvent(self, event):
         self.hover = None
+        self.left.emit()
         self.update()
+        super().leaveEvent(event)
 
 
 class MapWorkshop(QDialog):
     """Paint and import a new immutable TMX bundle into a saved project."""
+
+    _DEFAULT_POSITION_TEXT = "Hover over a map tile to see its coordinates."
 
     def __init__(self, project_file, parent=None):
         super().__init__(parent)
@@ -415,10 +458,10 @@ class MapWorkshop(QDialog):
         self.sheet = None
         self.draft = TileMapDraft()
         self.setWindowTitle("Create a place — MEETC#TE")
-        self.resize(1120, 850)
-        self.setMinimumSize(960, 700)
+        self.resize(1100, 700)
+        self.setMinimumSize(900, 620)
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 20)
+        root.setContentsMargins(18, 14, 18, 14)
         root.addWidget(label("A place you can build tile by tile", "profileName", True))
         root.addWidget(label("Open your own PNG tilesheet, fill the ground, and paint walls or furniture. Each tilesheet cell must already be a 16×16 game tile.", "muted", True))
         top = QHBoxLayout()
@@ -437,6 +480,9 @@ class MapWorkshop(QDialog):
         self.undo_button = button("Undo", self.undo, "quiet")
         self.undo_button.setEnabled(False)
         top.addWidget(self.undo_button)
+        self.redo_button = button("Redo", self.redo, "quiet")
+        self.redo_button.setEnabled(False)
+        top.addWidget(self.redo_button)
         root.addLayout(top)
         self.notice = label("Use artwork you have permission to include in your mod. Your supplied PNG is copied unchanged.", "notice", True)
         root.addWidget(self.notice)
@@ -450,7 +496,7 @@ class MapWorkshop(QDialog):
         self.palette_scroll = QScrollArea()
         self.palette_scroll.setWidget(self.palette)
         self.palette_scroll.setWidgetResizable(False)
-        self.palette_scroll.setFixedHeight(200)
+        self.palette_scroll.setFixedHeight(180)
         left_layout.addWidget(self.palette_scroll)
         self.tile_label = label("No tilesheet selected", "hint", True)
         left_layout.addWidget(self.tile_label)
@@ -499,11 +545,13 @@ class MapWorkshop(QDialog):
         self.canvas = MapCanvas(self.draft)
         self.canvas.changed.connect(self.changed)
         self.canvas.hovered.connect(lambda x, y: self.position.setText(f"Tile X {x} · Y {y}  |  {self.canvas.layer}"))
-        canvas_scroll = QScrollArea()
-        canvas_scroll.setWidget(self.canvas)
-        canvas_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        right_layout.addWidget(canvas_scroll, 1)
-        self.position = label("Hover over a map tile to see its coordinates.", "hint", True)
+        self.canvas.left.connect(lambda: self.position.setText(self._DEFAULT_POSITION_TEXT))
+        self.canvas_scroll = QScrollArea()
+        self.canvas_scroll.setObjectName("painterCanvasArea")
+        self.canvas_scroll.setWidget(self.canvas)
+        self.canvas_scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        right_layout.addWidget(self.canvas_scroll, 1)
+        self.position = label(self._DEFAULT_POSITION_TEXT, "hint", True)
         right_layout.addWidget(self.position)
         right_layout.addWidget(label("The preview shows your painted layers. Doors, entry points, routes, and walkability still need a game test. Configure the entrance in Home → Room settings after saving.", "muted", True))
         split.addWidget(right)
@@ -518,6 +566,17 @@ class MapWorkshop(QDialog):
         root.addLayout(bottom)
         self.undo_shortcut = QShortcut(QKeySequence.StandardKey.Undo, self)
         self.undo_shortcut.activated.connect(self.undo)
+        self.redo_shortcut = QShortcut(QKeySequence.StandardKey.Redo, self)
+        self.redo_shortcut.activated.connect(self.redo)
+
+    def _set_notice(self, text: str, *, tone: str = ""):
+        self.notice.setText(text)
+        if self.notice.property("tone") != tone:
+            self.notice.setProperty("tone", tone)
+            style = self.notice.style()
+            if style is not None:
+                style.unpolish(self.notice)
+                style.polish(self.notice)
 
     def set_preset(self, preset):
         index = self.preset.findData(preset)
@@ -531,25 +590,33 @@ class MapWorkshop(QDialog):
             try:
                 self.load_tilesheet(path)
             except WorldError as exc:
-                self.notice.setText(str(exc))
+                self._set_notice(str(exc), tone="error")
 
     def _check_tiles(self, sheet):
         highest = max(tile for tiles in self.draft.layers.values() for tile in tiles)
         if highest > sheet["tile_count"]:
             raise WorldError("This sheet has fewer tiles than your map uses. Keep the original sheet or clear those map tiles first.")
 
+    def _fit_palette_scroll(self):
+        scrollbar_h = (
+            self.palette_scroll.horizontalScrollBar().sizeHint().height()
+            if self.palette.width() > self.palette_scroll.viewport().width()
+            else 0
+        )
+        self.palette_scroll.setFixedHeight(min(240, max(100, self.palette.height() + scrollbar_h + 6)))
+
     def _use_sheet(self, sheet):
         self._check_tiles(sheet)
         self.sheet = sheet
         self.canvas.load(sheet)
         self.palette.load(sheet)
-        self.palette_scroll.setFixedHeight(min(320, max(100, self.palette.height() + 4)))
+        self._fit_palette_scroll()
         self.save_button.setEnabled(True)
 
     def load_tilesheet(self, path):
         sheet = inspect_tilesheet(path)
         self._use_sheet(sheet)
-        self.notice.setText(f"{Path(path).name} · {sheet['width']} × {sheet['height']} pixels · {sheet['tile_count']} tiles. Choose a floor tile and fill Back to begin.")
+        self._set_notice(f"{Path(path).name} · {sheet['width']} × {sheet['height']} pixels · {sheet['tile_count']} tiles. Choose a floor tile and fill Back to begin.")
 
     def paint_tilesheet(self):
         """Paint the open tilesheet in layers, or a new blank one, and use the result."""
@@ -563,7 +630,7 @@ class MapWorkshop(QDialog):
                     return
                 document, restored = blank_painting("tilesheet", *size), False
         except ValueError as exc:
-            self.notice.setText(str(exc))
+            self._set_notice(str(exc), tone="error")
             return
         dialog = PixelPainterDialog(document, kind="tilesheet", title="Paint your tilesheet", context="16 × 16 game tiles",
                                     save_text="Use painted tilesheet", max_bytes=MAX_SHEET_BYTES,
@@ -576,13 +643,15 @@ class MapWorkshop(QDialog):
             sheet = inspect_tilesheet_bytes(dialog.result_png)
             self._use_sheet(sheet)
             message = f"Painted tilesheet · {sheet['width']} × {sheet['height']} pixels · {sheet['tile_count']} tiles."
+            layer_warning = False
             try:
                 save_layers(root, document, dialog.result_png)
             except LayerFileError as exc:
+                layer_warning = True
                 message += f" Its layers could not be kept: {exc}"
-            self.notice.setText(message + " Save place to project to keep it.")
+            self._set_notice(message + " Save place to project to keep it.", tone="warning" if layer_warning else "")
         except WorldError as exc:
-            self.notice.setText(str(exc))
+            self._set_notice(str(exc), tone="error")
         finally:
             dialog.deleteLater()
 
@@ -590,8 +659,8 @@ class MapWorkshop(QDialog):
         """Open a saved painter map; saving creates another immutable revision."""
         source = asset_path(reference, self.project_file.parent)
         draft, sheet = read_painted_map(source)
-        # Apply state only after every imported feature has been checked. A
-        # rejected external map leaves the current editing session untouched.
+
+
         self.draft, self.sheet = draft, sheet
         self.result_reference = None
         self.result_size = None
@@ -599,7 +668,7 @@ class MapWorkshop(QDialog):
         self.canvas.draft = draft
         self.canvas.load(sheet)
         self.palette.load(sheet)
-        self.palette_scroll.setFixedHeight(min(320, max(100, self.palette.height() + 4)))
+        self._fit_palette_scroll()
         preset = "spouse_room" if (draft.width, draft.height) == PRESETS["spouse_room"] else "small_location"
         blocked = self.preset.blockSignals(True)
         self.preset.setCurrentIndex(self.preset.findData(preset))
@@ -608,11 +677,14 @@ class MapWorkshop(QDialog):
         self.canvas.refresh_size()
         self.save_button.setEnabled(True)
         self.undo_button.setEnabled(False)
+        self.redo_button.setEnabled(False)
         self.setWindowTitle("Edit your painted place — MEETC#TE")
-        self.notice.setText("Editing the saved map. Save place to project creates a new revision; the previous map and supplied PNG stay intact.")
+        self._set_notice("Editing the saved map. Save place to project creates a new revision; the previous map and supplied PNG stay intact.")
 
     def select_tile(self, tile):
         self.canvas.tile = tile
+        if self.tool.currentData() == "erase":
+            self.tool.setCurrentIndex(self.tool.findData("paint"))
         if self.sheet:
             index = tile - 1
             self.tile_label.setText(f"Selected tile {tile} · sheet column {index % self.sheet['columns']}, row {index // self.sheet['columns']}")
@@ -642,24 +714,32 @@ class MapWorkshop(QDialog):
 
     def changed(self):
         self.undo_button.setEnabled(bool(self.draft.history))
+        self.redo_button.setEnabled(bool(self.draft.redo_history))
         self.canvas.update()
 
     def fill_layer(self, checked=False, *, clear=False):
         if self.sheet is None:
-            self.notice.setText("Open a tilesheet first.")
+            self._set_notice("Open a tilesheet first.", tone="error")
             return
         self.draft.end_stroke()
         if self.draft.fill(self.canvas.layer, 0 if clear else self.canvas.tile):
             self.changed()
 
+    def _sync_after_history(self):
+        selected = "spouse_room" if (self.draft.width, self.draft.height) == PRESETS["spouse_room"] else "small_location"
+        blocked = self.preset.blockSignals(True)
+        self.preset.setCurrentIndex(self.preset.findData(selected))
+        self.preset.blockSignals(blocked)
+        self.canvas.refresh_size()
+        self.changed()
+
     def undo(self):
         if self.draft.undo():
-            selected = "spouse_room" if (self.draft.width, self.draft.height) == PRESETS["spouse_room"] else "small_location"
-            blocked = self.preset.blockSignals(True)
-            self.preset.setCurrentIndex(self.preset.findData(selected))
-            self.preset.blockSignals(blocked)
-            self.canvas.refresh_size()
-            self.changed()
+            self._sync_after_history()
+
+    def redo(self):
+        if self.draft.redo():
+            self._sync_after_history()
 
     def save_map(self):
         try:
@@ -677,5 +757,5 @@ class MapWorkshop(QDialog):
             self.accept()
             return reference
         except (WorldError, OSError) as exc:
-            self.notice.setText(str(exc))
+            self._set_notice(str(exc), tone="error")
             return None

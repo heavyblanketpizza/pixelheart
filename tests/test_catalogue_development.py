@@ -256,7 +256,7 @@ class DevelopmentPackTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_optional_window_pane_light_preserves_local_pack_and_legacy_views(self):
-        # Legacy views remain valid without a lighting profile.
+
         self.assertEqual(load_development_pack(self.path).data, self.data)
         side = self.data["items"][0]["collection"]
         side["kind"] = "window"

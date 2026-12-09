@@ -4,8 +4,70 @@ from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QF
 
 from meetcute_core.artwork import inspect_artwork, ArtworkValidationError
 from meetcute_core.projects import import_artwork, ProjectError
-from meetcute_core.world import WorldError
+from meetcute_core.world import WorldError, cast_actor_id
 from .widgets import label, button
+
+
+def _validate_sheet_dimensions(info, kind, romanceable):
+    width, height = info["width"], info["height"]
+    if kind == "portrait":
+        valid = width == 128 and height >= 192 and height % 64 == 0
+        expected = "128 px wide and at least 192 px high, in rows of 64 px (six 64×64 expressions)"
+    else:
+        minimum = 416 if romanceable else 128
+        valid = width == 64 and height >= minimum and height % 32 == 0
+        expected = f"64 px wide and at least {minimum} px high, in rows of 32 px"
+        if romanceable:
+            expected += "; romance needs the kiss and wedding frames through frame 50"
+    if not valid:
+        raise ArtworkValidationError(f"The {kind} sheet is {width}×{height}. It must be {expected}.")
+
+
+def _actor_tokens(record):
+    tokens = set()
+    identity = record.get("id")
+    if isinstance(identity, str) and identity:
+        tokens.add(cast_actor_id(record))
+        tokens.add(f"cast:{identity}")
+    internal = record.get("character", {}).get("internal_name")
+    if isinstance(internal, str) and internal.strip():
+        tokens.add(internal.strip())
+    return tokens
+
+
+def _referencing_events(events, record):
+    tokens = _actor_tokens(record)
+    if not tokens:
+        return []
+    referenced = []
+    seen = set()
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        story = event.get("story", {})
+        if not isinstance(story, dict):
+            continue
+        actors = [entry.get("name") for entry in story.get("actors", []) if isinstance(entry, dict)]
+        beats = [entry.get("actor") for entry in story.get("beats", []) if isinstance(entry, dict)]
+        if any(isinstance(ref, str) and ref.strip() in tokens for ref in (*actors, *beats)):
+            title = event.get("name") or "Untitled event"
+            key = (event.get("id"), title)
+            if key not in seen:
+                seen.add(key)
+                referenced.append(title)
+    return referenced
+
+
+def _project_events(window, page, *, excluding_id=None):
+    character = window.document.get("character", {})
+    if hasattr(window, "events") and hasattr(window.events, "dump"):
+        events = list(window.events.dump())
+    else:
+        events = list(character.get("events", []))
+    for other in page.world.get("characters", []):
+        if other.get("id") != excluding_id and isinstance(other.get("character"), dict):
+            events.extend(other["character"].get("events", []))
+    return events
 
 
 class LegacyCharactersDialog(QDialog):
@@ -65,15 +127,20 @@ class LegacyCharactersDialog(QDialog):
         if record is None:
             return
         identity = record["id"]
+        romanceable = bool(record.get("character", {}).get("romanceable"))
         path, _ = QFileDialog.getOpenFileName(self, "Repair legacy character " + kind, "", "PNG artwork (*.png)")
         if not path:
             return
         try:
-            inspect_artwork(path)
+            info = inspect_artwork(path)
+            _validate_sheet_dimensions(info, kind, romanceable)
             if not self.window.ensure_saved():
                 return
-            # First save reloads the page, so resolve the original record again.
-            record = next(entry for entry in self.page.world["characters"] if entry["id"] == identity)
+
+            record = next((entry for entry in self.page.world["characters"] if entry["id"] == identity), None)
+            if record is None:
+                self.refresh_list()
+                return
             record.setdefault("artwork", {})[kind] = import_artwork(path, self.window.project_file, kind)
             self.refresh_selection()
             self.page.changed.emit()
@@ -85,8 +152,27 @@ class LegacyCharactersDialog(QDialog):
         if record is None:
             return
         name = record["character"].get("name") or "this character"
+        referenced = _referencing_events(
+            _project_events(self.window, self.page, excluding_id=record.get("id")),
+            record,
+        )
+        if referenced:
+            preview = ", ".join(referenced[:5])
+            if len(referenced) > 5:
+                preview += f" (+{len(referenced) - 5} more)"
+            noun = "heart event" if len(referenced) == 1 else "heart events"
+            message = (
+                f"{name} is still referenced in {len(referenced)} {noun}: {preview}.\n\n"
+                f"Removing {name} leaves broken cast references that must be updated before exporting. "
+                "Remove them from this pack anyway? Their bundled content will be removed when you save; artwork files remain."
+            )
+        else:
+            message = (
+                f"Remove {name} from this pack? Their bundled content will be removed from the project when you save. "
+                "Artwork files remain."
+            )
         answer = QMessageBox.question(self, "Remove legacy character",
-                                      f"Remove {name} from this pack? Their bundled content will be removed from the project when you save. Artwork files remain. Review any scenes that reference this character.",
+                                      message,
                                       QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                       QMessageBox.StandardButton.No)
         if answer != QMessageBox.StandardButton.Yes:

@@ -45,7 +45,7 @@ class Page:
 _BREAK = re.compile(r"#\$[be]#")
 _TRAILING = re.compile(r"\s*\$([hsula]|\d+)\s*\Z")
 _GENDER = re.compile(r"\$\{([^{}]*)\}\$")
-_COMMAND_MARKERS = re.compile(r"[$#^%|{}\[\]]")
+_COMMAND_MARKERS = re.compile(r"[$#^|{}\[\]]|%(?:[A-Za-z]|%)")
 
 
 def _wrap(text):
@@ -92,7 +92,7 @@ def dialogue_pages(text, farmer="Farmer"):
         segment = _GENDER.sub(lambda match: "/".join(re.split(r"[\^¦]", match[1])), segment)
         segment = segment.replace("@", farmer)
         raw = bool(_COMMAND_MARKERS.search(segment))
-        lines = [segment.strip()] if raw else _wrap(segment)
+        lines = _wrap(segment)
         starts_conversation = index > 0 and markers[index - 1] == "#$e#"
         chunks = [lines[start:start + BOX_LINES] for start in range(0, len(lines), BOX_LINES)] or [[]]
         for number, chunk in enumerate(chunks):
@@ -112,7 +112,7 @@ def set_emotion(text, cursor, command):
         if match.end() <= cursor:
             start = match.end()
         elif match.start() < cursor:
-            # Inside a break: the box before it.
+
             end = match.start()
             break
         else:

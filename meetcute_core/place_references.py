@@ -14,6 +14,37 @@ def _rows(value):
     return enumerate(value) if isinstance(value, list) else ()
 
 
+def _is_dialogue_trigger_path(path):
+    return len(path) >= 3 and path[-3] == "dialogues" and path[-1] == "trigger"
+
+
+def _matched_alias(trigger, aliases):
+    for alias in sorted(aliases, key=len, reverse=True):
+        if alias and (trigger == alias or trigger.startswith(alias + "_")):
+            return alias
+    return None
+
+
+def _dialogue_trigger_matches(value, place, character, world, aliases):
+    if place.get("spouse_room"):
+        return False
+    stripped = value.strip()
+    matched = _matched_alias(stripped, aliases)
+    if matched is None:
+        return False
+    for other in world.get("locations", []) if isinstance(world.get("locations"), list) else ():
+        if not isinstance(other, dict) or other.get("spouse_room") or other.get("id") == place.get("id"):
+            continue
+        other_name = other.get("internal_name")
+        if not isinstance(other_name, str) or not other_name:
+            continue
+        other_aliases = (other_name, exported_location_id(other, character))
+        other_match = _matched_alias(stripped, other_aliases)
+        if other_match is not None and len(other_match) > len(matched):
+            return False
+    return True
+
+
 def _character_references(character, prefix=(), *, include_home=True):
     """Yield (path, description, value), including disabled authored drafts."""
     if not isinstance(character, dict):
@@ -21,6 +52,11 @@ def _character_references(character, prefix=(), *, include_home=True):
     name = character.get("name") or "The NPC"
     if include_home:
         yield prefix + ("home_map",), f"{name}'s home position", character.get("home_map")
+    for index, entry in _rows(character.get("dialogues")):
+        if isinstance(entry, dict):
+            trigger = entry.get("trigger")
+            label = trigger.strip() if isinstance(trigger, str) and trigger.strip() else f"line {index + 1}"
+            yield prefix + ("dialogues", index, "trigger"), f"{name}'s dialogue “{label}”", trigger
     for index, stop in _rows(character.get("schedule")):
         if isinstance(stop, dict):
             time = stop.get("time") or f"stop {index + 1}"
@@ -44,9 +80,9 @@ def _character_references(character, prefix=(), *, include_home=True):
                     if isinstance(stop, dict):
                         yield (path + ("stops", number, "location"),
                                f"{name}'s routine “{title}”, stop {number + 1}", stop.get("location"))
-            # The current editor has no location condition. Preserve imported
-            # extensions with explicit scalar map/location fields safely;
-            # after_event_id and arbitrary condition text are not map IDs.
+
+
+
             conditions = row.get("conditions")
             if isinstance(conditions, dict):
                 for key in ("map", "location"):
@@ -71,7 +107,12 @@ def _references(place, character, world, *, include_primary_home, include_own_en
             candidates.append((("world", "locations", index, "entrance", "map"),
                                f"“{name}” entrance and return destination", entrance.get("map")))
     for path, description, value in candidates:
-        if isinstance(value, str) and value in aliases:
+        if not isinstance(value, str):
+            continue
+        if _is_dialogue_trigger_path(path):
+            if _dialogue_trigger_matches(value, place, character, world, aliases):
+                yield path, description, value
+        elif value in aliases:
             yield path, description, value
 
 
@@ -139,5 +180,10 @@ def rename_place(character, world, place_id, internal_name):
         relative = path[1:] if path[0] == "world" else path
         for key in relative[:-1]:
             target = target[key]
-        target[relative[-1]] = aliases[value]
+        if _is_dialogue_trigger_path(path):
+            stripped = value.strip()
+            matched = _matched_alias(stripped, aliases)
+            target[relative[-1]] = aliases[matched] + stripped[len(matched):]
+        else:
+            target[relative[-1]] = aliases[value]
     return updated_character, updated_world

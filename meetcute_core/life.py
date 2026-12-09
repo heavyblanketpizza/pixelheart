@@ -164,16 +164,21 @@ def _time(value):
     return value
 
 
+def _normalize_dialogue(text):
+    return text.strip().replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#$b#")
+
+
 def _plain_dialogue_error(text):
     if any(part in text for part in ("{{", "}}", "[", "]")):
         return "Use plain dialogue and expression tags; tokens and bracketed item commands are not supported."
-    if any(tag not in {"h", "s", "a", "u", "l", "b"} and not tag.isdecimal()
-           for tag in re.findall(r"\$([A-Za-z]+|[0-9]+)", text)):
-        return "Use expression tags and #$b# line breaks; advanced dialogue commands need a separate editor."
+    stripped = text.replace("#$b#", "\n").replace("#$e#", "\n")
+    if any(tag not in {"h", "s", "a", "u", "l"} and not tag.isdecimal()
+           for tag in re.findall(r"\$([A-Za-z]+|[0-9]+)", stripped)):
+        return "Use expression tags and #$b# or #$e# breaks; advanced dialogue commands need a separate editor."
     if re.search(r"%(?:fork|revealtaste)", text, re.I):
         return "Use plain dialogue without event-fork or gift-discovery commands."
-    if any(match.end() < len(text) and text[match.end()] not in "#\r\n" for match in re.finditer(r"\$[0-9]+", text)):
-        return "Put numeric portrait expressions at the end of a line."
+    if re.search(r"(?:^|#|\n)\s*\$1[^\r\n#]*#", stripped):
+        return "Put numeric portrait expressions at the end of a line; mail-state commands are not supported."
     return ""
 
 
@@ -235,7 +240,7 @@ def life_issues(character):
                     for axis in ("x", "y"):
                         if type(stop.get(axis)) is not int:
                             add(stop_path + "." + axis, "Choose a tile for each destination.")
-                if conditions["relationship"] == "married" and row["stops"] and row["stops"][-1].get("location") != "bed":
+                if conditions["relationship"] == "married" and row["stops"] and str(row["stops"][-1].get("location", "")).strip().casefold() != "bed":
                     add(path + ".stops", "This married routine does not finish at home. Use Return to farmhouse or verify the last destination in-game.", "warning")
                 add(path, "Routines are chosen each morning. Test paths after sleeping; in co-op, the host's conditions control shared NPC schedules.", "warning")
     return issues
@@ -263,7 +268,16 @@ def compile_conditions(conditions, character, npc_id):
 
 
 def compile_route(stops):
-    return "/".join(f"{_time(stop['time'])} {stop['location']} {stop['x']} {stop['y']} {_FACING.get(stop.get('facing', 'down'), stop.get('facing', 2))}" for stop in stops)
+    parts = []
+    for stop in stops:
+        time = _time(stop["time"])
+        location = stop["location"].strip()
+        if location.casefold() == "bed":
+            parts.append(f"{time} bed")
+        else:
+            facing = _FACING.get(stop.get("facing", "down"), stop.get("facing", 2))
+            parts.append(f"{time} {location} {stop['x']} {stop['y']} {facing}")
+    return "/".join(parts)
 
 
 def compile_life(character, npc_id=None):
@@ -278,7 +292,7 @@ def compile_life(character, npc_id=None):
     if any(row["enabled"] for row in life["spouse_dialogue"]) or any(row["enabled"] and row["conditions"]["relationship"] == "married" for row in life["dialogues"]):
         files["assets/marriage-dialogue.json"] = {}
         patches.append({"Action": "Load", "Target": f"Characters/Dialogue/MarriageDialogue{npc_id}", "FromFile": "assets/marriage-dialogue.json"})
-    for kind in COLLECTIONS:
+    for kind in ("spouse_dialogue", "dialogues", "routines"):
         for row in life[kind]:
             if not row["enabled"]:
                 continue
@@ -287,24 +301,25 @@ def compile_life(character, npc_id=None):
             if kind == "routines":
                 route = compile_route(row["stops"])
                 if conditions["relationship"] == "married":
-                    # Date-specific marriage keys apply on rainy days too. The
-                    # weekday marriage keys are intentionally dry-weather-only.
+
+
                     entries = {f"marriage_{season}_{day}": route for season in SEASONS for day in range(1, 29)}
                 else:
                     entries = {key: route for key in (*SEASONS, "rain", "rain2")}
                 target = f"Characters/schedules/{npc_id}"
             elif kind == "dialogues":
+                text = _normalize_dialogue(row["text"])
                 days = WEEKDAYS if conditions["weekday"] == "any" else (conditions["weekday"],)
                 if conditions["relationship"] == "married":
                     entries = {}
                     for moment in MOMENTS:
-                        entries.update(_spouse_entries(moment, row["text"], npc_id))
+                        entries.update(_spouse_entries(moment, text, npc_id))
                     target = f"Characters/Dialogue/MarriageDialogue{npc_id}"
                 else:
-                    entries = {day: row["text"] for day in days}
+                    entries = {day: text for day in days}
                     target = f"Characters/Dialogue/{npc_id}"
             else:
-                entries = _spouse_entries(row["moment"], row["text"], npc_id)
+                entries = _spouse_entries(row["moment"], _normalize_dialogue(row["text"]), npc_id)
                 target = f"Characters/Dialogue/MarriageDialogue{npc_id}"
             patch = {"Action": "EditData", "Target": target, "Entries": entries}
             if when:

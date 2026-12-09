@@ -262,7 +262,7 @@ class BirthdayCalendarTests(QtTestCase):
         self.assertEqual(signals.count(), 1)
         self.assertTrue(self.window.dirty)
 
-        # Activating the selected day again must not clear it or add an edit.
+
         QTest.keyClick(self.calendar.day_buttons[5], Qt.Key.Key_Space)
         self.assertTrue(self.calendar.day_buttons[5].isChecked())
         self.assertEqual(signals.count(), 1)
@@ -292,6 +292,52 @@ class BirthdayCalendarTests(QtTestCase):
                 self.assertFalse(self.calendar.grab().isNull())
                 self.application.processEvents()
             callback_errors.assert_not_called()
+
+    def test_jump_to_selected_returns_to_birthday_season_without_editing(self):
+        self.calendar.set_date("fall", 12)
+        self.assertTrue(self.calendar.jump_button.isHidden())
+        signals = QSignalSpy(self.calendar.date_changed)
+        self.browse("spring")
+        self.assertFalse(self.calendar.jump_button.isHidden())
+        self.calendar.jump_button.click()
+        self.assertEqual(self.calendar.season_picker.currentData(), "fall")
+        self.assertTrue(self.calendar.jump_button.isHidden())
+        self.assertEqual(self.selected_date(), ("fall", 12))
+        self.assertEqual(signals.count(), 0)
+
+    def test_compact_calendar_width_renders_cleanly(self):
+        self.calendar.resize(620, 480)
+        self.calendar.show()
+        self.application.processEvents()
+        self.assertEqual(self.calendar.day_buttons[1].height(), 80)
+        self.assertFalse(self.calendar.grab().isNull())
+
+    def test_festival_flag_never_overlaps_central_motif_on_narrow_tiles(self):
+        # Spring 13 is Egg Festival (no NPC birthday); selecting it places both heart + festival flag.
+        self.browse("spring")
+        self.calendar.day_buttons[13].click()
+        day_tile = self.calendar.day_buttons[13]
+        for width in (54, 60, 68, 73, 74, 84, 110):
+            with self.subTest(width=width):
+                day_tile.resize(width, 80)
+                main_rect, flag_rect = day_tile.motif_rects()
+                self.assertIsNotNone(main_rect)
+                self.assertIsNotNone(flag_rect)
+                self.assertFalse(
+                    main_rect.intersects(flag_rect),
+                    f"width={width}: main {main_rect.getRect()} overlaps flag {flag_rect.getRect()}",
+                )
+                self.assertFalse(day_tile.grab().isNull())
+
+    def test_selected_birthday_receipt_notes_festival_on_selected_date(self):
+        self.browse("spring")
+        self.calendar.day_buttons[13].click()
+        self.assertFalse(self.calendar.festival_note.isHidden())
+        self.assertIn("Egg Festival", self.calendar.festival_note.text())
+
+        self.calendar.day_buttons[2].click()
+        self.assertTrue(self.calendar.festival_note.isHidden())
+        self.assertEqual(self.calendar.festival_note.text(), "")
 
 
 if __name__ == "__main__":

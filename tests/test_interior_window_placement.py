@@ -98,7 +98,7 @@ class InteriorWindowPlacementTests(unittest.TestCase):
     def test_sprite_top_is_used_when_sprite_is_taller_than_footprint(self):
         definition = window(footprint=[1, 1])
         draft = InteriorDraft(design(definition=definition))
-        # The visible 32px sprite starts one tile above its one-tile footprint.
+
         draft.place_furniture(definition["id"], 5, 3)
         with self.assertRaisesRegex(InteriorError, "top of the wall"):
             draft.place_furniture(definition["id"], 7, 4)
@@ -109,7 +109,7 @@ class InteriorWindowPlacementTests(unittest.TestCase):
         data["rooms"].append({"id": "higher", "name": "Higher room", "x": 12, "y": 4,
                               "width": 4, "height": 5, "optional": True, "enabled": True})
         draft = InteriorDraft(data)
-        # Both cells are wall, but only the left cell is on its upper edge.
+
         with self.assertRaisesRegex(InteriorError, "top of the wall"):
             draft.place_furniture(definition["id"], 11, 2)
         draft.place_furniture(definition["id"], 12, 1)
@@ -170,7 +170,7 @@ class InteriorWindowPlacementTests(unittest.TestCase):
         self.assertEqual((draft.data["furniture"][0]["x"], draft.data["furniture"][0]["y"]), (10, 3))
         with self.assertRaisesRegex(InteriorError, "top of the wall"):
             draft.move_furniture("legacy", 11, 3)
-        # A rebase never exempts a newly added low window.
+
         candidate["furniture"].append({"id": "new", "item_id": "(F)Test.Window", "x": 12,
                                        "y": 3, "rotation": 0, "mod_data": {}})
         with self.assertRaisesRegex(InteriorError, "top of the wall"):

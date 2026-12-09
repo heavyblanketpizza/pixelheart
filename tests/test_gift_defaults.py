@@ -27,19 +27,19 @@ class VanillaGiftDefaultsTests(unittest.TestCase):
         self.assertEqual({key for key, value in self.tastes.items() if value == "love"},
                          {"74", "446", "797", "373", "279"})
         expected = {
-            "24": "like",       # Parsnip: vegetable
-            "591": "like",      # Tulip: flower
-            "376": "hate",      # Poppy overrides the flower category
-            "194": "neutral",   # Fried Egg overrides cooking
-            "216": "neutral",   # Bread overrides cooking
-            "262": "neutral",   # Wheat overrides vegetables
-            "304": "neutral",   # Hops overrides vegetables
-            "815": "neutral",   # Tea Leaves overrides vegetables
-            "203": "hate",      # Strange Bun overrides cooking
-            "265": "hate",      # Seafoam Pudding overrides cooking
-            "169": "dislike",   # Driftwood overrides trash
-            "769": "dislike",   # Void Essence follows monster-loot category
-            "766": "hate",      # Slime overrides monster-loot category
+            "24": "like",
+            "591": "like",
+            "376": "hate",
+            "194": "neutral",
+            "216": "neutral",
+            "262": "neutral",
+            "304": "neutral",
+            "815": "neutral",
+            "203": "hate",
+            "265": "hate",
+            "169": "dislike",
+            "769": "dislike",
+            "766": "hate",
         }
         for item_id, taste in expected.items():
             with self.subTest(item_id=item_id):
@@ -48,10 +48,10 @@ class VanillaGiftDefaultsTests(unittest.TestCase):
     def test_category_zero_is_hated_before_explicit_item_overrides(self):
         expected = {
             "245": "hate", "SeaJelly": "hate", "791": "hate",
-            "688": "hate", "874": "hate",  # Warp Totem: Farm, Bug Steak
-            "395": "like", "166": "like",  # Coffee, Treasure Chest
-            "246": "dislike", "535": "dislike",  # Flour, Geode
-            "373": "love", "797": "love",  # Golden Pumpkin, Pearl
+            "688": "hate", "874": "hate",
+            "395": "like", "166": "like",
+            "246": "dislike", "535": "dislike",
+            "373": "love", "797": "love",
         }
         for item_id, taste in expected.items():
             with self.subTest(item_id=item_id):
@@ -61,11 +61,11 @@ class VanillaGiftDefaultsTests(unittest.TestCase):
         for item_id in ("96", "100", "105", "110", "111", "112", "579", "589"):
             with self.subTest(item_id=item_id):
                 self.assertEqual(self.tastes[item_id], "dislike")
-        # Ginger Island fossils have Basic type, not Arch.
+
         self.assertEqual(self.tastes["820"], "hate")
 
     def test_price_and_edibility_fallbacks_and_ordinary_neutrals(self):
-        self.assertEqual(self.tastes["283"], "hate")  # Holly is poisonous
+        self.assertEqual(self.tastes["283"], "hate")
         for item_id in ("296", "399", "889"):
             with self.subTest(item_id=item_id):
                 self.assertEqual(self.tastes[item_id], "dislike")

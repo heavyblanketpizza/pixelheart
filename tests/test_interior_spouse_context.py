@@ -36,7 +36,7 @@ class SpouseContextTests(unittest.TestCase):
             self.assertEqual(background.getchannel("A").crop((32, 16, 128, 160)).getbbox(), None)
             for point in ((40, 8), (136, 40), (24, 72)):
                 self.assertEqual(background.getpixel(point)[3], 255)
-            # No foreground partition seals the five-tile western opening.
+
             self.assertIsNone(foreground.getchannel("A").crop((16, 80, 32, 160)).getbbox())
             self.assertNotEqual(background.getpixel((24, 88)), background.getpixel((24, 72)))
 

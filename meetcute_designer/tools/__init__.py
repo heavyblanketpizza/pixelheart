@@ -32,7 +32,7 @@ class ToolOutcome:
     message: str
 
 
-# Registry order is the order the model sees the tools in.
+
 _MODULES = ("read", "identity", "dialogue", "gifts", "routine", "events", "life")
 
 

@@ -22,7 +22,7 @@ def main(argv=None):
     app.setOrganizationName("MeetCute")
     from .game_connection import game_connection
     try:
-        # Look in the usual places once; the player can change it any time.
+
         game_connection().auto_detect()
     except OSError:
         pass

@@ -149,7 +149,7 @@ class NestedValidationTests(unittest.TestCase):
     def test_rejects_unknown_nested_fields_and_invalid_gifts(self):
         cases = [
             ("dialogues", [{"script": "unexpected"}]),
-            ("gifts", {"neutral": []}),
+            ("gifts", {"unknown_bucket": []}),
             ("gifts", {"love": "Coffee"}),
             ("gifts", {"love": [" "]}),
             ("gifts", {"love": ["x" * 121]}),

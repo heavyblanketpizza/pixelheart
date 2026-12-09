@@ -202,7 +202,7 @@ class StoryExportTests(unittest.TestCase):
     def test_scene_defaults_are_shared_by_compiler_guide_and_artwork_checks(self):
         event = self.ready_event()
         self.character["events"] = [event]
-        # Fields omitted by an API client still use the compiler's defaults.
+
         del event["story"]["beats"][0]["actor"]
         del event["story"]["beats"][1]["actor"]
         del event["story"]["beats"][1]["amount"]

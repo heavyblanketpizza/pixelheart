@@ -5,13 +5,14 @@ from copy import deepcopy
 import json
 import uuid
 
-from PySide6.QtCore import Qt, Signal, QTimer, QSize
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, Signal, QTimer, QSize, QRect, QRectF
+from PySide6.QtGui import QColor, QPainter, QPixmap, QTextOption
 from shiboken6 import isValid
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGridLayout, QTabWidget,
     QListWidget, QListWidgetItem, QSplitter, QPlainTextEdit, QComboBox,
-    QTableWidget, QHeaderView, QCheckBox, QAbstractItemView, QScrollArea, QDialog, QFileDialog, QMenu, QSizePolicy,
+    QTableWidget, QHeaderView, QCheckBox, QAbstractItemView, QScrollArea, QDialog,
+    QFileDialog, QMenu, QSizePolicy, QPushButton, QToolButton, QFrame,
 )
 
 from meetcute_core.story import (
@@ -21,6 +22,7 @@ from meetcute_core.story import (
 )
 from meetcute_core.story_planning import (relationship_references, related_events,
                                           event_removal_issues, remove_event)
+from meetcute_core.dialogue_pages import BOX_LINES
 from .editors import line, number, value, set_value, connect_change
 from .widgets import label, button, card
 from .location_picker import MapSelector
@@ -30,11 +32,279 @@ from .storyline_page import StorylinePage
 from .story_aftermath import EventAftermath
 from .schedule_time import EventTime
 from .story_icons import story_icon
-from .dialogue_tools import EmotionBar
+from .skin import COLORS, easy_read_enabled, ui_font
+from .dialogue_tools import (
+    DialogueBoxPreview, EmotionBar, _BoxCanvas, _draw_wood_frame,
+    _ADVANCE_GLEAM, _ADVANCE_TRIANGLE,
+)
 
 
 STAGES = {"idea": "Idea", "outline": "Outline", "scene": "Scene", "ready": "Ready"}
 KINDS = {"dialogue": "Dialogue", "emote": "Expression", "move": "Movement", "pause": "Pause", "friendship": "Friendship change", "choice": "Player choice"}
+NAMED_EMOTES = (
+    (20, "Heart (20)"),
+    (32, "Happy (32)"),
+    (16, "Exclamation (16)"),
+    (8, "Question (8)"),
+    (12, "Angry (12)"),
+    (28, "Sad (28)"),
+    (56, "Music (56)"),
+    (24, "Sleep (24)"),
+    (40, "Pause (40)"),
+    (36, "X (36)"),
+    (4, "Water (4)"),
+    (52, "Game (52)"),
+    (60, "Uh (60)"),
+)
+_EMOTE_NAMES = {code: caption.split(" (", 1)[0] for code, caption in NAMED_EMOTES}
+MUSIC_PRESETS = (
+    ("none", "none — Silence / ambient"),
+    ("continue", "continue — Keep map music"),
+    ("sweet", "sweet — Warm & tender"),
+    ("sadpiano", "sadpiano — Quiet & emotional"),
+    ("distantBanjo", "distantBanjo — Cozy acoustic"),
+    ("jaunty", "jaunty — Playful & upbeat"),
+    ("shimmeringBastion", "shimmeringBastion — Mysterious"),
+    ("nightTime", "nightTime — Evening crickets"),
+    ("CloudCountry", "CloudCountry — Dreamy"),
+)
+_MUSIC_BY_CAPTION = {caption: cue for cue, caption in MUSIC_PRESETS}
+
+
+def emote_label(code):
+    return _EMOTE_NAMES.get(code, f"Emote {code}")
+
+
+def _portrait_frames_from_pil(portrait):
+    if portrait is None:
+        return []
+    image = _preview_image(portrait)
+    if image is None or image.isNull() or image.width() < 2:
+        return []
+    sheet = QPixmap.fromImage(image)
+    size = sheet.width() // 2
+    if size <= 0:
+        return []
+    return [sheet.copy(column * size, row * size, size, size)
+            for row in range(sheet.height() // size) for column in range(2)]
+
+
+def _describe_move(who, beat):
+    x, y = int(beat.get("x", 0) or 0), int(beat.get("y", 0) or 0)
+    facing = ["up", "right", "down", "left"][int(beat.get("facing", 2) or 0) % 4]
+    def _steps(count, direction):
+        return f"{count} {'tile' if count == 1 else 'tiles'} {direction}"
+    if x > 0 and y == 0:
+        motion = f"moves {_steps(x, 'right')}"
+    elif x < 0 and y == 0:
+        motion = f"moves {_steps(-x, 'left')}"
+    elif y > 0 and x == 0:
+        motion = f"moves {_steps(y, 'down')}"
+    elif y < 0 and x == 0:
+        motion = f"moves {_steps(-y, 'up')}"
+    elif x == 0 and y == 0:
+        return f"{who} stays in place and faces {facing}."
+    else:
+        horiz = _steps(abs(x), "right" if x > 0 else "left")
+        vert = _steps(abs(y), "down" if y > 0 else "up")
+        motion = f"moves {horiz} and {vert}"
+    return f"{who} {motion}, then faces {facing}."
+
+
+class _RehearsalBoxCanvas(_BoxCanvas):
+    def paintEvent(self, event):
+        if getattr(self.preview, "portrait_visible", True):
+            super().paintEvent(event)
+            return
+        painter = QPainter(self)
+        try:
+            self._paint_narration(painter, self.preview)
+        finally:
+            painter.end()
+
+    def _paint_narration(self, painter, preview):
+        px = 2
+        box_rect = self.rect().adjusted(2, 2, -4, -4)
+        if box_rect.width() < 80 or box_rect.height() < 60:
+            return
+        use_easy = easy_read_enabled()
+        text_font = ui_font(15)
+        if use_easy:
+            text_font.setPixelSize(16)
+        inner = _draw_wood_frame(painter, box_rect, px=px, fill=COLORS["dialogue_paper"])
+        if inner.width() < 40 or inner.height() < 40:
+            return
+        page = preview.current()
+        text_pad_x, text_pad_y = 18, 16
+        text_area = QRect(
+            inner.x() + text_pad_x,
+            inner.y() + text_pad_y,
+            max(20, inner.width() - text_pad_x * 2),
+            max(20, inner.height() - text_pad_y * 2 - 14),
+        )
+        painter.setFont(text_font)
+        painter.setPen(QColor(COLORS["muted"] if page is not None and page.raw else COLORS["text"]))
+        lines = page.lines if page is not None else ("Your dialogue will appear here.",)
+        option = QTextOption(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        painter.save()
+        painter.setClipRect(text_area)
+        painter.drawText(QRectF(text_area), "\n".join(lines[:BOX_LINES]), option)
+        painter.restore()
+        tri_w = len(_ADVANCE_TRIANGLE[0]) * px
+        tri_h = len(_ADVANCE_TRIANGLE) * px
+        tx = inner.right() - tri_w - 12
+        ty = inner.bottom() - tri_h - 8
+        if tx > inner.x() + 6 and ty > inner.y() + 6:
+            tri_palette = {
+                "o": QColor(COLORS["wood_outer"]),
+                "h": QColor(_ADVANCE_GLEAM),
+                "r": QColor(COLORS["accent"]),
+            }
+            for ry, row in enumerate(_ADVANCE_TRIANGLE):
+                for rx, cell in enumerate(row):
+                    if cell in tri_palette:
+                        painter.fillRect(tx + rx * px, ty + ry * px, px, px, tri_palette[cell])
+
+
+class _RehearsalDialogueBox(DialogueBoxPreview):
+    """Dialogue box preview that omits the portrait bay for farmer narration."""
+
+    def __init__(self, parent=None):
+        self.portrait_visible = True
+        super().__init__(parent)
+        old_canvas = self.canvas
+        self.canvas = _RehearsalBoxCanvas(self)
+        self.canvas.setAccessibleName(old_canvas.accessibleName())
+        self.layout().replaceWidget(old_canvas, self.canvas)
+        old_canvas.hide()
+        old_canvas.deleteLater()
+
+    def set_portrait_visible(self, visible):
+        visible = bool(visible)
+        if self.portrait_visible != visible:
+            self.portrait_visible = visible
+            self.canvas.update()
+
+
+class EmotePicker(QComboBox):
+    """Named Stardew Valley emotes backed by their exact integer IDs."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        for code, caption in NAMED_EMOTES:
+            self.addItem(caption, code)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(10)
+        self.setAccessibleName("Emote")
+        self.setToolTip("Speech-bubble emote shown above the character's head.")
+
+    def minimum(self):
+        return 0
+
+    def maximum(self):
+        return 100
+
+    def value(self):
+        data = self.currentData()
+        return int(data) if data is not None else 20
+
+    def set_value(self, code):
+        code = int(code)
+        blocked = self.blockSignals(True)
+        try:
+            while self.count() > len(NAMED_EMOTES):
+                self.removeItem(self.count() - 1)
+            index = self.findData(code)
+            if index < 0:
+                self.addItem(f"Custom emote ({code})", code)
+                index = self.count() - 1
+            self.setCurrentIndex(index)
+        finally:
+            self.blockSignals(blocked)
+
+    def setValue(self, code):
+        self.set_value(code)
+
+
+class MusicPicker(QComboBox):
+    """Editable Stardew Valley music cue selector with friendly mood presets."""
+
+    changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._loading = False
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(14)
+        self.lineEdit().setMaxLength(100)
+        self.lineEdit().setPlaceholderText("Choose a mood or type a Stardew cue ID")
+        for cue, caption in MUSIC_PRESETS:
+            self.addItem(caption, cue)
+        self.setAccessibleName("Music track")
+        self.setToolTip("Choose a Stardew Valley mood cue, or type any valid sound cue ID.")
+        self.currentIndexChanged.connect(self._emit_changed)
+        self.editTextChanged.connect(self._emit_changed)
+
+    def _emit_changed(self, *_):
+        if not self._loading:
+            self.changed.emit()
+
+    def value(self):
+        text = self.currentText().strip()
+        if text in _MUSIC_BY_CAPTION:
+            return _MUSIC_BY_CAPTION[text]
+        if " — " in text:
+            prefix = text.split(" — ", 1)[0].strip()
+            if self.findData(prefix) >= 0:
+                return prefix
+        return text
+
+    def text(self):
+        return self.value()
+
+    def set_value(self, cue):
+        cue = str(cue)
+        self._loading = True
+        blocked = self.blockSignals(True)
+        try:
+            index = self.findData(cue)
+            if index >= 0:
+                self.setCurrentIndex(index)
+            else:
+                self.setCurrentIndex(-1)
+                self.setEditText(cue)
+        finally:
+            self.blockSignals(blocked)
+            self._loading = False
+
+    def setText(self, cue):
+        before = self.value()
+        self.set_value(cue)
+        if self.value() != before:
+            self.changed.emit()
+
+
+def _widget_value(widget):
+    if isinstance(widget, (EmotePicker, MusicPicker)):
+        return widget.value()
+    return value(widget)
+
+
+def _set_widget_value(widget, content):
+    if isinstance(widget, (EmotePicker, MusicPicker)):
+        widget.set_value(content)
+    else:
+        set_value(widget, content)
+
+
+def _connect_widget_change(widget, callback):
+    if isinstance(widget, MusicPicker):
+        widget.changed.connect(callback)
+    else:
+        connect_change(widget, callback)
 
 
 def choices(items):
@@ -120,6 +390,8 @@ class CastEditor(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
         preview_heading = QHBoxLayout()
+        preview_heading.setSpacing(6)
+        self.preview_heading = preview_heading
         self.location_label = label("Pelican Town", "sceneLocation")
         self.location_label.setMinimumWidth(0)
         self.location_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -131,12 +403,23 @@ class CastEditor(QWidget):
         preview_layout = QVBoxLayout(self.preview_panel)
         preview_layout.setContentsMargins(0, 0, 0, 0)
         preview_layout.setSpacing(6)
+        self.stage_tools_widget = QWidget()
+        self.stage_tools_row = QHBoxLayout(self.stage_tools_widget)
+        self.stage_tools_row.setContentsMargins(0, 0, 0, 0)
+        self.stage_tools_row.setSpacing(6)
+        self.stage_tools_row.addStretch()
+        self.stage_tools_widget.hide()
+        preview_layout.addWidget(self.stage_tools_widget)
+        self._toolbar_stacked = False
         self.farmer = choices([("Woman farmer", "female"), ("Man farmer", "male")])
         self.farmer.setAccessibleName("Farmer gender for scene and dialogue preview")
         self.farmer.setToolTip("Preview the player's appearance and gendered dialogue. This does not change your NPC or restrict who can see the event.")
         preview_heading.insertWidget(1, self.farmer)
         self.grid_toggle = QCheckBox("Tile grid", self)
         self.grid_toggle.hide()
+        self.camera_guide_toggle = QCheckBox("Camera frame", self)
+        self.camera_guide_toggle.setChecked(True)
+        self.camera_guide_toggle.hide()
         self.preview_location_panel = QWidget()
         preview_location_layout = QFormLayout(self.preview_location_panel)
         preview_location_layout.setContentsMargins(0, 0, 0, 0)
@@ -147,10 +430,12 @@ class CastEditor(QWidget):
         preview_layout.addWidget(self.preview_location_panel)
         self.canvas = StageCanvas()
         self.canvas.set_header_visible(False)
+        self.canvas.set_camera_guide_visible(True)
         self.canvas.setMinimumHeight(180)
         self.expand_button = button("Expand", self.open_staging, "quiet")
         preview_heading.insertWidget(2, self.expand_button)
         view = button("View", lambda: None, "quiet")
+        self.view_button = view
         menu = QMenu(view)
         menu.addAction("Expand scene", self.open_staging)
         menu.addSeparator()
@@ -164,6 +449,11 @@ class CastEditor(QWidget):
         grid_action.setCheckable(True)
         grid_action.toggled.connect(self.grid_toggle.setChecked)
         self.grid_toggle.toggled.connect(grid_action.setChecked)
+        camera_action = menu.addAction("Show camera frame")
+        camera_action.setCheckable(True)
+        camera_action.setChecked(True)
+        camera_action.toggled.connect(self.camera_guide_toggle.setChecked)
+        self.camera_guide_toggle.toggled.connect(camera_action.setChecked)
         menu.addSeparator()
         menu.addAction("Find Stardew Valley…", self.choose_game_artwork)
         view.setMenu(menu)
@@ -172,10 +462,11 @@ class CastEditor(QWidget):
         self.source_note = label("", "hint", True)
         self.source_note.setMaximumHeight(50)
         preview_layout.addWidget(self.source_note)
-        self.game_artwork = button("Find Stardew Valley…", self.choose_game_artwork, "quiet")
+        self.game_artwork = button("Find Stardew Valley…", self.choose_game_artwork, "gameLink")
         preview_layout.addWidget(self.game_artwork, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.preview_panel, 1)
         self.grid_toggle.toggled.connect(self.canvas.set_grid_visible)
+        self.camera_guide_toggle.toggled.connect(self.canvas.set_camera_guide_visible)
         self.farmer.currentIndexChanged.connect(self.previewChanged)
         self.preview_location.changed.connect(self.previewChanged)
         self.details_toggle = QCheckBox("Cast & coordinates", self)
@@ -185,19 +476,39 @@ class CastEditor(QWidget):
         details = QVBoxLayout(self.details_panel)
         details.setContentsMargins(0, 0, 0, 0)
         self.table = QTableWidget(0, 4)
+        self.table.setObjectName("castTable")
         self.table.setHorizontalHeaderLabels(["Character", "Tile X", "Tile Y", "Facing"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(1, 68)
+        self.table.setColumnWidth(2, 68)
+        self.table.setColumnWidth(3, 88)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        self.table.setStyleSheet(
+            "QTableWidget#castTable QSpinBox { padding: 2px 2px 2px 4px; }"
+            "QTableWidget#castTable QSpinBox::up-button, QTableWidget#castTable QSpinBox::down-button { subcontrol-origin: border; width: 14px; }"
+            "QTableWidget#castTable QComboBox { padding: 2px 2px 2px 4px; }"
+            "QTableWidget#castTable QComboBox::drop-down { subcontrol-origin: border; width: 16px; }"
+            "QTableWidget#castTable QHeaderView::section { padding: 7px 6px; }"
+        )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setMinimumHeight(145)
         self.table.setMaximumHeight(235)
         self.table.setAccessibleName("Scene cast and starting positions")
-        self.table.currentCellChanged.connect(lambda row, *_: self.canvas.select_actor(row))
+        self.table.currentCellChanged.connect(self._on_current_cell_changed)
         self.canvas.actorSelected.connect(lambda row: self.table.setCurrentCell(row, 0))
         self.canvas.actorMoved.connect(self.move_actor)
         details.addWidget(self.table)
         actions = QHBoxLayout()
         actions.addWidget(button("+ Add character", self.add))
-        actions.addWidget(button("Remove character", self.remove, "quiet"))
+        self.remove_button = button("Remove character", self.remove, "quiet")
+        actions.addWidget(self.remove_button)
         self.undo_button = button("Undo remove", self.restore_removed, "quiet")
         self.undo_button.hide()
         actions.addWidget(self.undo_button)
@@ -205,15 +516,47 @@ class CastEditor(QWidget):
         details.addLayout(actions)
         self.details_panel.hide()
         self.details_toggle.toggled.connect(self.details_panel.setVisible)
+        self._update_remove_button()
+
+    def _on_current_cell_changed(self, row, *_):
+        self.canvas.select_actor(row)
+        self._update_remove_button()
+
+    def _update_remove_button(self):
+        if hasattr(self, "remove_button"):
+            self.remove_button.setEnabled(self.table.currentRow() >= 0)
+
+    def _sync_toolbar_visibility(self):
+        preview_visible = not self.preview_panel.isHidden()
+        self.farmer.setVisible(preview_visible)
+        self.view_button.setVisible(preview_visible)
+        self.expand_button.setVisible(preview_visible and not self._toolbar_stacked and self.width() >= 540)
+        self.stage_tools_widget.setVisible(preview_visible and self._toolbar_stacked)
+
+    def _arrange_toolbar(self, stacked):
+        if self._toolbar_stacked != stacked:
+            self._toolbar_stacked = stacked
+            for widget in (self.farmer, self.expand_button, self.view_button):
+                self.preview_heading.removeWidget(widget)
+                self.stage_tools_row.removeWidget(widget)
+            if stacked:
+                self.stage_tools_row.insertWidget(0, self.farmer)
+                self.stage_tools_row.insertWidget(1, self.view_button)
+            else:
+                self.preview_heading.insertWidget(1, self.farmer)
+                self.preview_heading.insertWidget(2, self.expand_button)
+                self.preview_heading.insertWidget(3, self.view_button)
+        self._sync_toolbar_visibility()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "expand_button"):
-            self.expand_button.setVisible(self.width() >= 520)
+        if hasattr(self, "view_button"):
+            self._arrange_toolbar(self.width() < 470)
 
     def toggle_preview(self):
         visible = self.preview_panel.isHidden()
         self.preview_panel.setVisible(visible)
+        self._sync_toolbar_visibility()
         self.preview_toggle.setText("Hide scene" if visible else "Show scene")
         self.previewVisibilityChanged.emit(visible)
 
@@ -245,7 +588,7 @@ class CastEditor(QWidget):
         self.table.setRowCount(0)
         for row, record in enumerate(self.records):
             self.table.insertRow(row)
-            self.table.setRowHeight(row, 46)
+            self.table.setRowHeight(row, 38)
             picker = ActorSelector()
             picker.set_options(self.options)
             widgets = [picker, number(0, 1000), number(0, 1000), choices([("Up", 0), ("Right", 1), ("Down", 2), ("Left", 3)])]
@@ -254,8 +597,13 @@ class CastEditor(QWidget):
                 widget.setAccessibleName(f"Character {row + 1} {key}")
                 self.table.setCellWidget(row, column, widget)
                 connect_change(widget, lambda r=row, k=key, w=widget: self.edit(r, k, w))
-            self.table.setRowHeight(row, 88 if picker.combo.currentData() is None else 46)
+            picker.combo.currentIndexChanged.connect(
+                lambda _index=0, r=row, p=picker: self.table.setRowHeight(r, 88 if p.combo.currentData() is None else 38)
+                if 0 <= r < self.table.rowCount() else None
+            )
+            self.table.setRowHeight(row, 88 if picker.combo.currentData() is None else 38)
         self.loading = False
+        self._update_remove_button()
         self.canvas.load(self.records)
 
     def set_options(self, options):
@@ -263,7 +611,7 @@ class CastEditor(QWidget):
         for row in range(self.table.rowCount()):
             picker = self.table.cellWidget(row, 0)
             picker.set_options(options)
-            self.table.setRowHeight(row, 88 if picker.combo.currentData() is None else 46)
+            self.table.setRowHeight(row, 88 if picker.combo.currentData() is None else 38)
         self.canvas.names = {identity: caption for caption, identity in options}
         self.canvas.update()
 
@@ -292,8 +640,8 @@ class CastEditor(QWidget):
         canvas = StageCanvas()
         self._connect_history_gesture(canvas)
         canvas.setMinimumHeight(350)
-        canvas.load(self.records, self.canvas.names, fit=True)
         canvas.copy_preview_from(self.canvas)
+        canvas.load(self.records, self.canvas.names, fit=True)
         canvas.actorSelected.connect(picker.setCurrentIndex)
         picker.currentIndexChanged.connect(canvas.select_actor)
         canvas.actorMoved.connect(self.move_actor)
@@ -323,14 +671,16 @@ class CastEditor(QWidget):
         if not self.loading:
             self.records[row][key] = value(widget)
             if key == "name":
-                self.table.setRowHeight(row, 88 if widget.combo.currentData() is None else 46)
+                self.table.setRowHeight(row, 88 if widget.combo.currentData() is None else 38)
             self.canvas.load(self.records)
             self.changed.emit()
 
     def add(self):
         if len(self.records) >= 16:
             return
-        self.records.append(new_actor(""))
+        used = {record.get("name") for record in self.records}
+        default_name = next((name for name in vanilla_actors() if name not in used), "")
+        self.records.append(new_actor(default_name))
         self.details_toggle.setChecked(True)
         self.render()
         self.table.setCurrentCell(len(self.records) - 1, 0)
@@ -357,6 +707,7 @@ class CastEditor(QWidget):
 
 class BeatsEditor(QWidget):
     changed = Signal()
+    beatSelected = Signal(int)
 
     def __init__(self, *, inspector=False):
         super().__init__()
@@ -368,14 +719,20 @@ class BeatsEditor(QWidget):
         self.actor_names = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
+        if inspector:
+            root.setSpacing(4)
         actions = QHBoxLayout()
         self.kind_picker = choices([(caption, kind) for kind, caption in KINDS.items()])
         self.kind_picker.setAccessibleName("New beat type")
         self.kind_picker.setMaximumWidth(165)
+        self.duplicate_button = button("Duplicate", self.duplicate, "quiet")
+        self.duplicate_button.setAccessibleName("Duplicate selected beat")
+        self.duplicate_button.setToolTip("Make a copy of the selected beat")
         if inspector:
             self.kind_picker.setParent(self)
             self.kind_picker.hide()
             actions.addWidget(label("SCENE SEQUENCE", "eyebrow"), 1)
+            actions.addWidget(self.duplicate_button)
             add_beat = button("+ Add", lambda: None, "primary")
             add_menu = QMenu(add_beat)
             for kind, caption in KINDS.items():
@@ -385,14 +742,23 @@ class BeatsEditor(QWidget):
         else:
             actions.addWidget(self.kind_picker)
             actions.addWidget(button("+ Add beat", lambda: self.add(self.kind_picker.currentData()), "primary"))
-        actions.addStretch()
-        self.up = button("↑", lambda: self.move(-1))
+            actions.addWidget(self.duplicate_button)
+        if not inspector:
+            actions.addStretch()
+        self.up = QToolButton()
+        self.up.setObjectName("painterToggle")
+        self.up.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.up.setText("↑")
+        self.up.clicked.connect(lambda: self.move(-1))
         self.up.setAccessibleName("Move beat earlier")
-        self.down = button("↓", lambda: self.move(1))
+        self.down = QToolButton()
+        self.down.setObjectName("painterToggle")
+        self.down.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.down.setText("↓")
+        self.down.clicked.connect(lambda: self.move(1))
         self.down.setAccessibleName("Move beat later")
         for control in (self.up, self.down):
-            control.setFixedWidth(30)
-            control.setStyleSheet("padding: 8px 4px;")
+            control.setFixedSize(32, 30)
         self.delete = button("Remove", self.remove, "quiet")
         if not inspector:
             actions.addWidget(self.up)
@@ -404,6 +770,9 @@ class BeatsEditor(QWidget):
         split = QSplitter()
         self.split = split
         self.compact = False
+        self._user_resized_split = False
+        self._split_initialized = False
+        split.splitterMoved.connect(self._mark_user_split)
         self.list = QListWidget()
         self.list.setMinimumWidth(165)
         self.list.setAccessibleName("Scene beats in play order")
@@ -413,27 +782,36 @@ class BeatsEditor(QWidget):
         split.addWidget(self.list)
         self.details, layout = card()
         if inspector:
-            layout.setContentsMargins(12, 12, 12, 12)
-            layout.setSpacing(10)
+            layout.setContentsMargins(10, 8, 10, 8)
+            layout.setSpacing(6)
         self.fields = {
             "kind": choices([(caption, kind) for kind, caption in KINDS.items()]),
             "actor": ActorSelector(cast_only=True),
             "text": prose("What do they say?", 100),
             "x": number(-100, 100), "y": number(-100, 100),
             "facing": choices([("Up", 0), ("Right", 1), ("Down", 2), ("Left", 3)]),
-            "duration": number(1, 60000), "amount": number(-1000, 1000), "emote": number(0, 100),
+            "duration": number(1, 60000), "amount": number(-1000, 1000), "emote": EmotePicker(),
         }
-        captions = {"kind": "Beat", "actor": "Character", "text": "Their words", "x": "Move X tiles", "y": "Move Y tiles", "facing": "Then face", "duration": "Milliseconds", "amount": "Friendship points", "emote": "Emote number"}
+        captions = {"kind": "Beat", "actor": "Character", "text": "Their words", "x": "Move X tiles", "y": "Move Y tiles", "facing": "Then face", "duration": "Milliseconds", "amount": "Friendship points", "emote": "Emote"}
         self.form = add_form(layout, [(captions[key], widget) for key, widget in self.fields.items()])
-        # Feelings sit right above the words they change; the narrow inspector
-        # keeps its compact menu in the footer so the words stay in view.
+
+        self.move_direction = choices([("Right →", "right"), ("Left ←", "left"), ("Down ↓", "down"), ("Up ↑", "up")])
+        self.move_direction.setAccessibleName("Move direction")
+        self.move_steps = number(1, 100)
+        self.move_steps.setAccessibleName("Move steps")
+        x_row, _ = self.form.getWidgetPosition(self.fields["x"])
+        self.form.insertRow(x_row, "Direction", self.move_direction)
+        self.form.insertRow(x_row + 1, "Steps", self.move_steps)
+        self.move_direction.currentIndexChanged.connect(lambda *_: self._apply_move_controls(sync_facing=True))
+        self.move_steps.valueChanged.connect(lambda *_: self._apply_move_controls(sync_facing=False))
+
         self.emotion_bar = EmotionBar(self.fields["text"], compact=inspector)
         if not inspector:
             text_row, _ = self.form.getWidgetPosition(self.fields["text"])
             self.form.insertRow(text_row, "Feeling", self.emotion_bar)
         if inspector:
-            self.fields["text"].setMinimumHeight(85)
-            self.form.setSpacing(8)
+            self.fields["text"].setMinimumHeight(70)
+            self.form.setSpacing(6)
         self.choice_panel = QWidget()
         choice_layout = QVBoxLayout(self.choice_panel)
         choice_layout.setContentsMargins(0, 0, 0, 0)
@@ -450,6 +828,7 @@ class BeatsEditor(QWidget):
         self.help = label("", "hint", True)
         self.help.setVisible(not inspector)
         layout.addWidget(self.help)
+        layout.addStretch()
         self.details_scroll = QScrollArea()
         self.details_scroll.setWidgetResizable(True)
         self.details_scroll.setWidget(self.details)
@@ -457,52 +836,156 @@ class BeatsEditor(QWidget):
         split.setSizes([210, 470])
         split.setStretchFactor(1, 1)
         root.addWidget(split, 1)
+        self.type_button = None
         if inspector:
-            footer = QHBoxLayout()
+            footer_bar = QFrame()
+            footer_bar.setObjectName("beatFooterBar")
+            footer_bar.setStyleSheet(
+                f"QFrame#beatFooterBar {{ background: {COLORS['highlight']}; border: 1px solid {COLORS['rule']}; border-radius: 5px; }}"
+            )
+            footer = QHBoxLayout(footer_bar)
+            footer.setContentsMargins(5, 2, 5, 2)
+            footer.setSpacing(6)
             footer.addWidget(self.up)
             footer.addWidget(self.down)
             footer.addStretch()
-            change_type = button("Type", lambda: None, "quiet")
+            change_type = QToolButton()
+            change_type.setObjectName("painterToggle")
+            change_type.setText("Type")
+            change_type.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
             change_type.setAccessibleName("Change selected beat type")
+            change_type.setStyleSheet("QToolButton#painterToggle { padding-right: 24px; }")
+            change_type.setFixedHeight(30)
+            change_type.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             type_menu = QMenu(change_type)
             for kind, caption in KINDS.items():
                 type_menu.addAction(caption, lambda _checked=False, kind=kind: self.fields["kind"].setCurrentIndex(self.fields["kind"].findData(kind)))
             change_type.setMenu(type_menu)
+            self.type_button = change_type
+            self.emotion_bar.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self.emotion_bar.menu_button.setObjectName("painterToggle")
+            self.emotion_bar.menu_button.setStyleSheet("QToolButton#painterToggle { padding-right: 24px; }")
+            self.emotion_bar.menu_button.setFixedHeight(30)
+            self.emotion_bar.menu_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self.delete.setFixedHeight(30)
+            self.delete.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            self.delete.setStyleSheet(
+                f"QPushButton#quiet {{ background: {COLORS['paper']}; border: 1px solid {COLORS['rule_strong']}; border-radius: 4px; color: {COLORS['danger']}; padding: 2px 10px; text-align: center; min-height: 22px; }}"
+                f"QPushButton#quiet:hover {{ background: {COLORS['danger_soft']}; border-color: {COLORS['danger']}; color: {COLORS['danger']}; }}"
+                f"QPushButton#quiet:pressed {{ background: {COLORS['danger_pressed']}; border-color: {COLORS['danger_dark']}; color: {COLORS['danger']}; }}"
+                f"QPushButton#quiet:disabled {{ background: {COLORS['page']}; border-color: {COLORS['rule']}; color: {COLORS['disabled']}; }}"
+            )
             footer.addWidget(self.emotion_bar)
             footer.addWidget(change_type)
             footer.addWidget(self.delete)
-            root.addLayout(footer)
+            root.addWidget(footer_bar)
         self.undo_button = button("Undo removed beat", self.restore_removed, "quiet")
         self.undo_button.hide()
         root.addWidget(self.undo_button, 0, Qt.AlignmentFlag.AlignLeft)
         self.list.currentRowChanged.connect(self.select)
         for widget in self.fields.values():
-            connect_change(widget, self.edit)
+            _connect_widget_change(widget, self.edit)
         self.render()
+
+    def set_portraits(self, frames):
+        self.emotion_bar.set_portraits(frames)
+
+    def _sync_move_controls(self, x, y):
+        if x > 0 and y == 0:
+            direction, steps = "right", x
+        elif x < 0 and y == 0:
+            direction, steps = "left", -x
+        elif y > 0 and x == 0:
+            direction, steps = "down", y
+        elif y < 0 and x == 0:
+            direction, steps = "up", -y
+        else:
+            return
+        self.move_direction.blockSignals(True)
+        self.move_steps.blockSignals(True)
+        self.move_direction.setCurrentIndex(self.move_direction.findData(direction))
+        self.move_steps.setValue(max(1, min(100, steps)))
+        self.move_direction.blockSignals(False)
+        self.move_steps.blockSignals(False)
+
+    def _apply_move_controls(self, *, sync_facing=False):
+        if self.loading or self.current < 0 or _widget_value(self.fields["kind"]) != "move":
+            return
+        direction = self.move_direction.currentData()
+        steps = self.move_steps.value()
+        offsets = {"right": (steps, 0, 1), "left": (-steps, 0, 3), "down": (0, steps, 2), "up": (0, -steps, 0)}
+        dx, dy, facing = offsets.get(direction, (steps, 0, 1))
+        self.loading = True
+        try:
+            self.fields["x"].setValue(dx)
+            self.fields["y"].setValue(dy)
+            if sync_facing:
+                self.fields["facing"].setCurrentIndex(self.fields["facing"].findData(facing))
+        finally:
+            self.loading = False
+        self.edit()
+
+    def _mark_user_split(self, *_):
+        self._user_resized_split = True
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         compact = self.width() < (470 if self.inspector_mode else 600)
         if self.inspector_mode:
-            self.fields["text"].setMaximumHeight(90 if self.height() < 350 else 135)
+            self.fields["text"].setMaximumHeight(74 if self.height() < 380 else 135)
+        compact_ceiling = max(160, min(280, self.height() // 2)) if self.inspector_mode else 180
         if self.inspector_mode and compact:
-            self.list.setMaximumHeight(max(60, min(150, self.height() // 5)))
-        if compact != self.compact:
+            self.list.setMaximumHeight(compact_ceiling)
+        orientation_changed = compact != self.compact
+        if orientation_changed:
             self.compact = compact
+            self._user_resized_split = False
             self.split.setOrientation(Qt.Orientation.Vertical if compact else Qt.Orientation.Horizontal)
             self.list.setMinimumWidth(0 if compact else 140 if self.inspector_mode else 165)
-            self.list.setMinimumHeight(60 if self.inspector_mode else 130 if compact else 0)
-            self.list.setMaximumHeight(max(60, min(150, self.height() // 5)) if self.inspector_mode and compact else 180 if compact else 16777215)
-            self.split.setSizes([150, 320] if compact else [210, 470])
-        if self.inspector_mode and compact:
-            list_height = max(60, min(150, self.height() // 5))
-            self.split.setSizes([list_height, max(180, self.height() - list_height)])
+            self.list.setMinimumHeight(56 if self.inspector_mode else 130 if compact else 0)
+            self.list.setMaximumHeight(compact_ceiling if compact else 16777215)
+        if not self._user_resized_split:
+            if self.inspector_mode and compact:
+                divisor = 4 if self.height() >= 420 else 5
+                list_height = max(56, min(compact_ceiling, self.height() // divisor))
+                self.split.setSizes([list_height, max(180, self.height() - list_height)])
+            elif orientation_changed or not self._split_initialized:
+                self.split.setSizes([150, 320] if compact else [210, 470])
+        self._split_initialized = True
 
     def title(self, record, index):
         kind = record.get("kind", "dialogue")
         actor = record.get("actor", "")
-        detail = record.get("text", "").replace("\n", " ")[:46] if kind in {"dialogue", "choice"} else self.actor_names.get(actor, actor)
-        return f"{index + 1:02d}  {KINDS.get(kind, kind)}\n{detail or 'Write this moment…'}"
+        who = (self.actor_names.get(actor, actor) or "Character").split(" · ", 1)[0]
+        prefix = f"{index + 1:02d} · "
+        if kind == "dialogue":
+            text = record.get("text", "").replace("\n", " ").strip()
+            snippet = (text[:32] + "…") if len(text) > 32 else text
+            return f'{prefix}{who}: “{snippet}”' if snippet else f"{prefix}{who}: Write this line…"
+        if kind == "move":
+            x, y = int(record.get("x", 0) or 0), int(record.get("y", 0) or 0)
+            if x > 0 and y == 0:
+                move = f"Move Right {x} {'tile' if x == 1 else 'tiles'}"
+            elif x < 0 and y == 0:
+                move = f"Move Left {-x} {'tile' if -x == 1 else 'tiles'}"
+            elif y > 0 and x == 0:
+                move = f"Move Down {y} {'tile' if y == 1 else 'tiles'}"
+            elif y < 0 and x == 0:
+                move = f"Move Up {-y} {'tile' if -y == 1 else 'tiles'}"
+            else:
+                move = f"Move ({x}, {y})"
+            return f"{prefix}{move}"
+        if kind == "emote":
+            return f"{prefix}{emote_label(record.get('emote', 20))} emote"
+        if kind == "pause":
+            seconds = (record.get("duration", 500) or 0) / 1000
+            return f"{prefix}Pause {seconds:g}s"
+        if kind == "friendship":
+            return f"{prefix}Friendship {int(record.get('amount', 0) or 0):+d}"
+        if kind == "choice":
+            count = len([opt for opt in record.get("choices", []) if isinstance(opt, dict)]) or 2
+            return f"{prefix}Player choice ({count} options)"
+        return f"{prefix}{KINDS.get(kind, kind)}"
 
     def set_actor_options(self, options):
         self.actor_names = {identity: caption for caption, identity in options}
@@ -539,48 +1022,98 @@ class BeatsEditor(QWidget):
         self.up.setEnabled(enabled and index > 0)
         self.down.setEnabled(enabled and index < len(self.records) - 1)
         self.delete.setEnabled(enabled)
+        if self.type_button is not None:
+            self.type_button.setEnabled(enabled)
+        self.duplicate_button.setEnabled(enabled and len(self.records) < 200)
         record = {**new_beat(), **(self.records[index] if enabled else {})}
         for key, widget in self.fields.items():
-            set_value(widget, record[key])
+            _set_widget_value(widget, record[key])
+        self._sync_move_controls(record.get("x", 0), record.get("y", 0))
         options = record.get("choices", [])
-        for index, fields in enumerate(self.choice_fields):
-            option = options[index] if index < len(options) else {}
+        for option_index, fields in enumerate(self.choice_fields):
+            option = options[option_index] if option_index < len(options) else {}
             for key, widget in fields.items():
-                set_value(widget, option.get(key, 0 if key == "friendship" else ""))
+                _set_widget_value(widget, option.get(key, 0 if key == "friendship" else ""))
         self.loading = False
         self.show_fields()
+        self.beatSelected.emit(index)
 
     def show_fields(self):
-        kind = value(self.fields["kind"])
+        kind = _widget_value(self.fields["kind"])
+        actor = _widget_value(self.fields["actor"])
         active = {"kind"} | {"dialogue": {"actor", "text"}, "choice": {"actor", "text"}, "move": {"actor", "x", "y", "facing"}, "pause": {"duration"}, "emote": {"actor", "emote"}, "friendship": {"actor", "amount"}}.get(kind, set())
         self.choice_panel.setVisible(kind == "choice")
+        is_move = kind == "move"
+        raw_x, raw_y = _widget_value(self.fields["x"]), _widget_value(self.fields["y"])
+        invalid_move = (raw_x == 0) == (raw_y == 0)
+        self.form.setRowVisible(self.move_direction, is_move)
+        self.form.setRowVisible(self.move_steps, is_move)
         for key, widget in self.fields.items():
-            self.form.setRowVisible(widget, key in active and not (self.inspector_mode and key == "kind"))
+            visible = key in active and not (self.inspector_mode and key == "kind")
+            if key in ("x", "y") and is_move and not invalid_move:
+                visible = False
+            self.form.setRowVisible(widget, visible)
+        show_emotions = (kind == "dialogue" and actor != "farmer")
+        self.emotion_bar.setEnabled(show_emotions)
         if self.inspector_mode:
-            self.emotion_bar.setVisible("text" in active)
+            self.emotion_bar.setVisible(show_emotions)
         else:
-            self.form.setRowVisible(self.emotion_bar, "text" in active)
-        self.help.setText({"dialogue": "Farmer lines appear as narration. Use typographic quotes (“ ”) inside dialogue. Rehearsal checks game syntax before export.", "move": "Movement is relative to their current tile. Negative X moves left; negative Y moves up. Check the path in-game.", "pause": "Give a moment room to breathe. 1,000 milliseconds = 1 second.", "emote": "Use a game emote number, such as 20 for a heart. Verify the expression in-game.", "friendship": "Changes the farmer’s friendship with this NPC. 250 points equals one heart; this does not change NPC-to-NPC friendship."}.get(kind, ""))
-
+            self.form.setRowVisible(self.emotion_bar, show_emotions)
+        self.help.setText({
+            "dialogue": "Farmer lines appear as narration. Use typographic quotes (“ ”) inside dialogue. Rehearsal checks game syntax before export.",
+            "choice": "Write a plain question without $ or # commands, then add two answers and their responses below.",
+            "move": "Choose a direction and how many tiles to walk, then which way to face. Check the path in-game.",
+            "pause": "Give a moment room to breathe. 1,000 milliseconds = 1 second.",
+            "emote": "Show a speech-bubble icon above the character's head, such as Heart or Happy.",
+            "friendship": "Changes the farmer’s friendship with this NPC. 250 points equals one heart; this does not change NPC-to-NPC friendship.",
+        }.get(kind, ""))
         self.details.setToolTip(self.help.text())
 
     def edit(self):
         if self.loading or self.current < 0:
             return
-        self.records[self.current].update({key: value(widget) for key, widget in self.fields.items()})
-        if value(self.fields["kind"]) == "choice":
-            record = self.records[self.current]
+        record = self.records[self.current]
+        previous_kind = record.get("kind")
+        record.update({key: _widget_value(widget) for key, widget in self.fields.items()})
+        if record["kind"] == "move":
+            if previous_kind != "move" and (record["x"] == 0) == (record["y"] == 0):
+                record.update(x=2, y=0, facing=1)
+                self.loading = True
+                try:
+                    _set_widget_value(self.fields["x"], 2)
+                    _set_widget_value(self.fields["y"], 0)
+                    _set_widget_value(self.fields["facing"], 1)
+                finally:
+                    self.loading = False
+            self._sync_move_controls(record["x"], record["y"])
+        if record["kind"] == "choice":
             existing = record.get("choices", [])
-            record["choices"] = [{**(existing[index] if index < len(existing) else {"id": str(uuid.uuid4())}), **{key: value(widget) for key, widget in fields.items()}} for index, fields in enumerate(self.choice_fields)]
-        self.list.item(self.current).setText(self.title(self.records[self.current], self.current))
+            record["choices"] = [{**(existing[index] if index < len(existing) else {"id": str(uuid.uuid4())}), **{key: _widget_value(widget) for key, widget in fields.items()}} for index, fields in enumerate(self.choice_fields)]
+        self.list.item(self.current).setText(self.title(record, self.current))
         self.show_fields()
         self.changed.emit()
 
     def add(self, kind="dialogue"):
         if len(self.records) >= 200:
             return
-        self.records.append(new_beat(kind))
+        beat = new_beat(kind)
+        if kind == "move":
+            beat.update(x=2, y=0, facing=1)
+        self.records.append(beat)
         self.render(len(self.records) - 1)
+        self.changed.emit()
+
+    def duplicate(self):
+        if self.current < 0 or len(self.records) >= 200:
+            return
+        copy_beat = deepcopy(self.records[self.current])
+        copy_beat["id"] = str(uuid.uuid4())
+        for option in copy_beat.get("choices", []):
+            if isinstance(option, dict):
+                option["id"] = str(uuid.uuid4())
+        target = self.current + 1
+        self.records.insert(target, copy_beat)
+        self.render(target)
         self.changed.emit()
 
     def move(self, delta):
@@ -709,7 +1242,7 @@ class StoryRecords(QWidget):
         self.content.setSpacing(8)
         self.record_menu_button = button("•••", lambda: None, "quiet")
         self.record_menu_button.setAccessibleName("Event actions" if kind == "events" else "Relationship actions")
-        self.record_menu_button.setFixedWidth(38)
+        self.record_menu_button.setMinimumWidth(56)
         self.record_menu = QMenu(self.record_menu_button)
         self.duplicate_action = self.record_menu.addAction("Duplicate", self.duplicate)
         self.remove_action = self.record_menu.addAction("Remove event" if kind == "events" else "Remove relationship", self.remove)
@@ -751,7 +1284,7 @@ class StoryRecords(QWidget):
         self.reference_issues.hide()
         self.reference_issues.itemActivated.connect(self.open_reference_issue)
         root.addWidget(self.reference_issues)
-        # Keep one stable row model for project history and review links.
+
         self.list = QListWidget(self)
         self.search = line("", 100)
         self.filter = choices([("All scenes", "all")])
@@ -770,17 +1303,19 @@ class StoryRecords(QWidget):
         self.empty.hide()
         self.record_menu_button = button("•••", lambda: None, "quiet")
         self.record_menu_button.setAccessibleName("Scene actions")
-        self.record_menu_button.setFixedWidth(38)
+        self.record_menu_button.setMinimumWidth(56)
         self.record_menu = QMenu(self.record_menu_button)
         self.duplicate_action = self.record_menu.addAction("Duplicate scene", self.duplicate)
         self.remove_action = self.record_menu.addAction("Remove scene", self.remove)
         self.record_menu_button.setMenu(self.record_menu)
         self.duplicate_button = button("Duplicate", self.duplicate)
         self.remove_button = button("Remove", self.remove)
-        self.undo_button = button("Undo remove", self.restore_removed)
-        for widget in (self.duplicate_button, self.remove_button, self.undo_button):
+        for widget in (self.duplicate_button, self.remove_button):
             widget.setParent(self)
             widget.hide()
+        self.undo_button = button("Undo remove", self.restore_removed, "quiet")
+        self.undo_button.hide()
+        root.addWidget(self.undo_button, 0, Qt.AlignmentFlag.AlignLeft)
 
     def populate_new_menu(self, menu):
         menu.addAction("Blank event", lambda: self.add("blank"))
@@ -848,7 +1383,7 @@ class StoryRecords(QWidget):
         for key, widget in {**self.fields, **self.story_fields}.items():
             if not widget.accessibleName():
                 widget.setAccessibleName(key.replace("_", " ").capitalize())
-            connect_change(widget, self.edit)
+            _connect_widget_change(widget, self.edit)
 
     def select(self, index):
         if self.loading:
@@ -867,9 +1402,9 @@ class StoryRecords(QWidget):
             record = self.records[index]
             self.refresh_links()
             for key, widget in self.fields.items():
-                set_value(widget, record.get(key, ""))
+                _set_widget_value(widget, record.get(key, ""))
             for key, widget in self.story_fields.items():
-                set_value(widget, record["story"].get(key, ""))
+                _set_widget_value(widget, record["story"].get(key, ""))
             self.load_detail(record)
         self.loading = False
         self.update_preview()
@@ -884,16 +1419,16 @@ class StoryRecords(QWidget):
         if self.loading or self.current < 0:
             return
         record = self.records[self.current]
-        record.update({key: value(widget) for key, widget in self.fields.items()})
-        record["story"].update({key: value(widget) for key, widget in self.story_fields.items()})
+        record.update({key: _widget_value(widget) for key, widget in self.fields.items()})
+        record["story"].update({key: _widget_value(widget) for key, widget in self.story_fields.items()})
         self.capture_detail(record)
         if record["story"]["stage"] == "ready":
             record["story"]["stage"] = "scene" if self.kind == "events" else "outline"
             self.show_notice("You changed a ready story. Review it again before including it in the next export.")
         self.list.item(self.current).setText(self.title(record))
-        # Keep the active record pinned while typing. A title edit or automatic
-        # Ready → Scene transition must not redirect the next keystroke into a
-        # different record when a search/stage filter stops matching this one.
+
+
+
         self.changed.emit()
 
     def _set_stage(self, stage):
@@ -995,8 +1530,8 @@ class StoryRecords(QWidget):
         self.removed = (self.current, deepcopy(record))
         del self.records[self.current]
         if getattr(self, "romance", False):
-            # A milestone is the user's navigation context, independent of the
-            # flat serialization order (multipart scenes may be appended).
+
+
             from meetcute_core.romance import ROMANCE_HEARTS
             heart = record.get("hearts")
             self.workshop.loading = True
@@ -1041,6 +1576,11 @@ class EventsPage(StoryRecords):
             self.TRIGGER, self.SCENE, self.REHEARSE = range(3)
         super().__init__(workshop, "events", compact=romance)
         self.event_views = {}
+        self._scene_preview_revision = 0
+        self._scene_input_signature = None
+        self._scene_assets = {}
+        self._rehearsal_dirty = True
+        self._last_rehearsal_key = None
         self.source_action = self.record_menu.addAction("View vanilla source…", self.open_vanilla_source)
         self.source_action.setVisible(False)
         heading = QHBoxLayout()
@@ -1080,7 +1620,7 @@ class EventsPage(StoryRecords):
             "previous_event_id": QComboBox(),
             "season": choices([("Any season", "any")] + [(x.title(), x) for x in ("spring", "summer", "fall", "winter")]),
             "weather": choices([("Any weather", "any"), ("Sunny", "sunny"), ("Rainy", "rainy")]),
-            "time_start": EventTime(), "time_end": EventTime(), "music": line("none", 100),
+            "time_start": EventTime(), "time_end": EventTime(), "music": MusicPicker(),
             "relationship": choices([("Any relationship", "any"), ("Not married to this character", "unmarried"),
                                      ("Dating this character", "dating"), ("Married to this character", "married")]),
             "min_house_upgrade": choices([("Any farmhouse", 0), ("First upgrade or higher", 1), ("Nursery upgrade or higher", 2), ("Cellar upgrade", 3)]),
@@ -1172,7 +1712,7 @@ class EventsPage(StoryRecords):
         scene = QWidget()
         self.scene_workspace = scene
         scene_layout = QVBoxLayout(scene)
-        scene_layout.setContentsMargins(0, 6, 0, 0)
+        scene_layout.setContentsMargins(0, 6, 0, 8)
         self.scene_split = QSplitter()
         self.scene_split.setChildrenCollapsible(False)
         self.actors = CastEditor()
@@ -1205,8 +1745,9 @@ class EventsPage(StoryRecords):
         self.scene_inspector.addTab(settings_scroll, "Settings")
         self.stage_options_toggle.toggled.connect(lambda checked: self.scene_inspector.setCurrentIndex(2) if checked else None)
         self.scene_split.addWidget(self.scene_inspector)
-        self.scene_split.setStretchFactor(0, 1)
-        self.scene_split.setSizes([620, 310])
+        self.scene_split.setStretchFactor(0, 2)
+        self.scene_split.setStretchFactor(1, 1)
+        self.scene_split.setSizes([580, 395])
         scene_layout.addWidget(self.scene_split, 1)
         self.add_phase(scene, "Scene")
 
@@ -1230,12 +1771,33 @@ class EventsPage(StoryRecords):
         rehearsal_layout.addLayout(profile)
         self.rehearsal_position = 0
         self.rehearsal_counter = label("", "eyebrow")
-        self.rehearsal_text = label("Add a beat to begin.", "profileName", True)
-        self.rehearsal_text.setMinimumHeight(90)
         rehearsal_layout.addWidget(self.rehearsal_counter)
+        self.rehearsal_choice_panel = QWidget()
+        choice_buttons_layout = QVBoxLayout(self.rehearsal_choice_panel)
+        choice_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        choice_buttons_layout.setSpacing(6)
+        self.rehearsal_choice_prompt = label("", "muted", True)
+        choice_buttons_layout.addWidget(self.rehearsal_choice_prompt)
+        choice_row = QHBoxLayout()
+        choice_row.setSpacing(8)
+        self.rehearsal_choice_buttons = []
+        for idx in range(2):
+            choice_btn = QPushButton(f"Answer {idx + 1}")
+            choice_btn.setCheckable(True)
+            choice_btn.setAccessibleName(f"Preview player answer {idx + 1}")
+            choice_btn.clicked.connect(lambda _=False, choice_index=idx: self.rehearsal_choice.setCurrentIndex(choice_index))
+            choice_row.addWidget(choice_btn, 1)
+            self.rehearsal_choice_buttons.append(choice_btn)
+        choice_buttons_layout.addLayout(choice_row)
+        self.rehearsal_choice_panel.hide()
+        rehearsal_layout.addWidget(self.rehearsal_choice_panel)
+        self.rehearsal_box = _RehearsalDialogueBox()
+        self.rehearsal_box.hide()
+        rehearsal_layout.addWidget(self.rehearsal_box)
+        self.rehearsal_text = label("Add a beat to begin.", "muted", True)
         dialogue_row = QHBoxLayout()
         self.rehearsal_portrait = label("")
-        self.rehearsal_portrait.setFixedSize(96, 96)
+        self.rehearsal_portrait.setFixedSize(48, 48)
         self.rehearsal_portrait.setAccessibleName("Speaking character's portrait")
         self.rehearsal_portrait.hide()
         dialogue_row.addWidget(self.rehearsal_portrait, 0, Qt.AlignmentFlag.AlignTop)
@@ -1243,7 +1805,7 @@ class EventsPage(StoryRecords):
         rehearsal_layout.addLayout(dialogue_row)
         self.rehearsal_choice = QComboBox()
         self.rehearsal_choice.setAccessibleName("Preview a player choice outcome")
-        self.rehearsal_choice.currentIndexChanged.connect(lambda _: self.rehearse() if self.current >= 0 else None)
+        self.rehearsal_choice.currentIndexChanged.connect(lambda _: self.rehearse(reset_page=True) if self.current >= 0 else None)
         self.rehearsal_choice.hide()
         rehearsal_layout.addWidget(self.rehearsal_choice)
         self.choice_result = label("", "notice", True)
@@ -1261,6 +1823,22 @@ class EventsPage(StoryRecords):
         checks, checks_layout = card("Ready to bring into the valley?")
         self.readiness = label("", "sectionTitle", True)
         checks_layout.addWidget(self.readiness)
+        self.pending_effects_panel = QFrame()
+        self.pending_effects_panel.setObjectName("panel")
+        self.pending_effects_panel.setProperty("tone", "warning")
+        pending_layout = QVBoxLayout(self.pending_effects_panel)
+        pending_layout.setContentsMargins(12, 10, 12, 10)
+        pending_layout.setSpacing(6)
+        self.pending_effects_label = label("", "muted", True)
+        pending_layout.addWidget(self.pending_effects_label)
+        pending_actions = QHBoxLayout()
+        self.acknowledge_effects_button = button("Clear pending note", self.acknowledge_pending_effects)
+        self.acknowledge_effects_button.setAccessibleName("Clear pending planned-effect notes for this scene")
+        pending_actions.addWidget(self.acknowledge_effects_button)
+        pending_actions.addStretch()
+        pending_layout.addLayout(pending_actions)
+        self.pending_effects_panel.hide()
+        checks_layout.addWidget(self.pending_effects_panel)
         self.checks = QListWidget()
         self.checks.setWordWrap(True)
         self.checks.setMinimumHeight(120)
@@ -1295,6 +1873,7 @@ class EventsPage(StoryRecords):
         self.phases.currentChanged.connect(self.phase_changed)
         self.actors.changed.connect(self.edit)
         self.beats.changed.connect(self.edit)
+        self.beats.beatSelected.connect(lambda *_: self._refresh_beat_portraits())
         if not romance:
             self.arc_links.itemChanged.connect(self.edit)
             self.aftermath.changed.connect(self.edit)
@@ -1308,29 +1887,87 @@ class EventsPage(StoryRecords):
             self.phases.setTabText(self.REHEARSE, "Preview")
         self.phases.setCurrentIndex(self.SCENE)
 
+    def load(self, records):
+        self._scene_preview_revision = getattr(self, "_scene_preview_revision", 0) + 1
+        self._scene_input_signature = None
+        super().load(records)
+        if self.current >= 0 and hasattr(self, "rehearsal_text"):
+            self.rehearse()
+
     def preview_profile_changed(self):
+        self._scene_preview_revision = getattr(self, "_scene_preview_revision", 0) + 1
         self.rehearsal_gender.blockSignals(True)
         self.rehearsal_gender.setCurrentIndex(self.rehearsal_gender.findData(self.actors.farmer.currentData()))
         self.rehearsal_gender.blockSignals(False)
         self.update_preview()
+        if self.current >= 0 and self.phases.currentIndex() != self.REHEARSE:
+            self.rehearse()
 
     def rehearsal_profile_changed(self):
         self.actors.farmer.setCurrentIndex(self.actors.farmer.findData(self.rehearsal_gender.currentData()))
 
-    def update_scene_preview(self, record, character):
+    def _scene_input_key(self, record, character, document, export_root, game_root):
+        story = record.get("story", {})
+        effective_location = str(record.get("location", "")).strip() or (self.actors.preview_location.text() or "Town")
+        world = document.get("world", {}) if isinstance(document, dict) else {}
+        world_locations = tuple(
+            (loc.get("internal_name", ""), loc.get("name", ""), loc.get("map", ""))
+            for loc in world.get("locations", []) if isinstance(loc, dict)
+        )
+        world_characters = tuple(
+            (comp.get("id", ""), comp.get("character", {}).get("internal_name", ""),
+             json.dumps(comp.get("artwork", {}), sort_keys=True))
+            for comp in world.get("characters", []) if isinstance(comp, dict)
+        )
+        return (
+            getattr(self, "_scene_preview_revision", 0),
+            str(self.workshop.window.project_file or ""),
+            export_root or "",
+            game_root or "",
+            effective_location,
+            story.get("season", "any"),
+            self.actors.farmer.currentData(),
+            tuple(actor.get("name", "") for actor in story.get("actors", []) if isinstance(actor, dict)),
+            character.get("internal_name", ""),
+            character.get("id", ""),
+            character.get("game_namespace", ""),
+            json.dumps(document.get("artwork", {}), sort_keys=True),
+            world_locations,
+            world_characters,
+        )
+
+    def _refresh_beat_portraits(self):
+        portraits = getattr(self, "_scene_assets", {}).get("portraits", {})
+        actor = "$npc"
+        if 0 <= self.beats.current < len(self.beats.records):
+            actor = self.beats.records[self.beats.current].get("actor") or "$npc"
+        if actor == "farmer":
+            self.beats.set_portraits([])
+            return
+        sheet = portraits.get(actor)
+        self.beats.set_portraits(_portrait_frames_from_pil(sheet))
+
+    def update_scene_preview(self, record, character, *, force=False):
         from meetcute_core.scene_preview import resolve_scene_preview
         from .game_import import game_import_settings, LocalGameSourceWidget
         from .game_connection import game_connection
         document = {**self.workshop.window.document, "character": character}
         source = game_import_settings().value(LocalGameSourceWidget.SETTINGS_KEY, "")
+        export_root = (source.strip() or None) if isinstance(source, str) else None
         connection = game_connection()
         game_root = str(connection.install().root) if connection.state() == "connected" else ""
+        game_root_arg = (game_root.strip() or None) if isinstance(game_root, str) else None
+        self.actors.preview_location_panel.setVisible(not str(record.get("location", "")).strip())
+        input_signature = self._scene_input_key(record, character, document, export_root, game_root_arg)
+        if not force and input_signature == getattr(self, "_scene_input_signature", None) and getattr(self, "_scene_assets", None):
+            self._refresh_beat_portraits()
+            return
         result = resolve_scene_preview(document, self.workshop.window.project_file, record,
-                                       export_root=(source.strip() or None) if isinstance(source, str) else None,
-                                       game_root=(game_root.strip() or None) if isinstance(game_root, str) else None,
+                                       export_root=export_root,
+                                       game_root=game_root_arg,
                                        preview_location=self.actors.preview_location.text() or "Town",
                                        farmer_gender=self.actors.farmer.currentData())
-        self.actors.preview_location_panel.setVisible(not str(record.get("location", "")).strip())
+        self._scene_input_signature = input_signature
         self._scene_assets = result
         key = (result.get("key"), result.get("location_label"), self.actors.farmer.currentData())
         if key != getattr(self, "_scene_preview_key", None):
@@ -1349,6 +1986,7 @@ class EventsPage(StoryRecords):
         self.actors.source_note.hide()
         self.actors.game_artwork.setVisible(unavailable)
         self.actors.game_artwork.setToolTip("\n".join(result.get("warnings", [])) or "Use local game exports for scene maps and supporting cast artwork.")
+        self._refresh_beat_portraits()
 
     def add_phase(self, page, title):
         scroll = QScrollArea()
@@ -1380,9 +2018,10 @@ class EventsPage(StoryRecords):
         orientation = Qt.Orientation.Vertical if compact or preview_closed else Qt.Orientation.Horizontal
         if self.scene_split.orientation() != orientation:
             self.scene_split.setOrientation(orientation)
-            self.scene_split.setSizes([44, 600] if preview_closed else [280, 240] if compact else [640, 310])
-        self.scene_inspector.setMinimumWidth(0 if compact or preview_closed else 275)
-        self.scene_inspector.setMaximumWidth(16777215 if compact or preview_closed else 370)
+            self.scene_split.setSizes([44, 600] if preview_closed else [280, 240] if compact else [580, 395])
+        min_inspector = max(320, self.beats.minimumSizeHint().width())
+        self.scene_inspector.setMinimumWidth(0 if compact or preview_closed else min_inspector)
+        self.scene_inspector.setMaximumWidth(16777215 if compact or preview_closed else 520)
         self.actors.canvas.setMinimumHeight(150 if compact else 220)
 
     def populate_event_menu(self):
@@ -1416,6 +2055,11 @@ class EventsPage(StoryRecords):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self, self.fit_scene_canvas)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (event.Type.StyleChange, event.Type.FontChange):
+            QTimer.singleShot(0, self, self.fit_scene_canvas)
 
     def refresh_links(self):
         if not 0 <= self.current < len(self.records):
@@ -1455,7 +2099,10 @@ class EventsPage(StoryRecords):
 
     def load_detail(self, record):
         self.actors.load(record["story"]["actors"])
-        self.actors.canvas.load(self.actors.records, {"$npc": self.workshop.character().get("name", "Your character"), "farmer": "Farmer"})
+        names = {identity: caption for caption, identity in self.actors.options}
+        names["$npc"] = self.workshop.character().get("name") or "Your character"
+        names["farmer"] = "Farmer"
+        self.actors.canvas.load(self.actors.records, names)
         self.beats.load(record["story"]["beats"])
         self.refresh_actor_choices()
         if not self.romance:
@@ -1492,6 +2139,8 @@ class EventsPage(StoryRecords):
             self.event_views[self.records[self.current]["id"]] = self.phases.currentIndex()
         if hasattr(self, "next_button"):
             self.next_button.setText(["Choose the trigger →", "Build the scene →", "Plan the aftermath →", "Rehearse the scene →", "Review && export →"][self.phases.currentIndex()])
+        if self.phases.currentIndex() == self.REHEARSE and self.current >= 0 and getattr(self, "_rehearsal_dirty", True):
+            self._refresh_rehearsal_view(self.workshop.character())
         if hasattr(self.workshop, "sync_workspace_presentation"):
             self.workshop.sync_workspace_presentation()
         QTimer.singleShot(0, self, self.fit_scene_canvas)
@@ -1534,19 +2183,35 @@ class EventsPage(StoryRecords):
         return True
 
     def readiness_issues(self, character):
-        # Draft references may be warnings. Preview the validation that will
-        # apply after promotion before enabling or performing that promotion.
+
+
         candidate = deepcopy(character)
         event = candidate["events"][self.current]
         event["story"]["stage"] = "ready"
         return event_issues(event, candidate)
+
+    def acknowledge_pending_effects(self):
+        if not 0 <= self.current < len(self.records):
+            return
+        record = self.records[self.current]
+        effects = record["story"].get("planned_effects", [])
+        changed = False
+        for effect in effects:
+            if isinstance(effect, dict) and effect.get("resolution") == "pending":
+                effect["resolution"] = "omitted"
+                changed = True
+        if not changed:
+            return
+        self.notice.hide()
+        self.update_preview()
+        self.changed.emit()
 
     def return_to_draft(self):
         if self.current >= 0:
             self._set_stage("scene")
             self.update_preview()
 
-    def update_preview(self):
+    def update_preview(self, *, refresh_scene=True):
         if self.current < 0 or not hasattr(self, "checks"):
             return
         record = self.records[self.current]
@@ -1554,7 +2219,7 @@ class EventsPage(StoryRecords):
         self.source_action.setVisible(isinstance(story.get("vanilla_source"), dict))
         self.source_button.setVisible(self.source_action.isVisible())
         character = self.workshop.character()
-        self.update_scene_preview(record, character)
+        self.update_scene_preview(record, character, force=refresh_scene)
         self.stage_label.setText("Ready to export" if story["stage"] == "ready" else "Draft")
         self.stage_label.setToolTip(STAGES[story["stage"]] + (" · included in export" if story["stage"] == "ready" else " · saved with your project"))
         relationship = {"any": "any relationship", "unmarried": "not married to this character", "dating": "dating this character", "married": "married to this character"}[story["relationship"]]
@@ -1571,7 +2236,6 @@ class EventsPage(StoryRecords):
         when += " Once per save." if story["repeat"] == "once" else " Repeats after a new day or reload."
         self.trigger_summary.setText(when)
         self.access_summary.setText(when)
-        self.update_playtest_status(character)
         self.checks.clear()
         issues = self.readiness_issues(character)
         for issue in issues:
@@ -1580,17 +2244,41 @@ class EventsPage(StoryRecords):
             self.checks.addItem(item)
         errors = sum(issue["level"] == "error" for issue in issues)
         self.readiness.setText(f"{errors} {'detail needs' if errors == 1 else 'details need'} attention" if errors else "The scene passes its structural checks.")
+        pending = [effect for effect in story.get("planned_effects", [])
+                   if isinstance(effect, dict) and effect.get("resolution") == "pending"]
+        if self.romance and pending:
+            summary = "; ".join((effect.get("description") or "Pending story note").strip()[:120] for effect in pending[:2])
+            if len(pending) > 2:
+                summary += f" (+{len(pending) - 2} more)"
+            self.pending_effects_label.setText(f"Pending adaptation note: {summary}")
+            self.acknowledge_effects_button.setText("Clear pending note" if len(pending) == 1 else f"Clear {len(pending)} pending notes")
+            self.pending_effects_panel.show()
+        else:
+            self.pending_effects_panel.hide()
         self.checks.setVisible(bool(issues))
         self.ready_button.setEnabled(not errors and story["stage"] != "ready")
         self.draft_button.setEnabled(story["stage"] == "ready")
+        if self.phases.currentIndex() == self.REHEARSE:
+            self._refresh_rehearsal_view(character, errors=errors)
+        else:
+            self._rehearsal_dirty = True
+
+    def _refresh_rehearsal_view(self, character, *, errors=None):
+        if self.current < 0 or not hasattr(self, "checks"):
+            return
+        record = self.records[self.current]
+        self.update_playtest_status(character)
         self.rehearse()
+        self._rehearsal_dirty = False
         if not self.show_script.isChecked():
             return
+        if errors is None:
+            errors = sum(issue["level"] == "error" for issue in self.readiness_issues(character))
         if errors:
             self.script_preview.setPlainText("Resolve the scene checks to preview the compiled event.")
         else:
             candidate = deepcopy(character)
-            # Compile this scene plus its ancestors without unrelated draft blockers.
+
             wanted = {record["id"]}
             current = record
             while current["story"].get("previous_event_id"):
@@ -1600,8 +2288,7 @@ class EventsPage(StoryRecords):
                 wanted.add(previous["id"])
                 current = previous
             candidate["events"] = [event for event in candidate["events"] if event["id"] in wanted]
-            # The isolated script preview is not an edit to chapter membership.
-            # Omit unrelated planning references from this temporary compiler input.
+
             candidate.pop("storyline", None)
             for event in candidate["events"]:
                 event["story"]["stage"] = "ready"
@@ -1642,10 +2329,16 @@ class EventsPage(StoryRecords):
                     window.playtest.tests.setCurrentRow(index)
                     break
 
-    def rehearse(self):
-        from meetcute_core.rehearsal import preview_dialogue, portrait_expression
+    def rehearse(self, *, reset_page=False):
+        from meetcute_core.rehearsal import _gender_text, preview_dialogue, portrait_expression
+        farmer_name = self.farmer_name.text().strip() or "Farmer"
+        farmer_gender = self.actors.farmer.currentData()
+
         def rendered(text):
-            return preview_dialogue(text, farmer_name=self.farmer_name.text(), farmer_gender=self.actors.farmer.currentData())
+            return preview_dialogue(text, farmer_name=self.farmer_name.text(), farmer_gender=farmer_gender)
+
+        def box_text(text):
+            return _gender_text(text, farmer_gender).replace("@", farmer_name)
 
         record = self.records[self.current]
         beats = record["story"]["beats"]
@@ -1654,29 +2347,45 @@ class EventsPage(StoryRecords):
         self.previous_beat.setEnabled(bool(beats) and index > 0)
         self.next_beat.setEnabled(bool(beats) and index < len(beats) - 1)
         self.rehearsal_choice.hide()
+        self.rehearsal_choice_panel.hide()
+        self.rehearsal_box.hide()
         self.choice_result.hide()
         self.rehearsal_portrait.hide()
         if not beats:
+            self._last_rehearsal_key = None
             self.rehearsal_counter.setText("YOUR SCENE STARTS HERE")
             self.rehearsal_text.setText("Add a dialogue or action beat in Scene to hear the story take shape.")
+            self.rehearsal_text.show()
             return
         beat = beats[index]
-        who = next((caption for caption, identity in self.actors.options if identity == beat.get("actor", "$npc")), actor_caption(beat.get("actor", "$npc"), self.workshop.character()))
+        actor_id = beat.get("actor", "$npc")
+        who = next((caption for caption, identity in self.actors.options if identity == actor_id), actor_caption(actor_id, self.workshop.character()))
+        who_clean = who.split(" · ", 1)[0]
         kind = beat["kind"]
-        portrait = getattr(self, "_scene_assets", {}).get("portraits", {}).get(beat.get("actor", "$npc"))
-        if portrait is not None and kind in ("dialogue", "choice"):
-            from meetcute_core.scene_preview import crop_portrait_frame
-            frame = crop_portrait_frame(portrait, expression=portrait_expression(beat.get("text", ""), farmer_gender=self.actors.farmer.currentData()))
-            if frame is not None:
-                self.rehearsal_portrait.setPixmap(QPixmap.fromImage(_preview_image(frame)).scaled(96, 96, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation))
-                self.rehearsal_portrait.show()
+        portrait = getattr(self, "_scene_assets", {}).get("portraits", {}).get(actor_id)
+        frames = _portrait_frames_from_pil(portrait) if actor_id != "farmer" else []
         self.rehearsal_counter.setText(f"BEAT {index + 1} OF {len(beats)}  ·  {KINDS[kind].upper()}")
+        expression_source = beat.get("text", "")
+        option_index = None
+        show_text_below = True
         if kind == "dialogue":
             text = rendered(beat.get("text", ""))
+            key = (self.current, record.get("id"), index, None)
+            should_reset = reset_page or key != self._last_rehearsal_key
+            self._last_rehearsal_key = key
+            self.rehearsal_box.set_portrait_visible(actor_id != "farmer")
+            self.rehearsal_box.set_portraits(frames)
+            self.rehearsal_box.set_dialogue(
+                box_text(beat.get("text", "")) or "Their words are waiting for you.",
+                name="" if actor_id == "farmer" else who_clean,
+                reset_page=should_reset,
+            )
+            self.rehearsal_box.show()
             text = f"{who}\n\n{text or 'Their words are waiting for you.'}"
+            show_text_below = False
         elif kind == "choice":
             options = beat.get("choices", [])
-            labels = [rendered(option.get("label", "")) or f"Answer {index + 1}" for index, option in enumerate(options)]
+            labels = [rendered(option.get("label", "")) or f"Answer {opt_i + 1}" for opt_i, option in enumerate(options)]
             if [self.rehearsal_choice.itemText(i) for i in range(self.rehearsal_choice.count())] != labels:
                 selected_option = self.rehearsal_choice.currentIndex()
                 self.rehearsal_choice.blockSignals(True)
@@ -1684,36 +2393,67 @@ class EventsPage(StoryRecords):
                 self.rehearsal_choice.addItems(labels)
                 self.rehearsal_choice.setCurrentIndex(max(0, min(selected_option, len(labels) - 1)))
                 self.rehearsal_choice.blockSignals(False)
-            text = f"{who}\n\n{rendered(beat.get('text', ''))}\n\nChoose an answer to rehearse its consequence."
-            self.rehearsal_choice.show()
             option_index = self.rehearsal_choice.currentIndex()
+            key = (self.current, record.get("id"), index, option_index)
+            should_reset = reset_page or key != self._last_rehearsal_key
+            self._last_rehearsal_key = key
+            self.rehearsal_choice_prompt.setText(f"{who_clean} asks: {rendered(beat.get('text', ''))}")
+            for btn_index, choice_btn in enumerate(self.rehearsal_choice_buttons):
+                if btn_index < len(labels):
+                    choice_btn.setText(labels[btn_index])
+                    choice_btn.setChecked(btn_index == option_index)
+                    choice_btn.show()
+                else:
+                    choice_btn.hide()
+            self.rehearsal_choice_panel.show()
+            text = f"{who}\n\n{rendered(beat.get('text', ''))}\n\nChoose an answer to rehearse its consequence."
+            show_text_below = False
             if 0 <= option_index < len(options):
                 option = options[option_index]
-                self.choice_result.setText(f"{who}: {rendered(option.get('text', ''))}\n\nFriendship: {option.get('friendship', 0):+d} points. This answer ends the scene.")
+                expression_source = option.get("text", "")
+                self.rehearsal_box.set_portrait_visible(actor_id != "farmer")
+                self.rehearsal_box.set_portraits(frames)
+                self.rehearsal_box.set_dialogue(
+                    box_text(option.get("text", "")) or "Write their response.",
+                    name="" if actor_id == "farmer" else who_clean,
+                    reset_page=should_reset,
+                )
+                self.rehearsal_box.show()
+                self.choice_result.setText(f"Friendship: {option.get('friendship', 0):+d} points. This answer ends the scene.")
                 self.choice_result.show()
         elif kind == "move":
-            text = f"{who} moves {beat['x']} tiles horizontally and {beat['y']} vertically, then faces {['up', 'right', 'down', 'left'][beat['facing']]}."
+            self._last_rehearsal_key = (self.current, record.get("id"), index, None)
+            text = _describe_move(who, beat)
         elif kind == "pause":
+            self._last_rehearsal_key = (self.current, record.get("id"), index, None)
             text = f"A pause.\n\n{beat['duration'] / 1000:g} seconds to let the moment land."
         elif kind == "emote":
-            text = f"{who} shows emote {beat['emote']}."
+            self._last_rehearsal_key = (self.current, record.get("id"), index, None)
+            text = f"{who} shows a {emote_label(beat['emote']).lower()} emote ({beat['emote']})."
         else:
+            self._last_rehearsal_key = (self.current, record.get("id"), index, None)
             text = f"The farmer’s friendship with {who} changes by {beat['amount']:+d} points."
+        if portrait is not None and kind in ("dialogue", "choice") and actor_id != "farmer":
+            from meetcute_core.scene_preview import crop_portrait_frame
+            frame = crop_portrait_frame(portrait, expression=portrait_expression(expression_source, farmer_gender=farmer_gender))
+            if frame is not None:
+                self.rehearsal_portrait.setPixmap(QPixmap.fromImage(_preview_image(frame)).scaled(48, 48, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation))
         self.rehearsal_text.setText(text)
+        self.rehearsal_text.setVisible(show_text_below)
 
     def step_rehearsal(self, delta):
         if self.current >= 0:
             self.rehearsal_position += delta
-            self.rehearse()
+            self.rehearse(reset_page=True)
 
     def restart_rehearsal(self):
         self.rehearsal_position = 0
         if self.current >= 0:
-            self.rehearse()
+            self.rehearse(reset_page=True)
 
     def focus_field(self, field):
-        # The event tab may have been hidden behind Storyline. Its scroll range
-        # settles on the next layout pass, so reveal the target again then.
+
+
         def reveal(widget):
             def ensure():
                 if not isValid(widget):
@@ -1723,9 +2463,9 @@ class EventsPage(StoryRecords):
                 while parent is not None:
                     if isinstance(parent, QScrollArea):
                         parent.ensureWidgetVisible(widget)
-                        # Text editors may be taller than their nested viewport.
-                        # Qt reveals their cursor; also keep the field itself in
-                        # view so the issue does not appear to focus empty space.
+
+
+
                         center = widget.mapTo(parent.widget(), widget.rect().center())
                         parent.ensureVisible(center.x(), center.y())
                     parent = parent.parentWidget()
@@ -1736,7 +2476,12 @@ class EventsPage(StoryRecords):
         if parts[0] == "events" and len(parts) > 2:
             parts = parts[2:]
         key = parts[-1]
-        if self.romance and ("planned_effects" in parts or "arc_ids" in parts or key in {"aftermath_notes", "relationship_id"}):
+        if self.romance and "planned_effects" in parts:
+            self.phases.setCurrentIndex(self.REHEARSE)
+            self.show_notice("This saved scene has a preserved pending note. Use Clear pending note below to unblock export.")
+            reveal(self.pending_effects_panel)
+            return
+        if self.romance and ("arc_ids" in parts or key in {"aftermath_notes", "relationship_id"}):
             self.show_notice("This saved scene contains a legacy story link. Its data is preserved; review the linked entry in Play in Stardew.")
             return
         if self.romance and key in {"hearts", "season", "weather", "min_house_upgrade", "repeat", "previous_event_id"}:
@@ -1769,8 +2514,14 @@ class EventsPage(StoryRecords):
                 widget.setFocus()
                 reveal(widget)
             elif key in self.beats.fields:
-                self.beats.fields[key].setFocus()
-                reveal(self.beats.fields[key])
+                if key == "kind" and self.beats.fields["kind"].isHidden():
+                    target = self.beats.type_button if (self.beats.type_button is not None and self.beats.type_button.isEnabled()) else self.beats.list
+                elif key in ("x", "y") and self.beats.fields[key].isHidden():
+                    target = self.beats.move_steps
+                else:
+                    target = self.beats.fields[key]
+                target.setFocus()
+                reveal(target)
             else:
                 reveal(self.beats)
         elif "planned_effects" in parts or key == "aftermath_notes":
@@ -1922,6 +2673,22 @@ class RelationshipsPage(StoryRecords):
         self.ready_button.setEnabled(bool(linked) and ready == len(linked) and relationship["story"]["stage"] != "ready")
         self.draft_button.setEnabled(relationship["story"]["stage"] == "ready")
 
+    def acknowledge_pending_effects(self):
+        if not 0 <= self.current < len(self.records):
+            return
+        record = self.records[self.current]
+        effects = record["story"].get("planned_effects", [])
+        changed = False
+        for effect in effects:
+            if isinstance(effect, dict) and effect.get("resolution") == "pending":
+                effect["resolution"] = "omitted"
+                changed = True
+        if not changed:
+            return
+        self.notice.hide()
+        self.update_preview()
+        self.changed.emit()
+
     def return_to_draft(self):
         if self.current >= 0:
             self._set_stage("outline")
@@ -2045,8 +2812,11 @@ class StoryPage(QWidget):
         for companion in self.window.document.get("world", {}).get("characters", []):
             npc = companion["character"]
             caption = (npc.get("name") or "Supporting character") + " · your cast"
-            options.append((caption, cast_actor_id(companion)))
-            # Preserve existing authored aliases without exposing raw IDs.
+            try:
+                options.append((caption, cast_actor_id(companion)))
+            except ValueError:
+                pass
+
             for identity in (npc.get("internal_name"), exported_npc_id(npc)):
                 if any(actor.get("name") == identity for event in events for actor in event["story"]["actors"]):
                     options.append((caption, identity))

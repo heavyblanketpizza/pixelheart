@@ -253,8 +253,8 @@ class StoryDesktopTests(QtTestCase):
                 self.application.processEvents()
                 self.application.processEvents()
                 self.assertEqual(page.phases.currentWidget().horizontalScrollBar().maximum(), 0)
-        self.assertTrue(page.rehearsal_text.isVisibleTo(page.phases.currentWidget()))
-        self.assertIn("I'll write again tomorrow.", page.rehearsal_text.text())
+        self.assertTrue(page.rehearsal_box.isVisibleTo(page.phases.currentWidget()))
+        self.assertIn("I'll write again tomorrow.", " ".join(" ".join(p.lines) for p in page.rehearsal_box.pages))
         self.assertFalse(window.dirty)
 
     def test_incomplete_scene_stays_a_draft_and_remains_saveable(self):
@@ -456,7 +456,7 @@ class StoryDesktopTests(QtTestCase):
         self.assertNotIn("$h", page.rehearsal_text.text())
         self.assertFalse(page.previous_beat.isEnabled())
         page.step_rehearsal(1)
-        self.assertIn("moves 1 tiles", page.rehearsal_text.text())
+        self.assertIn("moves 1 tile right", page.rehearsal_text.text())
         page.step_rehearsal(1)
         self.assertIn("+25", page.rehearsal_text.text())
         self.assertFalse(page.next_beat.isEnabled())

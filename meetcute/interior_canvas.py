@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+from pathlib import Path
 
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import Qt, QRect, Signal
@@ -21,6 +22,7 @@ from meetcute_core.interior_furniture import (
 )
 from meetcute_core.interior_layout import partition_rectangle, partition_opening_rectangle
 from meetcute_core.interior_spouse_context import SPOUSE_CONTEXT_ORIGIN, SPOUSE_CONTEXT_SIZE, spouse_context_layers
+from .skin import COLORS, ui_font
 
 
 FURNITURE_MIME = "application/x-meetcute-interior-furniture"
@@ -125,6 +127,8 @@ class InteriorCanvas(QWidget):
         self._spouse_stand_tool = None
         self._hover_room_id = ""
         self._drag_image = QPixmap()
+        self.resident_sprite = QPixmap()
+        self._ghost_pixmap_cache = {}
         self._validation_key = None
         self._validation_result = (True, "")
         self.setMouseTracking(True)
@@ -179,6 +183,54 @@ class InteriorCanvas(QWidget):
         self._update_ghost()
         self._update_architecture_preview()
         self.update()
+
+    def set_resident_sprite(self, path=None):
+        """Extract the down-facing standing frame from the resident's sprite sheet."""
+        sprite = QPixmap()
+        if path and Path(path).is_file():
+            sheet = QPixmap(str(path))
+            if not sheet.isNull() and sheet.width() >= 16 and sheet.height() >= 32:
+                frame_width = sheet.width() // 4 if sheet.width() >= 64 and sheet.width() % 4 == 0 else 16
+                frame_height = frame_width * 2
+                if frame_width <= sheet.width() and frame_height <= sheet.height():
+                    sprite = sheet.copy(0, 0, frame_width, frame_height)
+        self.resident_sprite = sprite
+        self.update()
+
+    def _cached_ghost_sprite(self, definition, rotation):
+        key = ("ghost", str(self.project_root), definition["id"], definition.get("preview_asset"),
+               repr(definition.get("frames")), repr(definition.get("preview_variants")),
+               rotation, self.elapsed_ms, self.time_of_day, self.lights_on)
+        cached = self._ghost_pixmap_cache.get(key)
+        if cached is not None:
+            return cached
+        with preview_frame(definition, self.project_root, rotation, self.elapsed_ms,
+                           time_of_day=self.time_of_day, lights_on=self.lights_on) as sprite:
+            pixmap = QPixmap.fromImage(ImageQt(sprite))
+        offset = preview_frame_offset(definition, rotation, self.elapsed_ms,
+                                      time_of_day=self.time_of_day, lights_on=self.lights_on)
+        if len(self._ghost_pixmap_cache) >= 64:
+            self._ghost_pixmap_cache.pop(next(iter(self._ghost_pixmap_cache)))
+        entry = (pixmap, offset)
+        self._ghost_pixmap_cache[key] = entry
+        return entry
+
+    def _cached_held_sprite(self, definition, held_definition, rotation):
+        key = ("held", str(self.project_root), definition["id"], held_definition["id"],
+               held_definition.get("preview_asset"), repr(held_definition.get("frames")),
+               rotation, self.elapsed_ms, self.time_of_day, self.lights_on)
+        cached = self._ghost_pixmap_cache.get(key)
+        if cached is not None:
+            return cached
+        with preview_frame(held_definition, self.project_root, 0, self.elapsed_ms,
+                           time_of_day=self.time_of_day, lights_on=self.lights_on) as sprite:
+            offset = held_item_preview_offset(definition, rotation, sprite_size=sprite.size)
+            pixmap = QPixmap.fromImage(ImageQt(sprite))
+        if len(self._ghost_pixmap_cache) >= 64:
+            self._ghost_pixmap_cache.pop(next(iter(self._ghost_pixmap_cache)))
+        entry = (pixmap, offset)
+        self._ghost_pixmap_cache[key] = entry
+        return entry
 
     def set_placement(self, definition, rotation=0, root=None):
         """Hold a real library item at the cursor until placed or cancelled."""
@@ -488,8 +540,8 @@ class InteriorCanvas(QWidget):
     def _preview_room_catalogue_drag(self, event, dimensions, *, force=False):
         self.room_catalogue_drag = dimensions
         self.cursor_tile = pointer_x, pointer_y = self._position(event)
-        # Hold the new room at its center so the pointer can reach both the
-        # left and right side of an existing room without leaving the canvas.
+
+
         width, height = dimensions
         x, y = pointer_x - width // 2, pointer_y - height // 2
         self._room_drop_origin = x, y
@@ -501,9 +553,9 @@ class InteriorCanvas(QWidget):
                 return self._preview_room_edit(None, *origin, width, height, force=force)
         if valid or pointer_x > 1 or pointer_x < 0:
             return valid
-        # A wide room's center can fall beyond the canvas when adding space
-        # on the left. At the outermost tile, let an exterior edge catch the
-        # room, while ordinary overlap and disconnected drops stay invalid.
+
+
+
         exterior = min((room["x"] for room in self.draft.data["rooms"] if room["enabled"]), default=0)
         for room in self.draft.data["rooms"]:
             if (room["enabled"] and room["x"] == exterior and pointer_x < room["x"]
@@ -517,8 +569,11 @@ class InteriorCanvas(QWidget):
     def _preview_structure_edit(self, kind, *proposal, force=False):
         thickness = self.partition_thickness(proposal[0]) if kind == "partition" else None
         key = (id(self.draft.data), kind, self.selected_partition_id, thickness, *proposal)
-        if not force and key == self._room_edit_key:
+        if kind != "opening" and not force and key == self._room_edit_key:
             return self.preview_valid
+        prior_candidate = self._room_candidate_data if self._structure_kind == kind else None
+        prior_valid = self.preview_valid
+        prior_has_image = not self._room_candidate_image.isNull()
         self._room_edit_key = key
         self._structure_kind = kind
         if kind == "partition":
@@ -530,7 +585,8 @@ class InteriorCanvas(QWidget):
         else:
             self._room_preview = proposal
         self._room_candidate_data = None
-        self._room_candidate_image = QPixmap()
+        if kind != "opening":
+            self._room_candidate_image = QPixmap()
         try:
             callback = getattr(self, kind + "_candidate")
             if callback is None:
@@ -554,11 +610,15 @@ class InteriorCanvas(QWidget):
                             self._room_preview = rectangle
                             break
             self._set_preview(True, "")
-            if self.project_root is not None:
-                with render_interior(candidate, self.project_root, self.elapsed_ms, self.grid,
-                                     time_of_day=self.time_of_day, lights_on=self.lights_on) as image:
-                    self._room_candidate_image = QPixmap.fromImage(ImageQt(image))
+            same_opening = kind == "opening" and not force and prior_valid and candidate == prior_candidate and prior_has_image
+            if not same_opening:
+                self._room_candidate_image = QPixmap()
+                if self.project_root is not None:
+                    with render_interior(candidate, self.project_root, self.elapsed_ms, self.grid,
+                                         time_of_day=self.time_of_day, lights_on=self.lights_on) as image:
+                        self._room_candidate_image = QPixmap.fromImage(ImageQt(image))
         except (ValueError, OSError) as exc:
+            self._room_candidate_image = QPixmap()
             self._set_preview(False, str(exc))
         self.update()
         return self.preview_valid
@@ -572,8 +632,8 @@ class InteriorCanvas(QWidget):
         return "vertical", start_x, min(start_y, y), abs(y - start_y) + 1
 
     def _catalogue_definition(self, event):
-        # Assets belong to this editor's staging folder. A payload alone must
-        # never import furniture from another editor or an external program.
+
+
         if (self.catalogue_source is None or event.source() is not self.catalogue_source
                 or not event.possibleActions() & Qt.DropAction.CopyAction
                 or not event.mimeData().hasFormat(FURNITURE_MIME)):
@@ -606,7 +666,7 @@ class InteriorCanvas(QWidget):
             event.ignore()
             return
         self._preview_catalogue_drag(event, definition)
-        # Accept entry even over a wall so the pointer can reach clear floor.
+
         event.setDropAction(Qt.DropAction.CopyAction)
         event.accept()
 
@@ -659,8 +719,8 @@ class InteriorCanvas(QWidget):
         valid = definition is not None and self.ghost and self.ghost["valid"]
         x, y = self._position(event)
         self.clear_catalogue_drag()
-        # The editor returns success only after the core accepts the edit. No
-        # preview or rejected drop changes the draft or its undo/redo stacks.
+
+
         if valid and self.place_catalog_drop and self.place_catalog_drop(definition["id"], x, y):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
@@ -694,7 +754,7 @@ class InteriorCanvas(QWidget):
 
     def _at(self, x, y):
         definitions = {item["id"]: item for item in self.draft.data["catalog"]}
-        # Match the render order, so a chair on a rug is selected first.
+
         ordered = sorted(self.draft.data["furniture"], key=lambda item: (
             definitions[item["item_id"]]["kind"] != "rug",
             item["y"] + self.footprint(item)[1]))
@@ -706,8 +766,8 @@ class InteriorCanvas(QWidget):
             frames = [frame for frame in definition.get("frames", [])
                       if frame["rotation"] == placed.get("rotation", 0)]
             if definition.get("preview_asset") and frames:
-                # Sprites extend up from their floor footprint, just as in the
-                # renderer. Tall cabinets can be grabbed by their visible top.
+
+
                 frame = frame_at(definition, placed.get("rotation", 0), self.elapsed_ms,
                                  time_of_day=self.time_of_day, lights_on=self.lights_on)
                 sprite_width, sprite_height = frame["rect"][2:]
@@ -878,9 +938,9 @@ class InteriorCanvas(QWidget):
         return self._validate(("room", *rectangle), candidate)
 
     def _collision_candidate(self, extra_definition=None):
-        # The draft is already validated. Unplaced catalogue entries have no
-        # collision effect; copying and validating thousands on each pointer
-        # movement makes a large connected library feel sluggish.
+
+
+
         data = dict(self.draft.data)
         data["rooms"] = list(data["rooms"])
         data["furniture"] = [dict(item) for item in data["furniture"]]
@@ -994,12 +1054,42 @@ class InteriorCanvas(QWidget):
                                "width": size[0], "height": size[1], "present": present})
         return result
 
+    @staticmethod
+    def _walnut_scrim(alpha=220):
+        color = QColor(COLORS["outline"])
+        color.setAlpha(alpha)
+        return color
+
+    def _draw_label_pill(self, painter, bounds, text, *, align=Qt.AlignmentFlag.AlignCenter):
+        if not text:
+            return
+        painter.save()
+        painter.setFont(ui_font(max(10, min(12, self.scale * 4)), semibold=True))
+        metrics = painter.fontMetrics()
+        text_box = metrics.boundingRect(text)
+        text_w = max(text_box.width(), metrics.horizontalAdvance(text))
+        text_h = max(text_box.height(), metrics.height())
+        pad_x, pad_y = 6, 2
+        pill_w = min(bounds.width(), text_w + pad_x * 2)
+        pill_h = min(bounds.height(), text_h + pad_y * 2)
+        if pill_w <= 0 or pill_h <= 0:
+            painter.restore()
+            return
+        px = bounds.left() + (bounds.width() - pill_w) // 2 if (align & Qt.AlignmentFlag.AlignHCenter) else bounds.left()
+        py = bounds.top() + (bounds.height() - pill_h) // 2 if (align & Qt.AlignmentFlag.AlignVCenter) else bounds.top()
+        pill = QRect(px, py, pill_w, pill_h)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._walnut_scrim(220))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.drawRoundedRect(pill, 4, 4)
+        painter.setPen(QColor(COLORS["paper"]))
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
+
     def _draw_interaction_overlays(self, painter):
         painter.save()
-        font = painter.font()
-        font.setPixelSize(max(9, min(12, self.scale * 3)))
-        font.setBold(True)
-        painter.setFont(font)
+        painter.setFont(ui_font(max(9, min(12, self.scale * 3)), semibold=True))
+        scrim = self._walnut_scrim(220)
         groups = {}
         for overlay in self.interaction_overlays():
             key = tuple(overlay[field] for field in ("x", "y", "width", "height"))
@@ -1014,14 +1104,27 @@ class InteriorCanvas(QWidget):
             caption = "".join(marks)
             label = painter.fontMetrics().boundingRect(caption).adjusted(-3, -1, 3, 1)
             label.moveCenter(rect.center())
-            painter.fillRect(label.intersected(rect), QColor(35, 40, 44, 215))
-            painter.setPen(QColor("#fffdf5"))
+            painter.fillRect(label.intersected(rect), scrim)
+            painter.setPen(QColor(COLORS["paper"]))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, caption)
         painter.restore()
 
+    def _draw_resident_at(self, painter, x, y, cell, *, alpha=1.0, badge_color=None):
+        rect = QRect(x * cell, y * cell, cell, cell)
+        if not self.resident_sprite.isNull():
+            painter.save()
+            painter.setOpacity(alpha)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            sprite_rect = QRect(x * cell, (y - 1) * cell, cell, cell * 2)
+            painter.drawPixmap(sprite_rect, self.resident_sprite)
+            painter.restore()
+            return
+        painter.setPen(QColor(badge_color or COLORS["paper"]))
+        painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "♥")
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(event.rect(), QColor("#292d30"))
+        painter.fillRect(event.rect(), QColor(COLORS["stage_dark"]))
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         cell = 16 * self.scale
         if not self._context_background.isNull():
@@ -1041,72 +1144,63 @@ class InteriorCanvas(QWidget):
         for room in shown["rooms"]:
             if room["id"] == self.selected_room_id or (self.tool in ("room", "room-select") and room["id"] == self._hover_room_id):
                 rect = self._draw_outline(painter, tuple(room[key] for key in ("x", "y", "width", "height")),
-                                          "#d6bb7d", 12)
-                painter.drawText(rect.adjusted(7, 4, -7, -4), Qt.AlignmentFlag.AlignTop, room["name"])
+                                          COLORS["warning_rule"], 14)
+                self._draw_label_pill(painter, rect.adjusted(5, 4, -5, -4), room["name"],
+                                      align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         if self.tool in ("room-select", "wall-select", "corridor", "partition", "opening", "room"):
             wall = next((wall for wall in shown.get("partitions", []) if wall["id"] == self.selected_partition_id), None)
             if wall:
                 rectangle = partition_rectangle(wall, visual=True)
-                self._draw_outline(painter, rectangle, "#d6bb7d", 16)
-        # Arrival is map metadata, not a doorway graphic. The residence's
-        # actual opening is already part of the same map image we export.
+                self._draw_outline(painter, rectangle, COLORS["warning_rule"], 18)
+
+
         if shown["kind"] == "spouse":
             x, y = shown["spouse_stand"]
             rect = QRect(x * cell, y * cell, cell, cell)
-            tint = QColor("#dba392")
-            tint.setAlpha(35 if self._spouse_stand_drag else 145 if self.tool == "spouse_stand" else 75)
+            tint = QColor(COLORS["accent"])
+            tint.setAlpha(45 if self._spouse_stand_drag else 135 if self.tool == "spouse_stand" else 80)
             painter.fillRect(rect, tint)
-            painter.setPen(QColor("#fffdf5"))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "♥")
+            self._draw_resident_at(painter, x, y, cell, alpha=0.4 if self._spouse_stand_drag else 1.0)
             if self._spouse_stand_preview is not None:
-                color = "#81d2a1" if self.preview_valid else "#f38a87"
-                rect = self._draw_outline(painter, (*self._spouse_stand_preview, 1, 1), color, 100, dashed=True)
-                painter.setPen(QColor("#fffdf5"))
-                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "♥")
+                color = COLORS["success_rule"] if self.preview_valid else "#f38a87"
+                self._draw_outline(painter, (*self._spouse_stand_preview, 1, 1), color, 90, dashed=True)
+                self._draw_resident_at(painter, *self._spouse_stand_preview, cell, alpha=0.75)
         if self._doorway_preview:
-            color = "#81d2a1" if self.preview_valid else "#f38a87"
+            color = COLORS["success_rule"] if self.preview_valid else "#f38a87"
             self._draw_outline(painter, (*self._doorway_preview, 1, 2), color, 16, dashed=True)
         elif (self.tool == "room-select" and self.cursor_tile
               and self._doorway_at(*self.cursor_tile)):
-            self._draw_outline(painter, (*shown["doorway"], 1, 2), "#d6bb7d", 10)
+            self._draw_outline(painter, (*shown["doorway"], 1, 2), COLORS["warning_rule"], 12)
         placed = next((item for item in self.draft.data["furniture"] if item["id"] == self.selected_id), None)
         if placed and not self.drag:
-            self._draw_outline(painter, (placed["x"], placed["y"], *self.footprint(placed)), "#edc784", 18)
+            self._draw_outline(painter, (placed["x"], placed["y"], *self.footprint(placed)), COLORS["warning_rule"], 20)
         if self.ghost:
             ghost = self.ghost
             if self.project_root is not None:
                 try:
-                    with preview_frame(ghost["definition"], self.project_root, ghost["rotation"], self.elapsed_ms,
-                                       time_of_day=self.time_of_day, lights_on=self.lights_on) as sprite:
-                        pixmap = QPixmap.fromImage(ImageQt(sprite))
-                    dx, dy = preview_frame_offset(ghost["definition"], ghost["rotation"], self.elapsed_ms,
-                                                  time_of_day=self.time_of_day, lights_on=self.lights_on)
+                    pixmap, (dx, dy) = self._cached_ghost_sprite(ghost["definition"], ghost["rotation"])
                     painter.setOpacity(.78)
                     painter.drawPixmap(QRect(ghost["x"] * cell + dx * self.scale,
                                               (ghost["y"] + ghost["height"]) * cell + (dy - pixmap.height()) * self.scale,
                                               pixmap.width() * self.scale, pixmap.height() * self.scale), pixmap)
                     if ghost["held_definition"] is not None:
-                        with preview_frame(ghost["held_definition"], self.project_root, 0, self.elapsed_ms,
-                                           time_of_day=self.time_of_day, lights_on=self.lights_on) as sprite:
-                            dx, dy = held_item_preview_offset(ghost["definition"], ghost["rotation"],
-                                                              sprite_size=sprite.size)
-                            pixmap = QPixmap.fromImage(ImageQt(sprite))
-                        painter.drawPixmap(QRect(ghost["x"] * cell + dx * self.scale,
-                                                  ghost["y"] * cell + dy * self.scale,
-                                                  pixmap.width() * self.scale, pixmap.height() * self.scale), pixmap)
+                        held_pixmap, (hdx, hdy) = self._cached_held_sprite(ghost["definition"], ghost["held_definition"], ghost["rotation"])
+                        painter.drawPixmap(QRect(ghost["x"] * cell + hdx * self.scale,
+                                                  ghost["y"] * cell + hdy * self.scale,
+                                                  held_pixmap.width() * self.scale, held_pixmap.height() * self.scale), held_pixmap)
                 except (ValueError, OSError):
                     pass
                 finally:
                     painter.setOpacity(1)
-            color = "#81d2a1" if ghost["valid"] else "#f38a87"
+            color = COLORS["success_rule"] if ghost["valid"] else "#f38a87"
             self._draw_outline(painter, tuple(ghost[key] for key in ("x", "y", "width", "height")), color, 55)
         self._draw_interaction_overlays(painter)
         if self._room_preview:
-            color = "#81d2a1" if self.preview_valid else "#f38a87"
+            color = COLORS["success_rule"] if self.preview_valid else "#f38a87"
             rect = self._draw_outline(painter, self._room_preview, color, 55, dashed=True)
             caption = ("Wall" if self._structure_kind == "partition" else "Opening" if self._structure_kind == "opening"
                        else f"{self._room_preview[2]} × {self._room_preview[3]}")
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, caption)
+            self._draw_label_pill(painter, rect.adjusted(2, 2, -2, -2), caption, align=Qt.AlignmentFlag.AlignCenter)
         if self.tool in ("architecture-select", "architecture-place"):
             selected_piece = next((piece for piece in self.draft.data.get("architecture", [])
                                    if piece["id"] == self.selected_architecture_id), None)
@@ -1114,7 +1208,7 @@ class InteriorCanvas(QWidget):
                 definition = self._architecture_definition(selected_piece["piece_id"])
                 if definition is not None:
                     self._draw_outline(painter, (selected_piece["x"], selected_piece["y"],
-                                                  definition["width"], definition["height"]), "#edc784", 18)
+                                                  definition["width"], definition["height"]), COLORS["warning_rule"], 20)
             if self._architecture_preview is not None:
                 x, y, width, height = self._architecture_preview
                 clearance_color = "#7bb8dc" if self.preview_valid else "#f38a87"
@@ -1125,14 +1219,14 @@ class InteriorCanvas(QWidget):
                     painter.drawPixmap(QRect(x * cell, y * cell, width * cell, height * cell),
                                        self._architecture_ghost_image)
                     painter.setOpacity(1)
-                color = "#81d2a1" if self.preview_valid else "#f38a87"
+                color = COLORS["success_rule"] if self.preview_valid else "#f38a87"
                 self._draw_outline(painter, self._architecture_preview, color, 35, dashed=True)
-        # The farmhouse's lower Front trim covers the bottom of the insert,
-        # including furniture being dragged. It is never part of map exports.
+
+
         if not self._context_foreground.isNull():
             painter.drawPixmap(QRect(-ox * cell, -oy * cell, self.width(), self.height()), self._context_foreground)
-        painter.setPen(QPen(QColor("#6b8051"), 1))
-        painter.setBrush(QColor("#fffdf5"))
+        painter.setPen(QPen(QColor(COLORS["canvas_frame"]), 1))
+        painter.setBrush(QColor(COLORS["paper"]))
         for x, y in self._resize_handles(shown).values():
             painter.drawRect(QRect(x - 4, y - 4, 8, 8))
         painter.end()
@@ -1244,8 +1338,8 @@ class InteriorCanvas(QWidget):
                     self._pending_room_move = (room["id"], x, y, room["x"], room["y"],
                                                room["width"], room["height"], event.position().toPoint())
         elif self.tool == "place" and (placed := self._at(x, y)):
-            # A click still places another piece (including a rug underneath),
-            # while a deliberate drag moves the piece that was grabbed.
+
+
             self._pending_move = (placed["id"], x, y, event.position().toPoint())
         else:
             self.tile_clicked.emit(x, y)
@@ -1302,7 +1396,7 @@ class InteriorCanvas(QWidget):
         elif self.tool == "entry":
             self._preview_doorway_edit(x, y)
         elif self.tool == "opening":
-            self._preview_structure_edit("opening", x, y, force=True)
+            self._preview_structure_edit("opening", x, y)
         elif self._structure_start:
             kind, start_x, start_y = self._structure_start
             self._preview_structure_edit(kind, *self._structure_proposal(kind, start_x, start_y, x, y))

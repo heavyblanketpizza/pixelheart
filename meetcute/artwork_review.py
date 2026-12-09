@@ -2,8 +2,9 @@
 
 from math import ceil
 from pathlib import Path
+import re
 
-from PySide6.QtCore import QIODevice, QRect, QSize, Qt, QSaveFile, QTimer, Signal
+from PySide6.QtCore import QIODevice, QRect, QRectF, QSize, QStandardPaths, Qt, QSaveFile, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QMenu,
@@ -13,8 +14,19 @@ from PySide6.QtWidgets import (
 from meetcute_core.artwork import ArtworkValidationError
 from meetcute_core.artwork_review import load_review_sheet, frame_title, render_artwork_review_html
 from .artwork_templates import ArtworkTemplateDialog
-from .skin import COLORS
+from .skin import COLORS, ui_font
 from .widgets import button, label
+
+
+def _set_tone(widget, tone=""):
+    value = tone or ""
+    if widget.property("tone") != value:
+        widget.setProperty("tone", value)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+        widget.update()
 
 
 class FramePairs(QWidget):
@@ -85,12 +97,20 @@ class FramePairs(QWidget):
     def draw_stage(self, painter, bounds, sheet, index, span):
         painter.save()
         painter.setClipRect(bounds)
-        painter.fillRect(bounds, QColor({"light": "#e7ece5", "dark": "#172630", "checker": "#263945"}[self.background]))
+        painter.fillRect(
+            bounds,
+            QColor({
+                "light": COLORS["paper"],
+                "dark": COLORS["stage_dark"],
+                "checker": COLORS["checker_a"],
+            }[self.background]),
+        )
         if self.background == "checker":
+            checker_b = QColor(COLORS["checker_b"])
             for y in range(bounds.top(), bounds.bottom() + 1, 10):
                 for x in range(bounds.left(), bounds.right() + 1, 10):
                     if ((x - bounds.left()) // 10 + (y - bounds.top()) // 10) % 2:
-                        painter.fillRect(x, y, 10, 10, QColor("#334c59"))
+                        painter.fillRect(x, y, 10, 10, checker_b)
         image = self.frame_image(sheet, index, span)
         if not image.isNull():
             width, height = sheet.display_size
@@ -103,7 +123,8 @@ class FramePairs(QWidget):
         else:
             message = "No matching pair" if span > 1 else "No matching frame"
         if message:
-            painter.setPen(QColor("#394955" if self.background == "light" else "#edf4f7"))
+            painter.setFont(ui_font(12))
+            painter.setPen(QColor(COLORS["paper"] if self.background == "dark" else COLORS["muted"]))
             painter.drawText(bounds, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
         painter.restore()
 
@@ -111,6 +132,7 @@ class FramePairs(QWidget):
         painter = QPainter(self)
         painter.setClipRect(event.rect())
         if not self.frame_count:
+            painter.setFont(ui_font(13))
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(self.rect().adjusted(20, 20, -20, -20), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
                              "Upload a complete sheet in Portraits & sprites to review its frames.")
@@ -121,11 +143,19 @@ class FramePairs(QWidget):
         indices = [self.selected_index] if self.detail else range(start, stop)
         sheet = self.sheet or self.reference
         span = 2 if self.detail and self.paired else 1
+        heading_font = ui_font(12, semibold=True)
+        side_font = ui_font(11, semibold=True)
+        meta_font = ui_font(11)
         for index in indices:
             rect = self.frame_rect(index)
+            selected = index == self.selected_index
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setBrush(QColor(COLORS["paper"]))
-            painter.setPen(QPen(QColor(COLORS["outline" if index == self.selected_index else "rule"]), 2 if index == self.selected_index else 1))
-            painter.drawRoundedRect(rect, 7, 7)
+            painter.setPen(QPen(QColor(COLORS["accent"] if selected else COLORS["rule"]), 1.5 if selected else 1.0))
+            painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+            painter.restore()
+            painter.setFont(heading_font)
             painter.setPen(QColor(COLORS["text"]))
             heading = f"{index:02}" + (f" + {index + 1}" if span == 2 else "") + " · " + frame_title(sheet.kind, index)
             painter.drawText(rect.adjusted(12, 7, -12, -7), Qt.AlignmentFlag.AlignTop,
@@ -137,10 +167,13 @@ class FramePairs(QWidget):
             for side, (item, fallback) in enumerate(sides):
                 x = rect.left() + 10 + side * panel_width
                 name = item.label if item else fallback
+                painter.setFont(side_font)
+                painter.setPen(QColor(COLORS["text"]))
                 painter.drawText(QRect(x, rect.top() + 30, panel_width - 8, 20), Qt.AlignmentFlag.AlignLeft,
                                  painter.fontMetrics().elidedText(name, Qt.TextElideMode.ElideRight, panel_width - 8))
                 stage = QRect(x, rect.top() + 55, panel_width - 8, size.height() - 99)
                 self.draw_stage(painter, stage, item, index, span)
+            painter.setFont(meta_font)
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(QRect(rect.left() + 12, rect.bottom() - 26, rect.width() - 24, 20),
                              Qt.AlignmentFlag.AlignLeft, f"Row {index // sheet.columns + 1} · column {index % sheet.columns + 1}")
@@ -183,6 +216,7 @@ class ArtworkReviewDialog(QDialog):
         root.addWidget(label(f"{title} · Artwork review", "title", True))
         root.addWidget(label(f"{appearance} appearance · Inspect every expression and pose at matching pixel scale.", "muted", True))
         self.kind_tabs = QTabBar()
+        self.kind_tabs.setDrawBase(False)
         self.kind_tabs.addTab("Portraits")
         self.kind_tabs.addTab("Sprites")
         self.kind_tabs.setAccessibleName("Artwork review sheet type")
@@ -277,6 +311,11 @@ class ArtworkReviewDialog(QDialog):
         self.speed.valueChanged.connect(lambda value: self.timer.setInterval(round(1000 / value)))
         self.set_kind("sprite" if "sprite" in sheets else "portrait")
 
+    def _set_status(self, text, tone=""):
+        self.status.setText(text)
+        _set_tone(self.status, tone)
+        self.status.setVisible(bool(text))
+
     @property
     def kind(self):
         return "sprite" if self.kind_tabs.currentIndex() == 1 else "portrait"
@@ -287,7 +326,7 @@ class ArtworkReviewDialog(QDialog):
         self.kind_tabs.blockSignals(False)
         self.refresh_kind()
 
-    def refresh_kind(self, *_):
+    def refresh_kind(self, *_, preserve_zoom=False):
         self.stop_playback()
         self.paired.setChecked(False)
         self.paired.setVisible(self.kind == "sprite")
@@ -297,9 +336,15 @@ class ArtworkReviewDialog(QDialog):
             canvas.set_sheets(sheet, reference)
         self.frame.setRange(0, max(0, self.grid.frame_count - 1))
         self.frame.setEnabled(bool(self.grid.frame_count))
-        self.zoom.setCurrentIndex(self.zoom.findData(6 if self.kind == "sprite" else 2))
+        if not preserve_zoom:
+            self.zoom.blockSignals(True)
+            self.zoom.setCurrentIndex(self.zoom.findData(6 if self.kind == "sprite" else 2))
+            self.zoom.blockSignals(False)
         self.update_display()
-        self.select_frame(min(self.frame.value(), max(0, self.grid.frame_count - 1)))
+        if self.grid.frame_count:
+            self.select_frame(min(self.frame.value(), self.grid.frame_count - 1))
+        else:
+            self.detail_info.setText("")
         self.original_action.setEnabled(self.kind in self.originals)
         self.clear_action.setEnabled(reference is not None)
         self.save_button.setEnabled(bool(self.sheets or self.references))
@@ -310,8 +355,7 @@ class ArtworkReviewDialog(QDialog):
                 descriptions.append(f"{item.label}: {item.width} × {item.height} px · {item.frame_count} frames · {item.frame_width} × {item.frame_height} per frame")
                 warnings.extend(item.warnings)
         self.summary.setText("\n".join(descriptions) or "No sheet available for this appearance yet.")
-        self.status.setText("\n".join(warnings))
-        self.status.setVisible(bool(warnings))
+        self._set_status("\n".join(warnings), "warning" if warnings else "")
 
     def update_display(self, *_):
         for canvas in (self.grid, self.detail):
@@ -321,18 +365,31 @@ class ArtworkReviewDialog(QDialog):
 
     def select_frame(self, index):
         self.stop_playback()
-        self.show_frame(index)
+        self.show_frame(index, scroll=True)
 
-    def show_frame(self, index):
+    def show_frame(self, index, *, scroll=True):
         if not 0 <= index < self.grid.frame_count:
+            if not self.grid.frame_count:
+                self.detail_info.setText("")
             return
         self.frame.blockSignals(True)
         self.frame.setValue(index)
         self.frame.blockSignals(False)
+        if self.kind == "sprite" and index < 16:
+            self.direction.blockSignals(True)
+            self.direction.setCurrentIndex(index // 4)
+            self.direction.blockSignals(False)
         for canvas in (self.grid, self.detail):
             canvas.selected_index = index
             canvas.update()
-        self.grid_scroll.ensureVisible(self.grid.frame_rect(index).center().x(), self.grid.frame_rect(index).center().y(), 10, 10)
+        if scroll:
+            card_rect = self.grid.frame_rect(index)
+            self.grid_scroll.ensureVisible(
+                card_rect.center().x(),
+                card_rect.center().y(),
+                card_rect.width() // 2,
+                card_rect.height() // 2,
+            )
         self.detail_info.setText(f"Frame {index} · " + frame_title(self.kind, index) +
                                  ("\nAdjacent cells are shown together; no pixels are edited." if self.paired.isChecked() else ""))
 
@@ -340,7 +397,7 @@ class ArtworkReviewDialog(QDialog):
         self.stop_playback()
         self.detail.paired = checked
         self.detail.reflow()
-        self.show_frame(self.frame.value())
+        self.show_frame(self.frame.value(), scroll=False)
 
     def toggle_play(self, checked):
         sheet = self.sheets.get(self.kind)
@@ -348,7 +405,7 @@ class ArtworkReviewDialog(QDialog):
             self.paired.setChecked(False)
             self.play_button.setChecked(True)
             self.play_button.setText("Pause")
-            self.show_frame(self.direction.currentIndex() * 4)
+            self.show_frame(self.direction.currentIndex() * 4, scroll=False)
             self.timer.start(round(1000 / self.speed.value()))
         else:
             self.stop_playback()
@@ -360,7 +417,7 @@ class ArtworkReviewDialog(QDialog):
 
     def advance_frame(self):
         base = self.direction.currentIndex() * 4
-        self.show_frame(base + (self.frame.value() - base + 1) % 4)
+        self.show_frame(base + (self.frame.value() - base + 1) % 4, scroll=False)
 
     def hideEvent(self, event):
         self.stop_playback()
@@ -374,11 +431,10 @@ class ArtworkReviewDialog(QDialog):
         try:
             sheet = load_review_sheet(path, kind, label or Path(path).stem)
         except (ArtworkValidationError, OSError, ValueError) as exc:
-            self.status.setText(f"Could not load reference: {exc}" + (" Previous reference kept." if kind in self.references else ""))
-            self.status.show()
+            self._set_status(f"Could not load reference: {exc}" + (" Previous reference kept." if kind in self.references else ""), "error")
             return False
         self.references[kind] = sheet
-        self.refresh_kind()
+        self.refresh_kind(preserve_zoom=True)
         return True
 
     def choose_reference(self):
@@ -400,16 +456,15 @@ class ArtworkReviewDialog(QDialog):
                 references = {kind: load_review_sheet(loaded[kind], kind, loaded.get("name", "Game reference"))
                               for kind in ("portrait", "sprite")}
                 self.references = references
-                self.refresh_kind()
+                self.refresh_kind(preserve_zoom=True)
         except (ArtworkValidationError, OSError, ValueError) as exc:
-            self.status.setText(f"Could not use reference: {exc}")
-            self.status.show()
+            self._set_status(f"Could not use reference: {exc}", "error")
         finally:
             dialog.deleteLater()
 
     def clear_reference(self):
         self.references.pop(self.kind, None)
-        self.refresh_kind()
+        self.refresh_kind(preserve_zoom=True)
 
     def export_to(self, path):
         path = Path(path)
@@ -426,13 +481,18 @@ class ArtworkReviewDialog(QDialog):
             raise OSError(output.errorString())
         return path
 
+    def _default_html_path(self):
+        directory = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation) or str(Path.home())
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "-", (self.title or "").strip()).strip("-").lower()
+        filename = f"{slug}-artwork-review.html" if slug else "artwork-review.html"
+        return str(Path(directory) / filename)
+
     def save_html(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Save standalone artwork review", "artwork-review.html", "HTML review (*.html)")
+        path, _ = QFileDialog.getSaveFileName(self, "Save standalone artwork review", self._default_html_path(), "HTML review (*.html)")
         if not path:
             return
         try:
             self.export_to(path)
-            self.status.setText("HTML review saved with embedded artwork. It opens offline in a browser.")
+            self._set_status("HTML review saved with embedded artwork. It opens offline in a browser.", "success")
         except (OSError, ValueError) as exc:
-            self.status.setText(f"Could not save review: {exc}")
-        self.status.show()
+            self._set_status(f"Could not save review: {exc}", "error")

@@ -79,7 +79,7 @@ class _Bits:
         return result
 
     def align_raw(self):
-        # An uncompressed LZX block consumes the next 1..16 padding bits.
+
         if self.remaining == 0:
             self.reader.take(2)
         self.remaining = self.value = 0
@@ -208,8 +208,8 @@ def _lzx(payload, expected):
                     offsets = [distance, offsets[0], offsets[1]]
                 if not 1 <= distance <= min(65536, len(history)) or len(history) + count > stop:
                     raise XnbError("The game asset has an invalid LZX match.")
-                # Repeating source slices handle overlapping matches without
-                # per-pixel work, and remain bounded by the declared output.
+
+
                 pattern = bytes(history[-distance:])
                 history.extend((pattern * ((count + distance - 1) // distance))[:count])
                 remaining -= count
@@ -303,8 +303,8 @@ def string_dictionary(payload, *, maximum=10000):
     prefix = 'Microsoft.Xna.Framework.Content.DictionaryReader`2[['
     if not kind.startswith(prefix):
         raise XnbError("The game asset is not a string dictionary.")
-    # Assembly-qualified generic arguments contain commas; splitting the type
-    # name at its first comma would lose the second argument's identity.
+
+
     if ']]' not in kind[len(prefix):]:
         raise XnbError("The game dictionary reader type is malformed.")
     arguments = kind[len(prefix):].split(']]', 1)[0].split('],[')
@@ -344,7 +344,7 @@ def texture_image(payload):
     elif fmt in (4, 5, 6):
         if len(pixels) != ((width + 3) // 4) * ((height + 3) // 4) * (8 if fmt == 4 else 16):
             raise XnbError("The game texture has invalid compressed pixel data.")
-        # Pillow's maintained DDS reader handles DXT1/3/5 blocks.
+
         fourcc = {4: b'DXT1', 5: b'DXT3', 6: b'DXT5'}[fmt]
         header = struct.pack('<7I', 124, 0x81007, height, width, len(pixels), 0, 1) + bytes(44)
         header += struct.pack('<2I4s5I', 32, 4, fourcc, 0, 0, 0, 0, 0)
@@ -357,8 +357,8 @@ def texture_image(payload):
         reader.take(reader.count(MAX_DECODED))
     if reader.pos != len(reader.data):
         raise XnbError("Unexpected data follows the game texture.")
-    # XNA Content Pipeline stores premultiplied RGBA. Restore straight alpha for
-    # Pillow compositing; solid pixel art takes the no-op fast path.
+
+
     alpha = image.getchannel('A')
     if sum(alpha.histogram()[1:255]):
         rgba = bytearray(image.tobytes())

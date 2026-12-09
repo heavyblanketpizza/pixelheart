@@ -339,7 +339,7 @@ class ArchitectureAssetsTests(unittest.TestCase):
                 continue
             protected = {(tile["Position"]["X"], tile["Position"]["Y"])
                          for tile in patch["MapTiles"] if tile["SetProperties"].get("NoFurniture") == "T"}
-            self.assertNotIn((14, 7), protected)  # Front overhang leaves its floor usable.
+            self.assertNotIn((14, 7), protected)
             self.assertEqual((14, 8) in protected, patch["Target"].endswith("_1"))
 
     def test_back_wall_art_is_excluded_from_runtime_wallpaper_regions(self):

@@ -84,8 +84,8 @@ class InteriorTabletopTests(unittest.TestCase):
             self.assertEqual(image.getpixel((119, 107)), (255, 0, 0, 255))
             self.assertEqual(image.getpixel((120, 100)), (0, 0, 255, 255))
             self.assertEqual(image.getpixel((104, 108)), (0, 0, 255, 255))
-        # The child is a native held sprite; its floor-placement frame offset
-        # does not move it away from the observed tabletop baseline.
+
+
         data["catalog"][0].pop("held_item_offsets")
         with render_interior(data, self.root) as image:
             self.assertEqual(image.getpixel((104, 96)), (0, 0, 255, 255))

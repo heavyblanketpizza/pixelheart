@@ -182,7 +182,7 @@ def relationship_events(relationship, character=None):
         else:
             event = new_event(character)
             event.update(id=event_id, name=f"{relation['name'] or 'Relationship'} · {label}", hearts=hearts)
-            # A long relationship name must still fit the event title schema.
+
             event["name"] = event["name"][:100]
             event["description"] = relation.get("description", "")
             event["story"].update(stage="outline", relationship_id=relation["id"], previous_event_id=previous,
@@ -338,7 +338,7 @@ def structure_issues(record, kind="events"):
 
 
 def game_namespace(character):
-    # Older characters predate this field and already have save-game identities.
+
     return "MeetCute" if character.get("game_namespace") == "MeetCute" else "Pixelheart"
 
 
@@ -409,8 +409,8 @@ def event_issues(event, character=None):
         value = story[field]
         if value % 100 >= 60 or value % 10:
             add("story." + field, "Use ten-minute times from 06:00 through 26:00.")
-    if story["time_start"] > story["time_end"]:
-        add("story.time_end", "The end time must be at or after the start time.")
+    if story["time_start"] >= story["time_end"]:
+        add("story.time_end", "The end time must be after the start time.")
     names = {}
     for index, actor in enumerate(story["actors"]):
         resolved = _actor_name(actor["name"], character)
@@ -425,7 +425,7 @@ def event_issues(event, character=None):
         add("story.actors", "Add farmer to set the player's starting position.")
     if not story["beats"]:
         add("story.beats", "Add at least one scene beat before marking this event ready.")
-    # Simulate endpoint positions to catch paths outside the supported tile range.
+
     positions = {name: [actor["x"], actor["y"]] for name, actor in names.items()}
     for index, beat in enumerate(story["beats"]):
         prefix = f"story.beats.{index}."
@@ -436,19 +436,23 @@ def event_issues(event, character=None):
         if kind == "dialogue":
             if not beat["text"].strip():
                 add(prefix + "text", "Write the dialogue for this beat.")
+            elif "/" in beat["text"]:
+                add(prefix + "text", "Remove '/' from this line (Stardew uses '/' to separate event commands).")
             elif any(value in beat["text"] for value in ('"', "\\", "{{", "}}")) or any(ord(ch) < 32 and ch not in "\r\n\t" for ch in beat["text"]):
                 add(prefix + "text", "Use curly quotation marks (“ ”) and plain dialogue; backslashes and Content Patcher tokens are not supported.")
-            # Dialogue can itself execute trigger actions. Permit expression and
-            # line-break tags only, so speech cannot bypass the bounded editor.
+
+
             elif any(tag not in {"h", "s", "a", "u", "l", "b"} and not tag.isdecimal()
                      for tag in re.findall(r"\$([A-Za-z]+|[0-9]+)", beat["text"])):
                 add(prefix + "text", "Use expression tags ($h, $s, $a, $u, $l, or a portrait number) and #$b# line breaks; advanced dialogue commands are not supported in scene beats.")
+            elif actor == "farmer" and re.search(r"\$(?:[hsulab]|[0-9]+)", beat["text"].replace("#$b#", "")):
+                add(prefix + "text", "Farmer narration boxes have no portrait; remove portrait expression tags ($h, $s, $a, $u, $l, or $0–$9).")
             elif re.search(r"%(?:fork|revealtaste)", beat["text"], re.IGNORECASE) or "[" in beat["text"] or "]" in beat["text"]:
                 add(prefix + "text", "Scene dialogue cannot grant bracketed items, reveal gift tastes, or fork events. Use plain words and expression tags.")
             elif any(match.end() < len(beat["text"]) and beat["text"][match.end()] not in "#\r\n"
                      for match in re.finditer(r"\$[0-9]+", beat["text"])):
-                # '$1 letter#...' changes mail state; '$1' at the end of a line
-                # is a portrait. Do not let the former bypass authored effects.
+
+
                 add(prefix + "text", "Put numeric portrait tags at the end of a line, before # or a line break. Mail-state commands are not supported.")
         elif kind == "emote" and beat["emote"] not in EMOTES:
             add(prefix + "emote", "Choose a supported emote ID: " + ", ".join(map(str, EMOTES)) + ".")
@@ -467,7 +471,11 @@ def event_issues(event, character=None):
                 add(prefix + "kind", "Place the choice at the end of the scene. Each answer has its own closing response and friendship effect.")
             if actor == "farmer":
                 add(prefix + "actor", "Choose the NPC who responds to the player's answer.")
-            if not beat["text"].strip() or any(char in beat["text"] for char in ('"', "\\", "#", "$", "\n", "\r", "{{", "}}")):
+            if not beat["text"].strip():
+                add(prefix + "text", "Write one plain question without quotation marks, line breaks, or dialogue commands.")
+            elif "/" in beat["text"]:
+                add(prefix + "text", "Remove '/' from this line (Stardew uses '/' to separate event commands).")
+            elif any(char in beat["text"] for char in ('"', "\\", "#", "$", "\n", "\r", "{{", "}}")):
                 add(prefix + "text", "Write one plain question without quotation marks, line breaks, or dialogue commands.")
             options = beat.get("choices", [])
             if len(options) != 2:
@@ -475,11 +483,15 @@ def event_issues(event, character=None):
             for option_index, option in enumerate(options):
                 option_prefix = f"{prefix}choices.{option_index}."
                 answer = option.get("label", "")
-                if not answer.strip() or any(char in answer for char in ('"', "\\", "#", "$", "\n", "\r", "{{", "}}")):
+                if not answer.strip():
+                    add(option_prefix + "label", "Write a plain player answer without quotation marks, line breaks, or dialogue commands.")
+                elif "/" in answer:
+                    add(option_prefix + "label", "Remove '/' from this line (Stardew uses '/' to separate event commands).")
+                elif any(char in answer for char in ('"', "\\", "#", "$", "\n", "\r", "{{", "}}")):
                     add(option_prefix + "label", "Write a plain player answer without quotation marks, line breaks, or dialogue commands.")
                 response = option.get("text", "")
-                # Reuse exactly the supported dialogue validation, without a
-                # recursive choice or dependencies in the synthetic scene.
+
+
                 probe = copy.deepcopy(record)
                 probe["story"].update(previous_event_id="", relationship_id="", repeat="once",
                                        beats=[{**new_beat(), "actor": beat["actor"], "text": response}])
@@ -612,7 +624,10 @@ def compile_story(character, *, npc_id=None):
             continue
         event = normalize_event(raw)
         story = event["story"]
-        conditions = [f"Friendship {npc_id} {event['hearts'] * 250}", f"Time {story['time_start']} {story['time_end']}"]
+        conditions = []
+        if event["hearts"] > 0:
+            conditions.append(f"Friendship {npc_id} {event['hearts'] * 250}")
+        conditions.append(f"Time {story['time_start']} {story['time_end']}")
         if story["season"] != "any":
             conditions.append("Season " + story["season"])
         if story["weather"] != "any":
@@ -648,14 +663,14 @@ def compile_story(character, *, npc_id=None):
                 commands.append(f"pause {beat['duration']}")
             elif kind == "friendship":
                 pending_effects.pop(0)
-                # Updating the skip actions on the same tick as the effect
-                # prevents a one-frame window where skipping awards it twice.
+
+
                 commands.extend(["beginSimultaneousCommand", f"friendship {actor} {beat['amount']}",
                                  ("setSkipActions " + "#".join(pending_effects)).rstrip(), "endSimultaneousCommand"])
             elif kind == "choice":
-                # A bounded, real binary fork. Fork targets contain commands
-                # without the normal music/viewport/cast header, per the game
-                # event format. Both paths close the original scene.
+
+
+
                 branch_suffix = hashlib.sha256(beat["id"].encode()).hexdigest()[:12]
                 branch_id = event_game_id(event, character) + "_choice_" + branch_suffix
                 first_option, second_option = beat["choices"]
@@ -705,8 +720,8 @@ def story_repeat_events(character, npc_id=None, *, mod_id=None):
     return [event_game_id(event, character).replace("{{ModId}}", mod_id) for event in repeatable]
 
 
-# Planning APIs are also exposed here for callers that already use the story
-# authoring module. The planning module imports compiler helpers lazily.
+
+
 from .story_planning import (  # noqa: E402
     CHAPTER_PHASES, STORY_STARTERS, StoryPlanningError,
     apply_story_starter, event_references, event_removal_issues, remove_event, new_chapter, normalize_storyline,

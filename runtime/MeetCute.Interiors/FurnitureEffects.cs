@@ -12,7 +12,7 @@ using StardewValley.Objects;
 
 namespace MeetCute.Interiors;
 
-/// <summary>Opt-in lamp and fireplace appearance, following native on/off and light lifecycles.</summary>
+
 internal sealed class FurnitureEffects
 {
     internal const string AssetName = "Pixelheart.Interiors/FurnitureEffects";
@@ -34,9 +34,9 @@ internal sealed class FurnitureEffects
     {
         public string LightColor { get; set; } = "#FFFFFF";
         public float LightRadius { get; set; } = 2;
-        // Authoring pixels (four game pixels each), relative to the placement tile.
+
         public int[] LightOffsetPixels { get; set; } = new[] { 8, -16 };
-        // Horizontal atlas frame indexes; zero is the native unlit frame.
+
         public int[] LitFrames { get; set; } = new[] { 1 };
         public int FrameMilliseconds { get; set; } = 140;
         public float GlowRadiusPixels { get; set; }
@@ -81,7 +81,7 @@ internal sealed class FurnitureEffects
 
         internal void Restore()
         {
-            // Do not overwrite a later adjustment made by the game or another mod.
+
             if (Light.color.Value == color) Light.color.Value = originalColor;
             if (Light.radius.Value == radius) Light.radius.Value = originalRadius;
             if (Light.position.Value == position) Light.position.Value = originalPosition;
@@ -228,19 +228,23 @@ internal sealed class FurnitureEffects
 
     internal static bool FramesFit(Furniture furniture, Definition definition)
     {
-        if (definition.Flame != null || furniture.GetType() != typeof(Furniture) || furniture.furniture_type.Value != Furniture.lamp
+        if (furniture is null || definition is null || definition.Flame != null || furniture.GetType() != typeof(Furniture) || furniture.furniture_type.Value != Furniture.lamp
             || furniture.rotations.Value != 1 || furniture.currentRotation.Value != 0) return false;
+        if (definition.LitFrames is not { Length: > 0 } || definition.LitFrames.Any(frame => frame < 1)) return false;
         Rectangle source = furniture.defaultSourceRect.Value;
         Texture2D texture = ItemRegistry.GetDataOrErrorItem(furniture.QualifiedItemId).GetTexture();
+        if (texture == null || texture.IsDisposed) return false;
+        long maxDrawnRight = (long)source.Right + (long)definition.LitFrames.Max() * source.Width;
         return source.Width > 0 && source.Height > 0 && source.X >= 0 && source.Y >= 0
-            && source.Bottom <= texture.Height && (long)source.Right + (long)definition.LitFrames.Max() * source.Width <= texture.Width;
+            && source.Bottom <= texture.Height && maxDrawnRight <= texture.Width;
     }
 
     internal static Rectangle LitSource(Rectangle source, Definition definition, double elapsedMilliseconds)
     {
+        if (!double.IsFinite(elapsedMilliseconds)) elapsedMilliseconds = 0;
         int index = (int)(Math.Max(0, elapsedMilliseconds) / definition.FrameMilliseconds % definition.LitFrames.Length);
-        // Native addLights supplies its own +one-frame offset during drawing.
-        // Only this public source rectangle changes; native geometry stays intact.
+
+
         source.X += (definition.LitFrames[index] - 1) * source.Width;
         return source;
     }
@@ -320,7 +324,7 @@ internal sealed class FurnitureEffects
         var (start, stop) = regions[0];
         var region = code.GetRange(start, stop - start);
         var draws = Enumerable.Range(start, stop - start).Where(index => code[index].Calls(NativeDraw)).ToArray();
-        // Do not partly patch a changed renderer or the separate torch path.
+
         if (draws.Length != 2 || region.Count(instruction => instruction.LoadsField(cursors)) != 2
             || region.Count(instruction => instruction.LoadsConstant(276)) != 2
             || region.Count(instruction => instruction.LoadsConstant(1985)) != 2
@@ -380,7 +384,7 @@ internal sealed class FurnitureEffects
     internal static Color NativeLightColor(string value)
     {
         TryColor(value, out Color color);
-        // Stardew subtracts its lightmap; black means full white illumination.
+
         return new Color(255 - color.R, 255 - color.G, 255 - color.B, 255);
     }
 
@@ -423,7 +427,7 @@ internal sealed class FurnitureEffects
 
     internal static void PremultiplyGlow(Color[] pixels)
     {
-        // The native light mask is straight alpha; World_Sorted uses AlphaBlend.
+
         for (int i = 0; i < pixels.Length; i++)
             pixels[i] = Color.FromNonPremultiplied(pixels[i].R, pixels[i].G, pixels[i].B, pixels[i].A);
     }

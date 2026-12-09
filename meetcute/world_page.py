@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from meetcute_core.world import (
     WorldError, new_world, new_location, normalize_world,
-    import_map, asset_path, exported_location_id, render_map_preview, _read_asset, _write_new_file,
+    import_map, asset_path, exported_location_id, _read_asset, _write_new_file,
 )
 from meetcute_core.projects import new_project
 from .editors import line, number, value, set_value, connect_change
@@ -43,6 +43,16 @@ class PlacePreview(QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._fit()
+
+
+def _set_tone(widget, tone: str = ""):
+    value = tone or ""
+    if widget.property("tone") != value:
+        widget.setProperty("tone", value)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
 
 
 def form_rows(layout, rows):
@@ -171,39 +181,44 @@ class WorldPage(QWidget):
         self._room_views = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(10)
+        root.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(6)
         self.home_switch = QTabBar()
         self.home_switch.setAccessibleName("Home workspace")
         self.home_switch.addTab("Rooms")
         self.home_switch.addTab("Furniture catalogue · for mod makers")
         self.home_switch.setExpanding(False)
-        root.addWidget(self.home_switch)
+        self.home_switch.setDrawBase(False)
+        self.home_switch.setUsesScrollButtons(False)
+        top.addWidget(self.home_switch)
+        top.addStretch()
+        self.entrance_action = button("Connect entrance…", lambda: self.open_settings(connection=True), "quiet")
+        top.addWidget(self.entrance_action)
+        self.settings_button = button("Room settings…", self.open_settings, "quiet")
+        top.addWidget(self.settings_button)
+        root.addLayout(top)
         self.home_stack = QStackedWidget()
         root.addWidget(self.home_stack, 1)
         rooms = QWidget()
         room_layout = QVBoxLayout(rooms)
         room_layout.setContentsMargins(0, 0, 0, 0)
-        room_layout.setSpacing(10)
+        room_layout.setSpacing(6)
         self.home_stack.addWidget(rooms)
         from .catalogue_workshop import CatalogueWorkshop
         self.catalogue_workshop = CatalogueWorkshop()
         self.home_stack.addWidget(self.catalogue_workshop)
         self.home_switch.currentChanged.connect(self.switch_home_workspace)
-        switch = QHBoxLayout()
         self.room_switch = QTabBar()
         self.room_switch.setAccessibleName("Interior to edit")
         self.room_switch.addTab("Their home")
         self.room_switch.addTab("Spouse room (after marriage)")
         self.room_switch.addTab("Spouse patio (after marriage)")
         self.room_switch.setExpanding(False)
+        self.room_switch.setDrawBase(False)
+        self.room_switch.setUsesScrollButtons(False)
         self.room_switch.currentChanged.connect(self.switch_room)
-        switch.addWidget(self.room_switch)
-        switch.addStretch()
-        self.entrance_action = button("Connect entrance…", lambda: self.open_settings(connection=True), "quiet")
-        switch.addWidget(self.entrance_action)
-        self.settings_button = button("Room settings…", self.open_settings, "quiet")
-        switch.addWidget(self.settings_button)
-        room_layout.addLayout(switch)
+        room_layout.addWidget(self.room_switch)
         self.room_hint = label("Their home before marriage. Shape the rooms and make it their own.", "hint", True)
         room_layout.addWidget(self.room_hint)
         self.editor_host = QWidget()
@@ -258,13 +273,14 @@ class WorldPage(QWidget):
         return True
 
     def copy_history_assets(self, project_file):
-        """Copy undo-restored room textures into a project, add-only.
+        """Copy undo-restored room textures and working layer files into a project, add-only.
 
         Returns an error message, or None when every texture is in place.
         """
         if self.draft_project_file is None:
             return None
         from meetcute_core.interiors import interior_asset_references
+        from meetcute_core.pixel_layers import copy_layer_files
         source_root = self.draft_project_file.parent
         target_root = Path(project_file).parent
         if source_root == target_root:
@@ -281,6 +297,7 @@ class WorldPage(QWidget):
                     _write_new_file(destination, _read_asset(source))
                     if not existed:
                         created.append(destination)
+            copy_layer_files(source_root, target_root)
             return None
         except (ValueError, OSError) as exc:
             for destination in created:
@@ -393,7 +410,7 @@ class WorldPage(QWidget):
             self.interior_editor = None
         if self.patio_editor is not None:
             self._room_views["patio"] = self.patio_editor.view_state()
-            self.patio_editor.preview_timer.stop()
+            self.patio_editor.dispose()
             self.patio_editor = None
         while self.editor_layout.count():
             item = self.editor_layout.takeAt(0)
@@ -419,16 +436,34 @@ class WorldPage(QWidget):
         self.room_switch.blockSignals(True)
         self.room_switch.setCurrentIndex(0)
         self.room_switch.blockSignals(False)
+        self._sync_room_actions()
+
+    def _sync_room_actions(self):
+        on_rooms = self.home_stack.currentIndex() == 0
+        show_room_controls = on_rooms and self._room_kind != "patio"
+        self.settings_button.setVisible(show_room_controls)
+        self.entrance_action.setVisible(show_room_controls and self._room_kind != "spouse")
 
     def _role_index(self):
         return (self._spouse_index() if self._room_kind == "spouse" else
                 next((index for index, record in enumerate(self.world["locations"])
                       if self._is_residence(record)), None))
 
+    def _resident_sprite_path(self):
+        try:
+            from meetcute_core.projects import resolve_artwork
+            if self.window.project_file:
+                return resolve_artwork(self.window.document, self.window.project_file, "sprite")
+        except (ValueError, OSError):
+            pass
+        return None
+
     def activate_workspace(self):
         if self.home_switch.currentIndex() == 1:
+            self._sync_room_actions()
             self.catalogue_workshop.refresh(self.window.project_file)
             return
+        self._sync_room_actions()
         if self.settings_dialog.isVisible():
             return
         if self.interior_editor is not None or self.patio_editor is not None:
@@ -454,8 +489,8 @@ class WorldPage(QWidget):
             self.editor_layout.addStretch()
             return
         if record and record["map"] and not record.get("interior"):
-            # Imported TMX is not a structured interior. Never replace it just
-            # because its role is selected in the decorating workspace.
+
+
             self.editor_layout.addWidget(label(record["name"] or "Imported interior", "profileName"))
             self.editor_layout.addWidget(label("This home uses an imported map. Open its map editor to keep working on the original layout.", "muted", True))
             self.editor_layout.addWidget(button("Edit imported map…", self.edit_imported_interior, "primary"))
@@ -476,6 +511,9 @@ class WorldPage(QWidget):
                                     allow_rebase=record is None, embedded=True,
                                     project_history=hasattr(self.window, "project_history"),
                                     restore_draft=self._restore_drafts, **options)
+            sprite = self._resident_sprite_path()
+            if sprite is not None:
+                editor.set_resident_sprite(sprite)
             self.interior_editor = editor
             self._editor_record_id = record["id"] if record else None
             self._editor_pending_record = self._new_interior_record(spouse=spouse) if record is None else None
@@ -509,13 +547,7 @@ class WorldPage(QWidget):
         self.room_hint.setText("Their own corner of the farm after marriage, just behind the farmhouse.")
         self.entrance_action.hide()
         self.settings_button.hide()
-        sprite = None
-        try:
-            from meetcute_core.projects import resolve_artwork
-            if self.window.project_file:
-                sprite = resolve_artwork(self.window.document, self.window.project_file, "sprite")
-        except (ValueError, OSError):
-            sprite = None
+        sprite = self._resident_sprite_path()
         try:
             editor = PatioEditor(self.world.get("spouse_patio"), self.window.project_file, self._live_character(),
                                  parent=self.editor_host, view=self._room_views.get("patio"),
@@ -552,6 +584,7 @@ class WorldPage(QWidget):
             return
         self.catalogue_workshop.stop()
         self.home_stack.setCurrentIndex(index)
+        self._sync_room_actions()
         self.activate_workspace()
 
     def switch_room(self, index):
@@ -568,6 +601,8 @@ class WorldPage(QWidget):
         """Apply the visible draft once before saving or changing context."""
         editor = self.interior_editor
         if editor is None:
+            if self.patio_editor is not None:
+                self.dispose_editor()
             return True
         if not force and editor.draft.data == self._editor_baseline:
             self.dispose_editor()
@@ -612,7 +647,7 @@ class WorldPage(QWidget):
         self.tabs.setCurrentIndex(0)
         self.settings_dialog.show()
         self.settings_dialog.raise_()
-        if connection:
+        if connection and index is not None:
             self.connection_button.setChecked(True)
 
     def edit_imported_interior(self):
@@ -733,8 +768,8 @@ class WorldPage(QWidget):
         content.addWidget(self.map_preview)
         self.connection_hint = label("Choose where the player enters this place.", "hint", True)
         content.addWidget(self.connection_hint)
-        # The room itself is already open in Home. Settings only contains the
-        # name, connection and compatibility controls, without another preview.
+
+
         for widget in (self.interior_button, self.map_preview, self.map_status, self.place_role):
             widget.hide()
         layout.addWidget(details)
@@ -766,6 +801,7 @@ class WorldPage(QWidget):
         self.confirm_entrance_button = button("Use this entrance", self.confirm_entrance, "primary")
         connection.addWidget(self.confirm_entrance_button)
         self.connection_error = label("", "notice", True)
+        _set_tone(self.connection_error, "error")
         self.connection_error.hide()
         connection.addWidget(self.connection_error)
         self.warps_card.hide()
@@ -825,7 +861,7 @@ class WorldPage(QWidget):
             self._removed_places.clear()
             self.undo_remove_button.hide()
         if not preserve_history and not from_history:
-            # The catalogue tool is for mod makers; show it only when there is a pack to work on.
+
             project_file = getattr(self.window, "project_file", None)
             self.home_switch.setVisible(self.home_stack.currentIndex() == 1
                                         or self.catalogue_workshop.has_packs(project_file))
@@ -834,9 +870,9 @@ class WorldPage(QWidget):
             if 0 <= index < len(self.world[collection]):
                 selected_ids[collection] = self.world[collection][index]["id"]
         self.loading = True
-        # In-memory history includes unfinished form input such as "1." while
-        # typing a dependency version. Validate files on load and save, while
-        # restoring the exact authored draft between those boundaries.
+
+
+
         self.world = deepcopy(world) if from_history else normalize_world(world)
         self._refresh_lists()
         for collection, listing in (("locations", self.location_list), ("dependencies", self.dependency_list)):
@@ -876,10 +912,17 @@ class WorldPage(QWidget):
             return
         record = self.world["locations"][self.location_index]
         if self._is_residence(record):
+            self.catalogue_workshop.stop()
+            self.home_switch.blockSignals(True)
+            self.home_switch.setCurrentIndex(0)
+            self.home_switch.blockSignals(False)
+            self.home_stack.setCurrentIndex(0)
+            self._sync_room_actions()
             self._room_kind = "residence"
             self.room_switch.blockSignals(True)
             self.room_switch.setCurrentIndex(0)
             self.room_switch.blockSignals(False)
+            self.dispose_editor()
             self.settings_dialog.accept()
             self.activate_workspace()
             if self.interior_editor:
@@ -936,8 +979,8 @@ class WorldPage(QWidget):
         if len(self.world["locations"]) >= 32:
             self.window.show_error("Place limit reached", "This project already has 32 places. Edit an existing home or remove a place before adding another.")
             return
-        # Save the existing project before adding a pending place. Cancelling
-        # either dialog must not leave a new empty record in the saved file.
+
+
         if not self.window.ensure_saved():
             return
         previous_id = (self.world["locations"][self.location_index]["id"]
@@ -950,8 +993,8 @@ class WorldPage(QWidget):
             if not spouse:
                 self.assign_home()
             return
-        # The pending record is private to this interaction; restore the prior
-        # selection and leave existing places and residence assignment intact.
+
+
         self.world["locations"] = [entry for entry in self.world["locations"] if entry["id"] != record["id"]]
         self.load(self.world, preserve_history=True)
         self.location_list.setCurrentRow(next((index for index, entry in enumerate(self.world["locations"])
@@ -1002,6 +1045,7 @@ class WorldPage(QWidget):
         if blockers:
             self.interior_notice.setText("This place is still used. Change these destinations before removing it:\n" +
                                          "\n".join("• " + item["description"] for item in blockers))
+            _set_tone(self.interior_notice, "error")
             self.interior_notice.show()
             QTimer.singleShot(0, lambda: self.detail_stacks[self.location_panel].widget(0).ensureWidgetVisible(self.interior_notice, 0, 12))
             return
@@ -1044,8 +1088,8 @@ class WorldPage(QWidget):
         self.warps_card.setVisible(visible and not record["spouse_room"])
         if visible and not record["spouse_room"]:
             self.settings_dialog.show()
-            # The expanded form receives its final position on the next layout
-            # pass. Scroll there only after that pass, not to its hidden geometry.
+
+
             QTimer.singleShot(0, self._scroll_to_connection)
 
     def _scroll_to_connection(self):
@@ -1095,6 +1139,7 @@ class WorldPage(QWidget):
             message = issue["message"] if issue else ""
         if message:
             self.connection_error.setText(message)
+            _set_tone(self.connection_error, "error")
             self.connection_error.show()
             return
         entrance["confirmed"] = True
@@ -1140,12 +1185,13 @@ class WorldPage(QWidget):
                 character, world = rename_place(before, self.world, record["id"], desired_name)
             except ValueError as exc:
                 self.interior_notice.setText(str(exc))
+                _set_tone(self.interior_notice, "error")
                 self.interior_notice.show()
                 return
             self.world = world
             record = self.world["locations"][self.location_index]
-            # A self-referencing legacy entrance is migrated by the helper too.
-            # Keep the form from writing its previous map ID over that migration.
+
+
             self.entrance_fields["map"].set_value(record["entrance"]["map"])
             self.window.document["character"].update(character)
             if hasattr(self.window, "identity"):
@@ -1230,36 +1276,9 @@ class WorldPage(QWidget):
                 message for message in failures if "tilesheet" not in message]
         self.readiness.setText("Draft · " + "\n".join(dict.fromkeys(failures)) if failures else
                                "Ready for export checks · verify the home in the game after installation.")
-        self.readiness.setObjectName("notice" if failures else "hint")
-        self.readiness.style().unpolish(self.readiness)
-        self.readiness.style().polish(self.readiness)
-        key = (str(self.window.project_file), record["map"], repr(design))
-        if key != self._preview_key:
-            self._preview_key = key
-            if (design or record["map"]) and self.window.project_file:
-                try:
-                    from PIL.ImageQt import ImageQt
-                    if design:
-                        from meetcute_core.interiors import render_interior
-                        preview = render_interior(design, self.window.project_file.parent)
-                        rooms = [room for room in design["rooms"] if room["enabled"]]
-                        if rooms:
-                            left = max(0, min(room["x"] for room in rooms) - 1)
-                            top = max(0, min(room["y"] - 3 for room in rooms) - 1)
-                            right = min(design["width"], max(room["x"] + room["width"] for room in rooms) + 1)
-                            bottom = min(design["height"], max(room["y"] + room["height"] for room in rooms) + 2)
-                            cropped = preview.crop((left * 16, top * 16, right * 16, bottom * 16))
-                            preview.close()
-                            preview = cropped
-                    else:
-                        preview = render_map_preview(asset_path(record["map"], self.window.project_file.parent), 600)
-                    pixmap = QPixmap.fromImage(ImageQt(preview))
-                    self.map_preview.setPixmap(pixmap.scaled(560, 200, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation))
-                    preview.close()
-                except (WorldError, OSError) as exc:
-                    self.map_preview.setText("Preview unavailable: " + str(exc))
-            else:
-                self.map_preview.setText("Their interior preview will appear here.")
+        if self.readiness.objectName() != "notice":
+            self.readiness.setObjectName("notice")
+        _set_tone(self.readiness, "warning" if failures else "success")
 
     def import_location(self):
         if self.location_index < 0:
@@ -1307,6 +1326,9 @@ class WorldPage(QWidget):
                                     "spouse" if record["spouse_room"] else "residence", self,
                                     resident_name=self._character().get("name", ""),
                                     allow_rebase=allow_rebase, **layout_options)
+            sprite = self._resident_sprite_path()
+            if sprite is not None:
+                dialog.set_resident_sprite(sprite)
             if doorway:
                 dialog.tabs.setCurrentIndex(2)
                 dialog.set_tool("entry")
@@ -1316,6 +1338,7 @@ class WorldPage(QWidget):
                 self.select_location(self.location_index)
                 self.interior_notice.setText("Interior applied. Choose Save project to keep these changes." +
                                              (" Room moved: review scene blocking and walking routes." if scenes_moved else ""))
+                _set_tone(self.interior_notice, "success")
                 self.interior_notice.show()
                 self.dispose_editor()
                 self.changed.emit()
@@ -1375,8 +1398,8 @@ class WorldPage(QWidget):
         return scenes_moved
 
     def _live_character(self):
-        # Read live editors without collecting the world while a new place is
-        # pending. Their unsaved content is the next collect()'s source of truth.
+
+
         character = self._character()
         for key in ("schedule", "events", "life"):
             if hasattr(self.window, key):
@@ -1433,7 +1456,7 @@ class WorldPage(QWidget):
         self.changed.emit()
 
     def _update_home(self, home_map, home_x, home_y):
-        # Update the identity form too: collect() reads it as the source of truth.
+
         character = self._character()
         character.update(home_map=home_map, home_x=home_x, home_y=home_y)
         self.window.document["character"].update(character)
@@ -1533,10 +1556,12 @@ class WorldPage(QWidget):
     def open_issue(self, field):
         if not self.flush_editor():
             return
+        self.catalogue_workshop.stop()
         self.home_switch.blockSignals(True)
         self.home_switch.setCurrentIndex(0)
         self.home_switch.blockSignals(False)
         self.home_stack.setCurrentIndex(0)
+        self._sync_room_actions()
         parts = field.split(".")
         if parts and parts[0] == "world":
             parts = parts[1:]
@@ -1562,6 +1587,7 @@ class WorldPage(QWidget):
                     self.room_switch.setCurrentIndex(1 if record["spouse_room"] else 0)
                     self.room_switch.blockSignals(False)
                     self.settings_dialog.hide()
+                    self.dispose_editor()
                     self.activate_workspace()
                     if self.interior_editor:
                         self.interior_editor.canvas.setFocus()

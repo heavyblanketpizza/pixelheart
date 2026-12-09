@@ -67,7 +67,7 @@ class CatalogueCanvasTests(QtTestCase):
         self.assertGreater(max(x for x, _ in positions), 64)
         self.assertLess(min(y for _, y in positions), 0)
         self.assertGreater(max(y for _, y in positions), 48)
-        # Include the farmer's small ground-contact area, not just its centre.
+
         self.assertTrue(all(x <= -5 or x >= 69 or y <= -3 or y >= 51 for x, y in positions))
         self.assertEqual({state["direction"] for state in states}, {"south", "east", "north", "west"})
         self.assertEqual({state["occlusion"] for state in states}, {"front", "behind"})
@@ -221,7 +221,7 @@ class CatalogueCanvasTests(QtTestCase):
         self.assertEqual({state["phase"] for state in states if state["pose"] == "bed_awake"}, {"settling", "waking"})
         self.assertTrue(all(state["pose"] == "walk" and state["direction"] == "west" and
                             state["position"][1] == 24 for state in states if state["phase"] == "exiting"))
-        # The standing entry endpoint and captured bed pose share a top-left.
+
         entry = next(part for part in self.canvas._segments if part["phase"] == "entering")["end"]
         self.assertEqual((entry[0] - 8, entry[1] - 32), (16 - 8, 32 - 16 - 24))
         sleeping_part = next(part for part in self.canvas._segments if part["phase"] == "sleeping")
@@ -327,7 +327,7 @@ class CatalogueCanvasTests(QtTestCase):
         self.assertEqual(day.pixelColor(56, 102).name(), "#e33535")
         self.assertLess(off.pixelColor(56, 102).red(), day.pixelColor(56, 102).red())
         self.assertEqual(on.pixelColor(56, 102), day.pixelColor(56, 102))
-        # The exact same native mask restores floor colour, while distant room remains dark.
+
         self.assertEqual(on.pixelColor(40, 110), day.pixelColor(40, 110))
         self.assertEqual(on.pixelColor(150, 140), off.pixelColor(150, 140))
 
@@ -509,7 +509,7 @@ class CatalogueCanvasTests(QtTestCase):
         self.app.processEvents()
         self.canvas._timer.stop()
         image = self.canvas.grab().toImage()
-        # Feet=(88,118); native position=(80,102); captured top-left=(83,84).
+
         self.assertEqual(image.pixelColor(83, 84).name(), "#e33535")
         self.assertNotEqual(image.pixelColor(82, 84).name(), "#e33535")
 
@@ -520,7 +520,7 @@ class CatalogueCanvasTests(QtTestCase):
         self.assertEqual(self.canvas.sample(1500)["phase"], "seated")
         self.canvas.show()
         self.app.processEvents()
-        self.canvas._timer.stop()  # freeze the deterministic frame for raster assertions
+        self.canvas._timer.stop()
         image = self.canvas.grab().toImage()
         self.assertEqual(image.pixelColor(88, 95).name(), "#e33535")
         self.assertEqual(image.pixelColor(82, 110).name(), "#17aa39")
@@ -534,7 +534,7 @@ class CatalogueCanvasTests(QtTestCase):
         self.canvas.show()
         self.app.processEvents()
         image = self.canvas.grab().toImage()
-        # Top-left furniture source pixel, well away from the dotted footprint.
+
         self.assertEqual({image.pixelColor(x, y).name() for x in (144, 145) for y in (172, 173)}, {"#145aaf"})
 
     def test_hidden_canvas_pauses_timer_and_resumes_without_reset(self):
@@ -601,6 +601,23 @@ class CatalogueCanvasTests(QtTestCase):
             self.canvas.sample(float("nan"))
         with self.assertRaises(ValueError):
             self.canvas.set_background("unknown")
+
+    def test_rotation_switch_reuses_image_cache_and_scene_change_clears_it(self):
+        solid(32, 32, "#22aa88").save(str(self.root / "east.png"))
+        side = self.scene()
+        side["views"].append({**side["views"][0], "label": "East", "rotation": 1, "image": "east.png"})
+        self.canvas.set_scene(side, self.root, self.actor)
+        self.assertIn("piece.png", self.canvas._image_cache)
+        self.canvas.set_view(1)
+        self.assertIn("piece.png", self.canvas._image_cache)
+        self.assertIn("east.png", self.canvas._image_cache)
+        # New scene clears cache cleanly
+        other = {"id": "other", "name": "Other", "kind": "other",
+                 "views": [{"label": "South", "rotation": 0, "width": 32, "height": 32,
+                            "footprint": [2, 1], "image": "east.png"}]}
+        self.canvas.set_scene(other, self.root, self.actor)
+        self.assertNotIn("piece.png", self.canvas._image_cache)
+        self.assertIn("east.png", self.canvas._image_cache)
 
 
 if __name__ == "__main__":

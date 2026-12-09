@@ -95,7 +95,7 @@ class InteriorDoorwayTests(unittest.TestCase):
         data = new_interior()
         data["rooms"].append(dict(id="branch", name="Branch", x=5, y=13, width=4, height=4,
                                   optional=True, enabled=True))
-        # The middle passage is empty but its right jamb would overlap the branch.
+
         with self.assertRaisesRegex(InteriorError, "clear bottom edge"):
             place_doorway(data, 4, 12)
 

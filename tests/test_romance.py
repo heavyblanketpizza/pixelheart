@@ -12,7 +12,7 @@ from meetcute_core.story import compile_story, structure_issues
 class RomanceTests(unittest.TestCase):
     def test_six_blank_drafts_have_standard_cast_and_explicit_access(self):
         character = {'id': 'my-character', 'home_map': 'Beach', 'home_x': 12, 'home_y': 15,
-                     'romanceable': False, 'events': [{'id': 'old', 'hearts': 5}],
+                     'romanceable': True, 'events': [{'id': 'old', 'hearts': 5}],
                      'storyline': {'brief': {'desire': 'My own writing'}, 'chapters': []}}
         before = deepcopy(character)
         events = new_romance_events(character)
@@ -40,6 +40,8 @@ class RomanceTests(unittest.TestCase):
                 self.assertEqual(story[key], '')
         self.assertEqual(compile_story({**character, 'events': events}), [])
         self.assertEqual(json.loads(json.dumps(events)), events)
+        friendship_only = new_romance_events({**character, 'romanceable': False})
+        self.assertEqual(tuple(event['hearts'] for event in friendship_only), (2, 4, 6, 8))
 
     def test_each_new_part_has_independent_identity_and_mutable_fields(self):
         first, second = new_romance_event({}, 6), new_romance_event({}, 6)

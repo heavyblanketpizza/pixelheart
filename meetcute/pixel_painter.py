@@ -8,18 +8,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QEvent, QPointF, QTimer, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout, QMenuBar,
-    QMessageBox, QPushButton, QScrollArea, QSpinBox, QToolButton, QVBoxLayout, QWidget, QCheckBox,
+    QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QLineEdit, QMenuBar, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTextEdit,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from meetcute_core.pixel_document import PixelError
 from meetcute_core.pixel_sheets import MAX_TILESHEET_SIDE, SheetError, encode_png, open_png, sheet_spec
 from meetcute_core.pixel_tools import LABELS, PixelTools
 from .pixel_canvas import ZOOM_LEVELS, PixelCanvas, image_from_qimage, qimage_from_image
-from .pixel_panels import TOOL_NAMES, ColorPanel, LayerPanel, PreviewPanel, ToolStrip, format_hex
+from .pixel_panels import TOOL_NAMES, ColorPanel, LayerPanel, PreviewPanel, SwatchButton, ToolStrip, format_hex
 from .widgets import button, label
 
 __all__ = ["PixelPainterDialog", "choose_tilesheet_size", "image_from_qimage", "qimage_from_image"]
@@ -46,8 +47,8 @@ class PixelPainterDialog(QDialog):
         self.setMinimumSize(1000, 700)
         self.resize(1280, 860)
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 14, 22, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 6, 18, 10)
+        root.setSpacing(6)
         self.menu_bar = QMenuBar(self)
         self.menu_bar.setNativeMenuBar(False)
         root.setMenuBar(self.menu_bar)
@@ -87,7 +88,7 @@ class PixelPainterDialog(QDialog):
         side = QWidget()
         side_layout = QVBoxLayout(side)
         side_layout.setContentsMargins(0, 0, 6, 0)
-        side_layout.setSpacing(16)
+        side_layout.setSpacing(6)
         for panel in (self.preview, self.color_panel, self.layer_panel):
             side_layout.addWidget(panel)
         side_layout.addStretch()
@@ -95,8 +96,9 @@ class PixelPainterDialog(QDialog):
         side_scroll.setObjectName("painterSide")
         side_scroll.setWidget(side)
         side_scroll.setWidgetResizable(True)
-        side_scroll.setFixedWidth(side.sizeHint().width() + 24)
+        side_scroll.setFixedWidth(max(268, min(292, side.sizeHint().width() + 24)))
         side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.side_scroll = side_scroll
         body.addWidget(side_scroll)
         root.addLayout(body, 1)
 
@@ -108,13 +110,13 @@ class PixelPainterDialog(QDialog):
         root.addLayout(footer)
 
         self._build_menus(references)
-        # Enter belongs to the painter (placing moved pixels), never to a default button.
+
         for widget in self.findChildren(QPushButton):
             widget.setAutoDefault(False)
             widget.setDefault(False)
         self.tool_strip.selected.connect(self.set_tool)
         self.canvas.edited.connect(self.sync)
-        self.canvas.message.connect(self.show_message)
+        self.canvas.message.connect(lambda text: self.show_message(text, error=True))
         self.canvas.colors_changed.connect(self.color_panel.refresh_colors)
         self.canvas.frame_changed.connect(self.frame_changed)
         self.canvas.hovered.connect(self.show_position)
@@ -123,14 +125,23 @@ class PixelPainterDialog(QDialog):
         self.canvas.pan_requested.connect(self.pan)
         self.color_panel.colors_changed.connect(self.canvas.update)
         self.color_panel.edited.connect(self.sync)
-        self.color_panel.message.connect(self.show_message)
+        self.color_panel.message.connect(lambda text: self.show_message(text, error=not text.startswith("Replaced ")))
         self.layer_panel.edited.connect(self.sync)
-        self.layer_panel.message.connect(self.show_message)
+        self._opacity_sheet_timer = QTimer(self)
+        self._opacity_sheet_timer.setSingleShot(True)
+        self._opacity_sheet_timer.setInterval(150)
+        self._opacity_sheet_timer.timeout.connect(self.color_panel.refresh_sheet)
+        self.layer_panel.opacity_changed.connect(self.sync_opacity)
+        self.layer_panel.opacity.sliderReleased.connect(self._flush_opacity_sheet)
+        self.layer_panel.message.connect(lambda text: self.show_message(text, error=True))
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self.set_tool("pencil")
         self.show_message(TIP)
         self.frame_changed(self.canvas.active_frame)
 
-    # Layout ------------------------------------------------------------------
+
 
     def _build_options(self):
         row = QHBoxLayout()
@@ -253,21 +264,44 @@ class PixelPainterDialog(QDialog):
         self._action("frame_grid", "Frame grid", self.set_frame_grid, checkable=True, checked=True, menu=view)
         self._action("onion", "Onion skin", self.set_onion, ["Shift+O"], checkable=True, menu=view)
         self._action("dark", "Dark background", self.set_dark, checkable=True, menu=view)
-        for name in ("mirror", "onion"):
+        for name, label_text in (("undo", "Undo"), ("redo", "Redo"), ("mirror", "Mirror"), ("onion", "Onion skin")):
+            self.actions[name].setIconText(label_text)
+        self.undo_button = QToolButton()
+        self.undo_button.setObjectName("painterToggle")
+        self.undo_button.setDefaultAction(self.actions["undo"])
+        self.redo_button = QToolButton()
+        self.redo_button.setObjectName("painterToggle")
+        self.redo_button.setDefaultAction(self.actions["redo"])
+        self.toggle_row.addWidget(self.undo_button)
+        self.toggle_row.addWidget(self.redo_button)
+        for name, attr in (("mirror", "mirror_button"), ("onion", "onion_button")):
             toggle = QToolButton()
             toggle.setObjectName("painterToggle")
             toggle.setDefaultAction(self.actions[name])
-            toggle.setText("Mirror" if name == "mirror" else "Onion skin")
-            self.toggle_row.insertWidget(self.toggle_row.count() - 1, toggle)
+            setattr(self, attr, toggle)
+            self.toggle_row.insertWidget(self.toggle_row.count() - 3, toggle)
 
-    # Syncing -----------------------------------------------------------------
+
 
     def sync(self):
-        """Refresh every view after the document changed."""
         self.canvas.refresh()
         self.layer_panel.refresh()
         self.color_panel.refresh()
         self.preview.refresh()
+        self.update_actions()
+
+    def _flush_opacity_sheet(self):
+        self._opacity_sheet_timer.stop()
+        self.color_panel.refresh_sheet()
+
+    def sync_opacity(self):
+        """Refresh canvas, preview, and undo actions; debounce sheet-color rescans off slider drags."""
+        self.canvas.refresh()
+        self.preview.refresh()
+        if self.layer_panel.opacity.isSliderDown():
+            self._opacity_sheet_timer.stop()
+        else:
+            self._opacity_sheet_timer.start()
         self.update_actions()
 
     def update_actions(self):
@@ -275,8 +309,14 @@ class PixelPainterDialog(QDialog):
         undo, redo = self.actions["undo"], self.actions["redo"]
         undo.setEnabled(document.can_undo or document.floating)
         redo.setEnabled(document.can_redo)
-        undo.setText(f"Undo {document.undo_label}" if document.undo_label else "Undo")
-        redo.setText(f"Redo {document.redo_label}" if document.redo_label else "Redo")
+        undo_text = f"Undo {document.undo_label}" if document.undo_label else "Undo"
+        redo_text = f"Redo {document.redo_label}" if document.redo_label else "Redo"
+        undo.setText(undo_text)
+        undo.setToolTip(undo_text)
+        undo.setIconText("Undo")
+        redo.setText(redo_text)
+        redo.setToolTip(redo_text)
+        redo.setIconText("Redo")
         spec = sheet_spec(self.kind, document.width, document.height)
         self.actions["add_row"].setEnabled(spec.can_add_row(document.height))
         self.actions["remove_row"].setEnabled(spec.can_remove_row(document.height))
@@ -289,8 +329,18 @@ class PixelPainterDialog(QDialog):
             self.actions[name].setEnabled(has_selection)
         self.actions["paste_frame"].setEnabled(self._frame_clip is not None)
 
-    def show_message(self, text):
+    def show_message(self, text, *, error=False):
         self.notice.setText(text)
+        target_name = "notice" if error else "hint"
+        target_tone = "error" if error else ""
+        if self.notice.objectName() != target_name or self.notice.property("tone") != target_tone:
+            self.notice.setObjectName(target_name)
+            self.notice.setProperty("tone", target_tone)
+            style = self.notice.style()
+            if style is not None:
+                style.unpolish(self.notice)
+                style.polish(self.notice)
+            self.notice.update()
 
     def run(self, action, *arguments, **keywords):
         """Apply a document command, report refusals, and refresh."""
@@ -298,12 +348,12 @@ class PixelPainterDialog(QDialog):
         try:
             result = action(*arguments, **keywords)
         except PixelError as exc:
-            self.show_message(str(exc))
+            self.show_message(str(exc), error=True)
             result = None
         self.sync()
         return result
 
-    # Tools -------------------------------------------------------------------
+
 
     def set_tool(self, name):
         if self.document.floating and name != "select":
@@ -322,6 +372,7 @@ class PixelPainterDialog(QDialog):
 
     def set_mirror(self, checked):
         self.tools.mirror = checked
+        self.canvas.update()
         self.show_message("Mirror drawing reflects every stroke inside each frame." if checked else TIP)
 
     def set_onion(self, checked):
@@ -339,7 +390,7 @@ class PixelPainterDialog(QDialog):
     def set_dark(self, checked):
         self.canvas.set_scheme("dark" if checked else "light")
 
-    # Frames ------------------------------------------------------------------
+
 
     def frame_changed(self, index):
         self.preview.set_frame(index)
@@ -390,8 +441,9 @@ class PixelPainterDialog(QDialog):
         document = self.document
         height = document.height + step * document.frame_size[1]
         self.run(document.resize_height, height)
+        self.frame_changed(self.canvas.active_frame)
 
-    # Editing -----------------------------------------------------------------
+
 
     def undo(self):
         self.tools.cancel()
@@ -443,7 +495,7 @@ class PixelPainterDialog(QDialog):
     def place(self):
         self.run(self.document.drop_floating)
 
-    # References ----------------------------------------------------------------
+
 
     def add_reference_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "Choose a reference image", "", "PNG images (*.png)")
@@ -454,15 +506,16 @@ class PixelPainterDialog(QDialog):
         try:
             loaded = loader()
         except (SheetError, ValueError, OSError) as exc:
-            self.show_message(f"Could not add the reference: {exc}")
+            self.show_message(f"Could not add the reference: {exc}", error=True)
             return
         if not loaded:
             return
         image, name = loaded
-        self.run(self.document.add_reference, image, name)
-        self.show_message(f"Added {name} as a faded, locked reference. It helps you trace and never reaches the game.")
+        added = self.run(self.document.add_reference, image, name)
+        if added is not None:
+            self.show_message(f"Added {name} as a faded, locked reference. It helps you trace and never reaches the game.")
 
-    # View ----------------------------------------------------------------------
+
 
     def set_zoom(self, zoom):
         if zoom is None:
@@ -505,7 +558,7 @@ class PixelPainterDialog(QDialog):
         fitting = [level for level in ZOOM_LEVELS
                    if document.width * level <= viewport.width() - 8 and document.height * level <= viewport.height() - 8]
         if not fitting or fitting[-1] < 3:
-            # Tall sheets fit their width so frames stay large enough to paint.
+
             fitting = [level for level in ZOOM_LEVELS if document.width * level <= viewport.width() - 8] or [1]
         self.set_zoom(fitting[-1])
 
@@ -525,7 +578,32 @@ class PixelPainterDialog(QDialog):
             self.fit()
             self.canvas.setFocus()
 
-    # Closing -------------------------------------------------------------------
+
+
+    def _is_text_input(self, widget):
+        return isinstance(widget, (QLineEdit, QPlainTextEdit, QTextEdit, QAbstractSpinBox, SwatchButton))
+
+    def eventFilter(self, watched, event):
+        event_type = event.type()
+        if event_type == QEvent.Type.WindowDeactivate and watched is self:
+            self.canvas.set_space_pan(False)
+            return False
+        if event_type in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease) and event.key() == Qt.Key.Key_Space:
+            if isinstance(watched, QWidget) and watched.window() is self:
+                if self._is_text_input(watched) or self._is_text_input(self.focusWidget()):
+                    return False
+                if event.isAutoRepeat():
+                    return True
+                self.canvas.set_space_pan(event_type == QEvent.Type.KeyPress)
+                return True
+        return super().eventFilter(watched, event)
+
+    def done(self, result):
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        self.canvas.set_space_pan(False)
+        super().done(result)
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -558,7 +636,7 @@ class PixelPainterDialog(QDialog):
                 self.validate(payload)
         except (ValueError, OSError) as exc:
             self.sync()
-            self.show_message(str(exc))
+            self.show_message(str(exc), error=True)
             return False
         self.result_png = payload
         self.document.mark_saved()

@@ -2,11 +2,36 @@
 
 import re
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import QComboBox, QSpinBox
 from PySide6.QtGui import QValidator
 
 from meetcute_core.game_clock import clock_label, game_minutes, game_time  # noqa: F401
+
+
+class _WheelGuard(QObject):
+    """Ignore mouse-wheel events on unfocused combo/spin controls so scrolling doesn't mutate values."""
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel:
+            focused = watched.hasFocus()
+            if not focused and hasattr(watched, "lineEdit") and watched.lineEdit() is not None:
+                focused = watched.lineEdit().hasFocus()
+            if not focused:
+                event.ignore()
+                return True
+        return False
+
+
+def install_wheel_guard(widget):
+    """Prevent accidental mouse-wheel edits on unfocused QComboBox/QSpinBox controls."""
+    if widget.property("_wheelGuardInstalled"):
+        return widget
+    widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    guard = _WheelGuard(widget)
+    widget.installEventFilter(guard)
+    widget.setProperty("_wheelGuardInstalled", True)
+    return widget
 
 
 class ScheduleTime(QComboBox):
@@ -19,9 +44,20 @@ class ScheduleTime(QComboBox):
         for minutes in range(360, 1561, 10):
             self.addItem(clock_label(minutes), game_time(minutes))
         self.setToolTip("Stardew game time, in ten-minute steps. The day ends at 2:00 AM.")
+        self.currentIndexChanged.connect(self._prune_legacy)
+        install_wheel_guard(self)
+
+    def _prune_legacy(self, index):
+        if 0 <= index < 121 and self.count() > 121:
+            blocked = self.blockSignals(True)
+            try:
+                while self.count() > 121:
+                    self.removeItem(self.count() - 1)
+            finally:
+                self.blockSignals(blocked)
 
     def setText(self, text):
-        # Compatibility with saved HH:MM values and older editor integrations.
+
         while self.count() > 121:
             self.removeItem(self.count() - 1)
         minutes = game_minutes(text)
@@ -44,6 +80,7 @@ class EventTime(QSpinBox):
         self.setRange(600, 2600)
         self.setSingleStep(10)
         self.setToolTip("Game time in ten-minute steps. 24:00–26:00 is after midnight.")
+        install_wheel_guard(self)
 
     def textFromValue(self, value):
         return f"{value // 100:02d}:{value % 100:02d}"
@@ -62,6 +99,13 @@ class EventTime(QSpinBox):
         return state, text, position
 
     def stepBy(self, steps):
-        minutes = self.value() // 100 * 60 + self.value() % 100
-        minutes = max(360, min(1560, minutes + steps * 10))
+        if not steps:
+            return
+        raw = self.value()
+        minutes = (raw // 100) * 60 + (raw % 100)
+        if steps > 0:
+            target = ((minutes // 10) + steps) * 10
+        else:
+            target = (((minutes - 1) // 10) + steps + 1) * 10
+        minutes = max(360, min(1560, target))
         self.setValue(int(game_time(minutes)))

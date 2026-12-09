@@ -51,8 +51,8 @@ class ArtworkTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), original)
 
     def test_uniform_downsize_preserves_every_frame_and_source(self):
-        # Noninteger resize ratio is supported when frame boundaries are whole
-        # source pixels: 65-pixel frames become 64-pixel frames.
+
+
         colors = [(255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255),
                   (255, 255, 0, 255), (255, 0, 255, 255), (0, 255, 255, 255)]
         with Image.new("RGBA", (130, 195)) as image:
@@ -250,6 +250,128 @@ class ArtworkTests(unittest.TestCase):
         destination = self.directory / "prepared" / "portraits.png"
         self.assertEqual(prepare_artwork(self.source, destination, "portrait"), destination)
         self.assertEqual(destination.read_bytes(), self.source.read_bytes())
+
+    def test_pixel_painter_onion_dedup_input_reset_mirror_opacity_colors_icons_swatch_preview_and_fold(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QEvent, QPointF, QSize, Qt
+        from PySide6.QtGui import QColor
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QApplication
+        from meetcute.pixel_painter import PixelPainterDialog
+        from meetcute.pixel_panels import pixel_icon
+        from meetcute.theme import apply_theme
+        from meetcute_core.pixel_document import PixelError
+        from meetcute_core.pixel_layers import blank_painting
+
+        app = QApplication.instance() or QApplication([])
+        apply_theme(app, content_root=None)
+
+        # 1. pixel_icon builds both 1x and 2x DPR pixmaps.
+        icon = pixel_icon("pencil")
+        pm1 = icon.pixmap(QSize(24, 24), 1.0)
+        pm2 = icon.pixmap(QSize(24, 24), 2.0)
+        self.assertEqual((pm1.width(), pm1.height()), (24, 24))
+        self.assertEqual((pm2.width(), pm2.height()), (48, 48))
+
+        # 2. 2-column portrait sheet deduplicates onion_frames() to (other, None).
+        portrait_doc = blank_painting("portrait", 128, 192)
+        portrait_dlg = PixelPainterDialog(portrait_doc, kind="portrait", title="Paint portrait")
+        self.addCleanup(portrait_dlg.deleteLater)
+        portrait_dlg.canvas.set_active_frame(0)
+        self.assertEqual(portrait_dlg.canvas.onion_frames(), (1, None))
+        portrait_dlg.canvas.set_active_frame(1)
+        self.assertEqual(portrait_dlg.canvas.onion_frames(), (0, None))
+        portrait_dlg.done(0)
+
+        # 3. Sprite painter checks: input reset, mirror axis guide, add_reference failure,
+        #    non-drag opacity sheet color refresh, change_rows frame label, ColorPanel sync/replace,
+        #    SwatchButton StrongFocus + Space/Enter, PreviewPanel hideEvent pause, and 780px fold!
+        doc = blank_painting("sprite", 64, 128)
+        dialog = PixelPainterDialog(doc, kind="sprite", title="Paint sprite")
+        self.addCleanup(dialog.deleteLater)
+        dialog.resize(1280, 780)
+        dialog.show()
+        app.processEvents()
+        app.processEvents()
+
+        # Right sidebar fits Layers (Layer 1 + Opacity + controls) cleanly above the fold at 780px!
+        self.assertEqual(dialog.side_scroll.verticalScrollBar().maximum(), 0)
+        vp = dialog.side_scroll.viewport()
+        self.assertLessEqual(
+            dialog.layer_panel.mapTo(vp, dialog.layer_panel.rect().bottomLeft()).y(),
+            vp.height(),
+        )
+        # color_count sits on its own wrapping row above All layers and Replace.
+        self.assertTrue(dialog.color_panel.color_count.wordWrap())
+        self.assertLess(
+            dialog.color_panel.color_count.y(),
+            dialog.color_panel.all_layers.y(),
+        )
+
+        # Mirror guide paints without error when enabled.
+        dialog.actions["mirror"].setChecked(True)
+        dialog.canvas.grab()
+        dialog.actions["mirror"].setChecked(False)
+
+        # PixelCanvas resets _pan_from, _pan_button, _stroke_button on focusOut/hide/UngrabMouse/WindowDeactivate.
+        for evt_type in (QEvent.Type.FocusOut, QEvent.Type.Hide, QEvent.Type.UngrabMouse, QEvent.Type.WindowDeactivate):
+            dialog.canvas._pan_from = QPointF(10, 10)
+            dialog.canvas._pan_button = Qt.MouseButton.MiddleButton
+            dialog.canvas._stroke_button = Qt.MouseButton.LeftButton
+            QApplication.sendEvent(dialog.canvas, QEvent(evt_type))
+            self.assertIsNone(dialog.canvas._pan_from)
+            self.assertIsNone(dialog.canvas._pan_button)
+            self.assertIsNone(dialog.canvas._stroke_button)
+
+        # add_reference checks return value and preserves error notice when document.add_reference raises PixelError.
+        with patch.object(doc, "add_reference", side_effect=PixelError("Layer limit reached")):
+            dialog.add_reference("Ref", lambda: (Image.new("RGBA", (64, 128), (10, 20, 30, 255)), "Ref"))
+        self.assertIn("Layer limit reached", dialog.notice.text())
+        self.assertNotIn("Added Ref", dialog.notice.text())
+
+        # ColorPanel syncs sheet_swatches.current in refresh_colors(), updates primary on replace_color(),
+        # and refreshes sheet colors when opacity changes without dragging (not isSliderDown()).
+        from PySide6.QtCore import QPoint
+        red = (220, 40, 40, 255)
+        blue = (40, 60, 220, 255)
+        dialog.color_panel.set_color("primary", red)
+        self.assertEqual(dialog.color_panel.sheet_swatches.current, red)
+        zoom = dialog.canvas.zoom
+        QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(zoom // 2, zoom // 2))
+        with patch("meetcute.pixel_panels.QColorDialog.getColor", return_value=QColor(*blue)):
+            dialog.color_panel.replace_color()
+        self.assertEqual(dialog.tools.primary, blue)
+        self.assertEqual(dialog.color_panel.sheet_swatches.current, blue)
+        with patch.object(dialog.color_panel, "refresh_sheet", wraps=dialog.color_panel.refresh_sheet) as refreshed:
+            self.assertFalse(dialog.layer_panel.opacity.isSliderDown())
+            dialog.layer_panel.opacity.setValue(50)
+            QTest.qWait(200)
+            self.assertEqual(refreshed.call_count, 1)
+
+        # change_rows calls frame_changed(self.canvas.active_frame).
+        with patch.object(dialog, "frame_changed", wraps=dialog.frame_changed) as fc:
+            dialog.change_rows(1)
+            fc.assert_called_with(dialog.canvas.active_frame)
+
+        # SwatchButton supports StrongFocus + Space and Enter activation.
+        primary_btn = dialog.color_panel.primary
+        self.assertEqual(primary_btn.focusPolicy(), Qt.FocusPolicy.StrongFocus)
+        clicks = []
+        primary_btn.clicked.connect(lambda: clicks.append(True))
+        primary_btn.setFocus()
+        app.processEvents()
+        with patch.object(dialog.color_panel, "choose"):
+            QTest.keyClick(primary_btn, Qt.Key.Key_Space)
+            QTest.keyClick(primary_btn, Qt.Key.Key_Return)
+        self.assertEqual(len(clicks), 2)
+
+        # PreviewPanel.timer pauses in hideEvent.
+        self.assertTrue(dialog.preview.timer.isActive())
+        dialog.preview.hide()
+        self.assertFalse(dialog.preview.timer.isActive())
+
+        doc.mark_saved()
+        dialog.done(0)
 
 
 if __name__ == "__main__":

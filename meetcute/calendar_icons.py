@@ -13,7 +13,7 @@ from meetcute_core.local_templates import LocalTemplateError, resolve_export_fol
 from .game_import import game_import_settings
 
 
-# LooseSprites/Cursors source rectangles, verified against a local game atlas.
+
 SOURCE_RECTS = {
     "spring": (406, 441, 12, 8),
     "summer": (406, 449, 12, 8),
@@ -21,7 +21,7 @@ SOURCE_RECTS = {
     "winter": (406, 465, 12, 8),
     "gift": (147, 412, 10, 11),
     "heart": (211, 428, 7, 6),
-    "festival": (294, 392, 16, 16),  # Gold star, used as the festival marker.
+    "festival": (294, 392, 16, 16),
 }
 MAX_ATLAS_BYTES = 8 * 1024 * 1024
 MAX_ATLAS_PIXELS = 8 * 1024 * 1024
@@ -31,7 +31,7 @@ def _source_paths(settings):
     """Inspect known layouts of explicitly connected sources, without scanning."""
     paths = []
     try:
-        # The connected game's own Cursors atlas, borrowed and cached by skin.py.
+
         from .skin import current_pieces
         cursors = current_pieces().get("cursors")
         if cursors is not None and cursors.path.is_file():

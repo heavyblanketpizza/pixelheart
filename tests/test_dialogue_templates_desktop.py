@@ -101,7 +101,7 @@ class DialogueTemplateDesktopTests(QtTestCase):
         self.assertEqual(len(dialog.examples), count)
 
     def visit_page_dialog(self, page, action, payload=None):
-        # Exercise the real browser and commit boundary without a nested modal loop.
+
         def interact(dialog):
             self.assertEqual(dialog.project_file, page.project_file)
             dialog.receive_examples(payload if payload is not None else example_payload())
@@ -358,7 +358,7 @@ class DialogueTemplateDesktopTests(QtTestCase):
             open_url.assert_called_once()
             self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), self.root / "dialogue")
             picker.assert_not_called()
-            # Only the shared game connection may read settings; never the export folder.
+
             read_keys = [call.args[0] for call in read_settings.return_value.value.call_args_list]
             self.assertNotIn("localGame/contentPatcherExportFolder", read_keys)
         self.assertEqual(settings.value("localGame/contentPatcherExportFolder"), str(remembered))
@@ -376,28 +376,36 @@ class DialogueTemplateDesktopTests(QtTestCase):
         self.assertIsNone(dialog.worker)
         self.assertFalse((self.root / "dialogue").exists())
 
-    def test_dialogue_folder_is_created_on_save_open_and_project_switch(self):
+    def test_dialogue_folder_is_not_created_eagerly_and_raw_path_stays_in_tooltip(self):
         window = self.keep(MainWindow())
         first = self.root / "first NPC" / "character.json"
         self.assertTrue(window.save_to(first))
-        self.assertTrue((first.parent / "dialogue").is_dir())
+        self.assertFalse((first.parent / "dialogue").exists())
         self.assertEqual(window.dialogue.project_file, first)
-        self.assertIn(str(first.parent / "dialogue"), window.dialogue.project_location.text())
-        (first.parent / "dialogue").rmdir()
+        self.assertNotIn(str(first.parent), window.dialogue.project_location.text())
+        self.assertEqual(window.dialogue.project_location.toolTip(), str(first.parent / "dialogue"))
+        self.assertTrue(window.dialogue.project_location.isHidden())
         reopened = self.keep(MainWindow())
         self.assertTrue(reopened.open_path(first))
-        self.assertTrue((first.parent / "dialogue").is_dir())
+        self.assertFalse((first.parent / "dialogue").exists())
         second = self.root / "second NPC" / "character.json"
         save_project(deepcopy(reopened.document), second)
         self.assertFalse((second.parent / "dialogue").exists())
         self.assertTrue(reopened.open_path(second))
-        self.assertTrue((second.parent / "dialogue").is_dir())
+        self.assertFalse((second.parent / "dialogue").exists())
         self.assertEqual(reopened.dialogue.project_file, second)
-        self.assertIn(str(second.parent / "dialogue"), reopened.dialogue.project_location.text())
-        self.assertNotIn(str(first.parent), reopened.dialogue.project_location.text())
+        self.assertEqual(reopened.dialogue.project_location.toolTip(), str(second.parent / "dialogue"))
+        self.assertNotIn(str(first.parent), reopened.dialogue.project_location.toolTip())
         reopened.load_document(deepcopy(reopened.document))
         self.assertIsNone(reopened.dialogue.project_file)
         self.assertIn("Save", reopened.dialogue.project_location.text())
+
+    def test_template_dialog_uses_themed_box_preview_without_inline_qss(self):
+        dialog = self.dialog([])
+        dialog.receive_examples(example_payload())
+        self.assertEqual(dialog.preview.styleSheet(), "")
+        self.assertEqual(dialog.box_preview.page_count(), 2)
+        self.assertEqual(dialog.box_preview.page, 0)
 
     def test_cancelled_initial_save_does_not_open_template_or_change_dialogue(self):
         window = self.keep(MainWindow())
@@ -484,6 +492,27 @@ class DialogueTemplateDesktopTests(QtTestCase):
         self.assertTrue(reopened.open_path(self.project_file))
         self.assertEqual(reopened.dialogue.dump(), imported)
         self.assertFalse(reopened.dirty)
+
+    def test_export_mode_footer_and_deferred_folder_creation_in_game_mode(self):
+        export_dialog = self.dialog([])
+        self.assertNotIn("From my game", export_dialog.source.text())
+        self.assertIn("Content Patcher export", export_dialog.source.text())
+
+        # When connected to a game, opening the dialog in game mode does NOT create <project>/dialogue/ eagerly.
+        fresh_project = self.root / "connected-npc" / "character.json"
+        fresh_project.parent.mkdir(parents=True, exist_ok=True)
+        fake_root = self.root / "fake-content"
+        fake_root.mkdir(parents=True, exist_ok=True)
+        fake_conn = type("Conn", (), {"content_root": lambda self: fake_root})()
+        with patch("meetcute.dialogue_templates.game_connection", return_value=fake_conn), \
+                patch("meetcute.dialogue_templates.game_villagers", return_value=["Abigail"]):
+            game_dialog = self.keep(DialogueTemplateDialog([], project_file=fresh_project))
+            self.assertTrue(game_dialog.game_mode())
+            self.assertFalse((fresh_project.parent / "dialogue").exists())
+            game_dialog.source_choice.setCurrentIndex(game_dialog.source_choice.findData("export"))
+            self.assertFalse(game_dialog.game_mode())
+            self.assertTrue((fresh_project.parent / "dialogue").is_dir())
+            self.assertNotIn("From my game", game_dialog.source.text())
 
 
 if __name__ == "__main__":

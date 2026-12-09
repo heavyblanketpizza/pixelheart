@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt, QRect, QSize, QPoint, Signal, QTimer, QMimeData, 
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QIcon, QShortcut, QKeySequence, QDrag
 from PySide6.QtWidgets import (
     QDialog, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QSplitter,
-    QTabWidget, QScrollArea, QComboBox, QSpinBox, QCheckBox, QLineEdit,
+    QTabWidget, QScrollArea, QComboBox, QSpinBox, QCheckBox, QLineEdit, QLabel,
     QListWidget, QListWidgetItem, QFileDialog, QTableWidget, QTableWidgetItem,
     QHeaderView, QAbstractItemView, QFrame, QListView,
     QStyledItemDelegate, QStyle, QApplication, QSizePolicy,
@@ -23,8 +23,8 @@ from PySide6.QtWidgets import (
 
 from meetcute_core.interiors import (
     InteriorDraft, import_atlas, render_interior, room_edit_candidate,
-    ensure_doorway, place_doorway, interior_asset_references, spouse_access_issues, validate_spouse_access,
-    normalize_interior,
+    doorway_exit, ensure_doorway, place_doorway, interior_asset_references, spouse_access_issues,
+    validate_spouse_access, normalize_interior,
 )
 from meetcute_core.interior_layout import (
     resize_room_candidate, corridor_candidate, partition_candidate,
@@ -35,7 +35,7 @@ from meetcute_core.interior_architecture import (
 )
 from meetcute_core.interior_architecture_rules import architecture_rule, architecture_rule_issues, validate_architecture_rules
 from meetcute_core.interior_furniture import (
-    import_furniture_library, validate_definition, import_catalog_textures,
+    MAX_TEXTURE_BYTES, import_furniture_library, validate_definition, import_catalog_textures,
     attach_texture, preview_frame,
 )
 from meetcute_core.world import asset_path, _read_asset, _write_new_file
@@ -53,6 +53,56 @@ from .interior_canvas import FURNITURE_MIME, ROOM_MIME, InteriorCanvas
 from .architecture_panel import ArchitecturePanel
 
 
+_MAX_ICON_CACHE = 512
+
+
+def _cache_put(cache, key, value, limit=_MAX_ICON_CACHE):
+    if key in cache:
+        cache.pop(key)
+    elif len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+def _set_tone(widget, tone: str = ""):
+    value = tone or ""
+    if widget.property("tone") != value:
+        widget.setProperty("tone", value)
+        style = widget.style()
+        if style is not None:
+            style.unpolish(widget)
+            style.polish(widget)
+
+
+class _ElidedLabel(QLabel):
+    """Single-line label that elides overflow with ElideRight and mirrors full text to tooltip."""
+
+    def __init__(self, text="", name=None):
+        super().__init__(text)
+        if name:
+            self.setObjectName(name)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setToolTip(text)
+
+    def setText(self, text):
+        full = str(text or "")
+        super().setText(full)
+        self.setToolTip(full)
+
+    def elided_text(self):
+        return self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, max(1, self.contentsRect().width()))
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        elided = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, max(1, rect.width()))
+        self.style().drawItemText(
+            painter, rect, int(self.alignment()) | Qt.TextFlag.TextSingleLine,
+            self.palette(), self.isEnabled(), elided, self.foregroundRole(),
+        )
+        painter.end()
+
+
 def _number(minimum=0, maximum=255, initial=0):
     field = QSpinBox()
     field.setRange(minimum, maximum)
@@ -64,13 +114,153 @@ def _asset_references(design):
     yield from interior_asset_references(design)
 
 
-# Atlases composed from the game library carry these keys; only the creator's own sheet is painted.
+
 _LIBRARY_ATLAS_KEYS = ("surfaces", "room_frame", "architecture_catalog", "architecture")
 
 
 def custom_tilesheet(design):
     """Whether the room uses a tilesheet the creator chose, rather than game-library art."""
     return bool(design["atlas"].get("asset")) and not any(design.get(key) for key in _LIBRARY_ATLAS_KEYS)
+
+
+def _tint_rgb(rgb, ambient):
+    return tuple(channel * tint // 255 for channel, tint in zip(rgb, ambient))
+
+
+def _warm_untextured_preview(preview, data, *, time_of_day="day", grid=False):
+    """Give untextured room previews warm farmhouse timber & cream plaster framing."""
+    from PIL import Image, ImageChops, ImageDraw
+    from meetcute_core.interiors import doorway_exit, interior_background, map_layers
+    from meetcute_core.interior_layout import partition_cells, shell_floor_cells
+    from meetcute_core.interior_lighting import AMBIENT
+
+    ambient = AMBIENT.get(time_of_day, (255, 255, 255))
+    width, height = data["width"], data["height"]
+    bg_hex = interior_background(data)
+    warm = Image.new("RGBA", preview.size, bg_hex)
+    draw = ImageDraw.Draw(warm)
+
+    floor_a = _tint_rgb((217, 190, 146), ambient)
+    floor_b = _tint_rgb((209, 180, 134), ambient)
+    plank_seam = _tint_rgb((190, 156, 104), ambient)
+    plank_sheen = _tint_rgb((228, 205, 165), ambient)
+    wall_plaster = _tint_rgb((244, 235, 214), ambient)
+    wall_rail = _tint_rgb((226, 209, 177), ambient)
+    wall_crown = _tint_rgb((140, 90, 43), ambient)
+    wall_crown_lip = _tint_rgb((201, 162, 109), ambient)
+    baseboard = _tint_rgb((156, 109, 63), ambient)
+    baseboard_lip = _tint_rgb((115, 73, 34), ambient)
+    outer_frame = _tint_rgb((128, 86, 46), ambient)
+
+    layers = map_layers(data)
+    structural = partition_cells(data)
+    partition_art = {
+        (x, y)
+        for y in range(height)
+        for x in range(width)
+        if layers["Front"][y * width + x]
+        and ((x, y) in structural or (x, y + 1) in structural or (x, y + 2) in structural)
+    }
+    floor = shell_floor_cells(data)
+    if "doorway" in data:
+        exit_cell = doorway_exit(data)
+        if exit_cell is not None:
+            floor.add(exit_cell)
+
+    occupied = set()
+    wall_tiles = set()
+    floor_tiles = set()
+    for layer in ("Back", "Buildings", "Front"):
+        for index, gid in enumerate(layers[layer]):
+            if not gid:
+                continue
+            if layer == "Buildings" and gid == data["atlas"]["tile_count"] + 1:
+                continue
+            point = (index % width, index // width)
+            occupied.add(point)
+            is_floor = point in floor and not (layer == "Front" and point in partition_art)
+            if is_floor:
+                floor_tiles.add(point)
+            else:
+                wall_tiles.add(point)
+
+    for tx, ty in floor_tiles:
+        x, y = tx * 16, ty * 16
+        draw.rectangle((x, y, x + 15, y + 7), fill=floor_a if (tx + ty) % 2 == 0 else floor_b)
+        draw.rectangle((x, y + 8, x + 15, y + 15), fill=floor_b if (tx + ty) % 2 == 0 else floor_a)
+        draw.line((x, y + 7, x + 15, y + 7), fill=plank_seam)
+        draw.line((x, y + 15, x + 15, y + 15), fill=plank_seam)
+        draw.line((x, y, x + 15, y), fill=plank_sheen)
+        draw.line((x, y + 8, x + 15, y + 8), fill=plank_sheen)
+        join_top = x + (7 if ty % 2 == 0 else 15)
+        join_bot = x + (15 if ty % 2 == 0 else 7)
+        draw.line((join_top, y, join_top, y + 7), fill=plank_seam)
+        draw.line((join_bot, y + 8, join_bot, y + 15), fill=plank_seam)
+
+    for tx, ty in wall_tiles:
+        x, y = tx * 16, ty * 16
+        draw.rectangle((x, y, x + 15, y + 15), fill=wall_plaster)
+        if (tx, ty - 1) not in wall_tiles and (tx, ty - 1) not in floor_tiles:
+            draw.rectangle((x, y, x + 15, y + 2), fill=wall_crown)
+            draw.line((x, y + 3, x + 15, y + 3), fill=wall_crown_lip)
+        if (tx, ty + 1) in floor_tiles:
+            draw.line((x, y + 11, x + 15, y + 11), fill=wall_rail)
+            draw.rectangle((x, y + 12, x + 15, y + 14), fill=baseboard)
+            draw.line((x, y + 15, x + 15, y + 15), fill=baseboard_lip)
+        elif (tx, ty - 1) in wall_tiles and (tx, ty + 1) in wall_tiles:
+            draw.line((x, y + 12, x + 15, y + 12), fill=wall_rail)
+
+    max_x, max_y = warm.width - 1, warm.height - 1
+    is_spouse = data["kind"] == "spouse"
+    for tx, ty in occupied:
+        x0, y0, x1, y1 = tx * 16, ty * 16, tx * 16 + 15, ty * 16 + 15
+        if (tx, ty - 1) not in occupied and y0 > 0:
+            draw.line((x0, y0 - 1, x1, y0 - 1), fill=outer_frame)
+        if (tx, ty + 1) not in occupied and y1 < max_y:
+            draw.line((x0, y1 + 1, x1, y1 + 1), fill=outer_frame)
+        if (tx - 1, ty) not in occupied and x0 > 0 and not (is_spouse and tx == 0):
+            draw.line((x0 - 1, y0, x0 - 1, y1), fill=outer_frame)
+        if (tx + 1, ty) not in occupied and x1 < max_x:
+            draw.line((x1 + 1, y0, x1 + 1, y1), fill=outer_frame)
+
+    if data.get("furniture"):
+        raw_rgb = preview.convert("RGB")
+        bg_rgb = tuple(int(bg_hex[i:i + 2], 16) for i in (1, 3, 5))
+        base_colors = {
+            bg_rgb,
+            _tint_rgb((178, 173, 150), ambient),
+            _tint_rgb((168, 162, 139), ambient),
+            _tint_rgb((210, 205, 187), ambient),
+            _tint_rgb((143, 146, 127), ambient),
+        }
+        keep_mask = Image.new("L", preview.size, 255)
+        for color in base_colors:
+            solid = Image.new("RGB", preview.size, color)
+            diff = ImageChops.difference(raw_rgb, solid).convert("L")
+            not_equal = diff.point(lambda p: 255 if p > 2 else 0)
+            next_mask = ImageChops.darker(keep_mask, not_equal)
+            keep_mask.close()
+            keep_mask = next_mask
+            solid.close()
+            diff.close()
+            not_equal.close()
+        raw_rgb.close()
+        warm.paste(preview, (0, 0), keep_mask)
+        keep_mask.close()
+
+    if grid:
+        grid_overlay = Image.new("RGBA", warm.size, (0, 0, 0, 0))
+        grid_draw = ImageDraw.Draw(grid_overlay)
+        for x in range(0, width * 16, 16):
+            grid_draw.line((x, 0, x, height * 16), fill=(49, 31, 19, 64))
+        for y in range(0, height * 16, 16):
+            grid_draw.line((0, y, width * 16, y), fill=(49, 31, 19, 64))
+        combined = Image.alpha_composite(warm, grid_overlay)
+        grid_overlay.close()
+        warm.close()
+        warm = combined
+
+    return warm
 
 
 class CatalogueTile(QStyledItemDelegate):
@@ -116,8 +306,8 @@ class FurnitureCatalogue(QListWidget):
         super().mousePressEvent(event)
 
     def pick_up(self, item):
-        # A native drag can finish with a catalogue click notification. Only
-        # a fresh mouse press may pick up another copy after that gesture.
+
+
         if not self._drag_started:
             self.editor.begin_catalog_placement(item)
 
@@ -130,8 +320,8 @@ class FurnitureCatalogue(QListWidget):
         if not definition or not definition.get("footprint"):
             return
         self._drag_started = True
-        # Capture everything before exec: committing a drop may rebuild the
-        # catalogue (Recently used), invalidating the QListWidgetItem.
+
+
         pixmap = item.icon().pixmap(QSize(48, 48))
         mime = QMimeData()
         mime.setData(FURNITURE_MIME, identity.encode("utf-8"))
@@ -164,7 +354,8 @@ class RoomPreset(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.setPen(QPen(QColor(COLORS["rule_strong"]), 2, Qt.PenStyle.DashLine))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor(COLORS["rule_strong"]), 1.5, Qt.PenStyle.DashLine))
         painter.setBrush(QColor(COLORS["highlight"]))
         painter.drawRoundedRect(self.rect().adjusted(2, 2, -2, -2), 5, 5)
         width, height = self.editor.room_size.currentData()
@@ -172,11 +363,21 @@ class RoomPreset(QWidget):
         total_height = height + (4 if raised else 0)
         cell = min(7, 64 // max(width, total_height))
         room = QRect(20, (self.height() - total_height * cell) // 2, width * cell, height * cell)
-        painter.setBrush(QColor(COLORS["rule"]))
-        painter.setPen(QPen(QColor(COLORS["muted"]), 2))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setBrush(QColor(COLORS["paper"]))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRect(room)
+        painter.setPen(QPen(QColor(COLORS["table_grid"]), 1))
+        for col in range(1, width):
+            painter.drawLine(room.left() + col * cell, room.top(), room.left() + col * cell, room.bottom())
+        for row in range(1, height):
+            painter.drawLine(room.left(), room.top() + row * cell, room.right(), room.top() + row * cell)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(COLORS["cedar_dark"]), 1.5))
         painter.drawRect(room)
         if raised:
             steps = QRect(room.center().x() - cell, room.bottom() + 1, 2 * cell, 4 * cell)
+            painter.setBrush(QColor(COLORS["selected"]))
             painter.drawRect(steps)
             for row in (1, 2, 3):
                 painter.drawLine(steps.left(), steps.top() + row * cell, steps.right(), steps.top() + row * cell)
@@ -227,12 +428,25 @@ class InteriorPalette(QWidget):
         self.columns = 0
         self.tile_count = 0
         self.selection = 0
+        self._loaded_key = None
         self.setAccessibleName("Interior tilesheet; click a tile to apply it")
 
     def load(self, atlas, root):
-        self.columns = atlas.get("columns", 0)
-        self.tile_count = atlas.get("tile_count", 0)
-        self.pixmap = QPixmap(str(asset_path(atlas["asset"], root))) if atlas.get("asset") else QPixmap()
+        asset = atlas.get("asset") or ""
+        columns = atlas.get("columns", 0)
+        tile_count = atlas.get("tile_count", 0)
+        path = asset_path(asset, root) if asset else None
+        stat_key = None
+        if path is not None and path.is_file():
+            info = path.stat()
+            stat_key = (info.st_mtime_ns, info.st_size)
+        key = (asset, columns, tile_count, str(root), stat_key)
+        if key == self._loaded_key:
+            return
+        self._loaded_key = key
+        self.columns = columns
+        self.tile_count = tile_count
+        self.pixmap = QPixmap(str(path)) if path is not None and stat_key is not None else QPixmap()
         size = self.pixmap.size() * 2 if not self.pixmap.isNull() else QSize(240, 100)
         self.setFixedSize(size)
         self.update()
@@ -241,6 +455,9 @@ class InteriorPalette(QWidget):
         painter = QPainter(self)
         painter.fillRect(event.rect(), QColor(COLORS["highlight"]))
         if self.pixmap.isNull():
+            painter.setPen(QPen(QColor(COLORS["rule_strong"]), 1, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(self.rect().adjusted(4, 4, -5, -5), 4, 4)
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "Choose a tilesheet PNG")
         else:
@@ -271,7 +488,7 @@ class FurnitureDetails(QDialog):
         self.result_definition = None
         self.texture_source = None
         self.setWindowTitle("Furniture details — MEETC#TE")
-        self.resize(620, 820)
+        self.resize(620, 680)
         root = QVBoxLayout(self)
         root.addWidget(label("Describe an existing game or mod furniture item.", "sectionTitle", True))
         root.addWidget(label("The item ID must exist in the installed game. Preview frames describe its appearance; they do not create new furniture behavior.", "muted", True))
@@ -297,7 +514,7 @@ class FurnitureDetails(QDialog):
         self.rotation_bounds = QTableWidget(0, 3)
         self.rotation_bounds.setHorizontalHeaderLabels(["Rotation", "Width (tiles)", "Height (tiles)"])
         self.rotation_bounds.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self.rotation_bounds.setMaximumHeight(135)
+        self.rotation_bounds.setMaximumHeight(115)
         self.rotation_bounds.setAccessibleName("Furniture footprint for each rotation")
         self.rotations.currentIndexChanged.connect(self.update_rotation_bounds)
         self.update_rotation_bounds()
@@ -322,6 +539,7 @@ class FurnitureDetails(QDialog):
         row.addStretch()
         root.addLayout(row)
         self.error = label("", "notice", True)
+        _set_tone(self.error, "error")
         self.error.hide()
         root.addWidget(self.error)
         row = QHBoxLayout()
@@ -406,8 +624,8 @@ class InteriorEditor(QDialog):
         self.selected_architecture = ""
         self.selected_architecture_piece = ""
         self.draft = InteriorDraft(deepcopy(design), kind=kind)
-        # Upgrade only this staged draft. Cancel leaves saved arrival positions
-        # and the source project untouched.
+
+
         if not restore_draft or design is None:
             self.draft.data = ensure_doorway(self.draft.data)
         self._temporary = tempfile.TemporaryDirectory(prefix="meetcute-interior-")
@@ -438,17 +656,33 @@ class InteriorEditor(QDialog):
         self._fit_timer.setSingleShot(True)
         self._fit_timer.timeout.connect(self._fit_visible_room)
         self._catalog_signature = None
+        self._catalog_revision = 0
         self._surface_signature = None
+        self._catalog_icon_cache = {}
+        self._surface_icon_cache = {}
+        self._interactive_search = False
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(120)
+        self._search_timer.timeout.connect(self.refresh_catalog)
         self.favorites = set(self.settings.value("interiors/favorites", [], type=list))
         self.recent = []
         spouse = self.draft.data["kind"] == "spouse"
         self.setWindowTitle("Decorate their spouse room — MEETC#TE" if spouse else "Decorate their home — MEETC#TE")
         self.resize(1320, 880)
-        self.setMinimumSize(*(680, 480) if embedded else (1000, 700))
+        self.setMinimumSize(*(680, 0) if embedded else (1000, 700))
+        self.setStyleSheet(
+            f"QPushButton[toolButton='true']:checked {{ border-image: none; background: {COLORS['gold_soft']}; "
+            f"border: 1.5px solid {COLORS['cedar_dark']}; border-radius: 4px; color: {COLORS['text']}; "
+            f"font-weight: 600; padding: 6px 15px; }}"
+        )
         root = QVBoxLayout(self)
-        root.setContentsMargins(*(0, 0, 0, 0) if embedded else (20, 18, 20, 14))
+        root.setContentsMargins(*(0, 0, 0, 0) if embedded else (18, 14, 18, 12))
+        root.setSpacing(4 if embedded else 6)
         heading = QHBoxLayout()
+        heading.setSpacing(8)
         titles = QVBoxLayout()
+        titles.setSpacing(2)
         title = (resident_name + "’s " if resident_name else "Their ") + ("spouse room" if spouse else "home")
         if not embedded:
             titles.addWidget(label(title, "profileName"))
@@ -461,8 +695,8 @@ class InteriorEditor(QDialog):
         heading.addWidget(self.change_library_button)
         root.addLayout(heading)
 
-        # The hidden tool model also preserves the editor's programmatic contract.
-        # People choose visible actions; no technical tool dropdown is required.
+
+
         self.tool = QComboBox(self)
         for title, value in (("Move furniture", "select"), ("Place furniture", "place"),
                              ("Move rooms", "room-select"), ("Draw a room", "room"),
@@ -474,35 +708,63 @@ class InteriorEditor(QDialog):
         self.tool.addItem("Choose standing spot" if spouse else "Move doorway", "spouse_stand" if spouse else "entry")
         self.tool.hide()
         self.tool.currentIndexChanged.connect(self.change_tool)
-        toolbar = QHBoxLayout()
+        toolbar_rows = QVBoxLayout()
+        toolbar_rows.setContentsMargins(0, 0, 0, 0)
+        toolbar_rows.setSpacing(2 if embedded else 4)
+        toolbar_top = QHBoxLayout()
+        toolbar_top.setSpacing(6)
         self.move_tool = button("Move furniture", self.cancel_tool)
+        self.move_tool.setCheckable(True)
+        self.move_tool.setProperty("toolButton", True)
         self.move_tool.setToolTip("Click an item to select it. Drag to move it.")
-        toolbar.addWidget(self.move_tool)
+        toolbar_top.addWidget(self.move_tool)
         self.undo_button = button("Undo", self.undo)
         self.redo_button = button("Redo", self.redo)
-        toolbar.addWidget(self.undo_button)
-        toolbar.addWidget(self.redo_button)
+        toolbar_top.addWidget(self.undo_button)
+        toolbar_top.addWidget(self.redo_button)
         self.undo_button.setVisible(not project_history)
         self.redo_button.setVisible(not project_history)
-        toolbar.addStretch()
+        toolbar_top.addStretch()
+        toolbar_top.addWidget(button("Fit room", self.fit_room))
+        self.grid = QCheckBox("Grid")
+        self.grid.setChecked(False)
+        self.grid.toggled.connect(lambda *_: self.render())
+        toolbar_top.addWidget(self.grid)
+        toolbar_rows.addLayout(toolbar_top)
+
+        toolbar_bottom = QHBoxLayout()
+        toolbar_bottom.setSpacing(6)
+        toolbar_bottom.addWidget(label("Time", "hint"))
+        self.preview_time = QComboBox()
+        for title, value in (("Day", "day"), ("Evening", "evening"), ("Night", "night")):
+            self.preview_time.addItem(title, value)
+        self.preview_time.setAccessibleName("Preview time of day")
+        self.preview_time.setToolTip("Preview the room at a different time of day")
+        self.preview_time.currentIndexChanged.connect(lambda *_: self.render())
+        toolbar_bottom.addWidget(self.preview_time)
+        toolbar_bottom.addWidget(label("Lights", "hint"))
+        self.preview_lights = QComboBox()
+        for title, value in (("Auto", "auto"), ("On", "on"), ("Off", "off")):
+            self.preview_lights.addItem(title, value)
+        self.preview_lights.setAccessibleName("Preview lights")
+        self.preview_lights.setToolTip("Auto turns lights on in the evening and at night")
+        self.preview_lights.currentIndexChanged.connect(lambda *_: self.render())
+        toolbar_bottom.addWidget(self.preview_lights)
         self.play = button("Animate", lambda: None)
         self.play.setCheckable(True)
         self.play.toggled.connect(self.toggle_playback)
         self.play.setToolTip("Preview animated decorations")
-        toolbar.addWidget(self.play)
+        toolbar_bottom.addWidget(self.play)
         self.zoom = QComboBox()
         for scale in (1, 2, 3, 4):
             self.zoom.addItem(f"{scale * 100}%", scale)
         self.zoom.setCurrentIndex(2)
         self.zoom.setAccessibleName("Room zoom")
         self.zoom.currentIndexChanged.connect(self.change_zoom)
-        toolbar.addWidget(self.zoom)
-        toolbar.addWidget(button("Fit room", self.fit_room))
-        self.grid = QCheckBox("Grid")
-        self.grid.setChecked(False)
-        self.grid.toggled.connect(lambda *_: self.render())
-        toolbar.addWidget(self.grid)
-        root.addLayout(toolbar)
+        toolbar_bottom.addWidget(self.zoom)
+        toolbar_bottom.addStretch()
+        toolbar_rows.addLayout(toolbar_bottom)
+        root.addLayout(toolbar_rows)
 
         self.advanced = QDialog(self)
         self.advanced.setProperty("projectHistoryLive", project_history)
@@ -517,9 +779,8 @@ class InteriorEditor(QDialog):
 
         split = QSplitter(Qt.Orientation.Horizontal)
         self.tabs = QTabWidget()
-        self.tabs.setMinimumWidth(346)
+        self.tabs.setMinimumWidth(324)
         self.tabs.setMaximumWidth(380)
-        self.tabs.tabBar().setStyleSheet("QTabBar::tab { padding: 12px 8px; min-width: 0px; }")
         self._build_furniture()
         self._build_surfaces()
         self._build_rooms()
@@ -528,27 +789,8 @@ class InteriorEditor(QDialog):
         split.addWidget(self.tabs)
         right = QWidget()
         right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(12, 0, 0, 0)
-        preview_controls = QHBoxLayout()
-        preview_controls.addWidget(label("Time", "hint"))
-        self.preview_time = QComboBox()
-        for title, value in (("Day", "day"), ("Evening", "evening"), ("Night", "night")):
-            self.preview_time.addItem(title, value)
-        self.preview_time.setAccessibleName("Preview time of day")
-        self.preview_time.setToolTip("Preview the room at a different time of day")
-        preview_controls.addWidget(self.preview_time)
-        preview_controls.addSpacing(12)
-        preview_controls.addWidget(label("Lights", "hint"))
-        self.preview_lights = QComboBox()
-        for title, value in (("Auto", "auto"), ("On", "on"), ("Off", "off")):
-            self.preview_lights.addItem(title, value)
-        self.preview_lights.setAccessibleName("Preview lights")
-        self.preview_lights.setToolTip("Auto turns lights on in the evening and at night")
-        preview_controls.addWidget(self.preview_lights)
-        preview_controls.addStretch()
-        self.preview_time.currentIndexChanged.connect(lambda *_: self.render())
-        self.preview_lights.currentIndexChanged.connect(lambda *_: self.render())
-        right_layout.addLayout(preview_controls)
+        right_layout.setContentsMargins(10, 0, 0, 0)
+        right_layout.setSpacing(4 if embedded else 6)
         self.farmhouse_caption = label("", "hint", True)
         self.farmhouse_caption.setVisible(spouse)
         right_layout.addWidget(self.farmhouse_caption)
@@ -590,7 +832,10 @@ class InteriorEditor(QDialog):
         self.canvas.preview_changed.connect(self.preview_feedback)
         self.canvas_scroll = QScrollArea()
         self.canvas_scroll.setObjectName("interiorStage")
-        self.canvas_scroll.setStyleSheet(f"QScrollArea#interiorStage {{ background: #292d30; border: 2px solid {COLORS['rule_strong']}; border-radius: 4px; }} QScrollArea#interiorStage > QWidget > QWidget {{ background: #292d30; }}")
+        self.canvas_scroll.setStyleSheet(
+            f"QScrollArea#interiorStage {{ background: {COLORS['stage_dark']}; border: 1px solid {COLORS['canvas_frame']}; border-radius: 5px; }} "
+            f"QScrollArea#interiorStage > QWidget > QWidget {{ background: {COLORS['stage_dark']}; }}"
+        )
         self.canvas_stage = QWidget()
         self.canvas.setParent(self.canvas_stage)
         self.canvas_scroll.setWidget(self.canvas_stage)
@@ -601,31 +846,35 @@ class InteriorEditor(QDialog):
         right_layout.addWidget(self.coordinates)
         self.selection_bar = QFrame()
         self.selection_bar.setObjectName("card")
-        # The hint sits above the actions so both stay readable in narrow windows.
+        self.selection_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         stacked = QVBoxLayout(self.selection_bar)
-        stacked.setContentsMargins(6, 4, 6, 4)
-        stacked.setSpacing(6)
-        self.selection_label = label("Nothing selected", "hint", True)
-        stacked.addWidget(self.selection_label)
-        selected = QHBoxLayout()
-        selected.setSpacing(6)
-        stacked.addLayout(selected)
+        stacked.setContentsMargins(4, 3, 4, 3)
+        stacked.setSpacing(3)
+        self.selection_label = _ElidedLabel("Nothing selected", "hint")
+        self.selection_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.rotate_button = button("Rotate ↻", self.rotate_active)
         self.duplicate_button = button("Duplicate", self.duplicate_selected)
         self.remove_button = button("Put away", self.put_away)
         self.paint_button = button("Paint…", self.paint_selected)
         self.paint_button.setAccessibleName("Paint this piece")
         self.original_button = button("Use original", self.use_original, "quiet")
+        self._selection_top_row = QWidget()
+        top_row = QHBoxLayout(self._selection_top_row)
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(4)
+        top_row.addWidget(self.selection_label, 1)
+        top_row.addWidget(self.paint_button)
+        top_row.addWidget(self.original_button)
+        stacked.addWidget(self._selection_top_row)
+        self._selection_action_row = QWidget()
+        selected = QHBoxLayout(self._selection_action_row)
+        selected.setContentsMargins(0, 0, 0, 0)
+        selected.setSpacing(4)
         for widget in (self.rotate_button, self.duplicate_button, self.remove_button):
             selected.addWidget(widget)
         selected.addStretch()
-        # Painting sits on its own row so every label fits the narrowest window.
-        painting = QHBoxLayout()
-        painting.setSpacing(6)
-        painting.addWidget(self.paint_button)
-        painting.addWidget(self.original_button)
-        painting.addStretch()
-        stacked.addLayout(painting)
+        stacked.addWidget(self._selection_action_row)
+        self._sync_selection_bar_heights()
         right_layout.addWidget(self.selection_bar)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
@@ -637,9 +886,13 @@ class InteriorEditor(QDialog):
         self.access_notice.hide()
         root.addWidget(self.access_notice)
         bottom = QHBoxLayout()
-        bottom.addWidget(button("Advanced…", self.advanced.exec, "quiet"))
-        self.design_summary = label("", "hint")
-        bottom.addWidget(self.design_summary, 1)
+        bottom.setSpacing(8)
+        self.advanced_button = button("Advanced…", self.advanced.exec, "crumbJump")
+        self.advanced_button.setToolTip("Custom tilesheets, exact canvas dimensions, and tile animations.")
+        bottom.addWidget(self.advanced_button)
+        self.design_summary = label("", "badge")
+        bottom.addWidget(self.design_summary)
+        bottom.addStretch(1)
         if not embedded:
             bottom.addWidget(button("Cancel", self.reject, "quiet"))
             self.save_button = button("Apply room" if spouse else "Apply home", self.save_design, "primary")
@@ -674,7 +927,7 @@ class InteriorEditor(QDialog):
         escape = QShortcut(QKeySequence("Escape"), self)
         if embedded:
             escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        escape.activated.connect(self.canvas.cancel_interaction)
+        escape.activated.connect(self._handle_escape)
         self.shortcuts.append(escape)
         self.finished.connect(self._finish)
         self.refresh()
@@ -706,6 +959,17 @@ class InteriorEditor(QDialog):
 
     def _build_surfaces(self):
         _, layout = self._tab("Walls && floors")
+        self.surface_welcome = QFrame()
+        self.surface_welcome.setObjectName("card")
+        welcome = QVBoxLayout(self.surface_welcome)
+        welcome.setContentsMargins(14, 14, 14, 14)
+        welcome.setSpacing(8)
+        welcome.addWidget(label("Dress the walls and floors", "sectionTitle", True))
+        welcome.addWidget(label("Connect your game library to browse wallpaper and flooring. Each swatch dresses the whole room.", "muted", True))
+        self.surface_welcome_button = button("Connect game library…", self.connect_library, "primary")
+        welcome.addWidget(self.surface_welcome_button)
+        welcome.addWidget(label("One-time setup. Your artwork stays on this computer.", "hint", True))
+        layout.addWidget(self.surface_welcome)
         self.surface_kind = QComboBox()
         self.surface_kind.addItem("Wallpaper", "wall")
         self.surface_kind.addItem("Flooring", "floor")
@@ -716,11 +980,13 @@ class InteriorEditor(QDialog):
         self.surface_list.currentItemChanged.connect(self.choose_surface)
         self.surface_list.itemClicked.connect(self.choose_surface)
         layout.addWidget(self.surface_list, 1)
-        self.surface_empty = label("Connect your game library to browse wallpaper and flooring. Each swatch dresses the whole room.", "muted", True)
+        self.surface_empty = label("No swatches in this category yet.", "muted", True)
         layout.addWidget(self.surface_empty)
-        layout.addWidget(label("Pick a finish, then click a room to apply it.", "hint", True))
+        self.surface_hint = label("Pick a finish, then click a room to apply it.", "hint", True)
+        layout.addWidget(self.surface_hint)
         self.surface_all = button("Apply to every room", self.apply_surface_all)
         layout.addWidget(self.surface_all)
+        layout.addStretch()
         _, custom = self._tab("Tile art", advanced=True)
         custom.addWidget(label("Use a custom tilesheet instead of the game library.", "muted", True))
         custom.addWidget(button("Choose tilesheet PNG…", self.choose_atlas))
@@ -786,8 +1052,14 @@ class InteriorEditor(QDialog):
         controls.addWidget(self.room_preset)
         self.room_size.currentIndexChanged.connect(lambda *_: self.room_preset.update())
         draw_actions = QHBoxLayout()
-        draw_actions.addWidget(button("Draw a room…", lambda: self.set_tool("room"), "quiet"))
-        draw_actions.addWidget(button("Draw hallway", lambda: self.set_tool("corridor"), "quiet"))
+        self.draw_room_button = button("Draw a room…", lambda: self.set_tool("room"), "quiet")
+        self.draw_room_button.setCheckable(True)
+        self.draw_room_button.setProperty("toolButton", True)
+        self.draw_hallway_button = button("Draw hallway", lambda: self.set_tool("corridor"), "quiet")
+        self.draw_hallway_button.setCheckable(True)
+        self.draw_hallway_button.setProperty("toolButton", True)
+        draw_actions.addWidget(self.draw_room_button)
+        draw_actions.addWidget(self.draw_hallway_button)
         controls.addLayout(draw_actions)
         self.room_optional = QCheckBox("Optional expansion")
         self.room_optional.setToolTip("Offer this room as an optional expansion players can enable in game.")
@@ -807,7 +1079,10 @@ class InteriorEditor(QDialog):
         self.wall_type.setToolTip("Room walls use the game's closed-wall cutaway. Slim dividers occupy one tile.")
         self.wall_type.currentIndexChanged.connect(self.change_wall_type)
         walls.addWidget(self.wall_type)
-        walls.addWidget(button("Draw wall", lambda: self.set_tool("partition")))
+        self.draw_wall_button = button("Draw wall", lambda: self.set_tool("partition"))
+        self.draw_wall_button.setCheckable(True)
+        self.draw_wall_button.setProperty("toolButton", True)
+        walls.addWidget(self.draw_wall_button)
         self.partition_list = QListWidget()
         self.partition_list.setAccessibleName("Interior walls")
         self.partition_list.setMaximumHeight(160)
@@ -824,6 +1099,8 @@ class InteriorEditor(QDialog):
         opening_row.addWidget(self.opening_width, 1)
         walls.addLayout(opening_row)
         self.opening_button = button("Place opening", self.start_opening)
+        self.opening_button.setCheckable(True)
+        self.opening_button.setProperty("toolButton", True)
         walls.addWidget(self.opening_button)
         self.remove_wall_button = button("Remove selected wall", self.remove_partition, "quiet")
         walls.addWidget(self.remove_wall_button)
@@ -842,6 +1119,8 @@ class InteriorEditor(QDialog):
         self.layout_help = label("Drag the heart to move their standing spot. Keep a clear path from the bedroom opening on the left. The surrounding farmhouse is preview only." if spouse else "Drag rooms to move. Drag selected edges to resize.", "hint", True)
         layout.addWidget(self.layout_help)
         self.entrance_button = button("Choose their standing spot" if spouse else "Move the doorway", lambda: self.set_tool("spouse_stand" if spouse else "entry"))
+        self.entrance_button.setCheckable(True)
+        self.entrance_button.setProperty("toolButton", True)
         layout.insertWidget(1, self.entrance_button)
         layout.addStretch()
         _, precise = self._tab("Dimensions", advanced=True)
@@ -888,7 +1167,7 @@ class InteriorEditor(QDialog):
         widget.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         widget.setAccessibleName(name)
-        # Styled with the rest of the app in skin.py.
+
         widget.setObjectName("catalogueGallery")
 
     def _build_furniture(self):
@@ -896,18 +1175,27 @@ class InteriorEditor(QDialog):
         self.library_welcome = QFrame()
         self.library_welcome.setObjectName("card")
         welcome = QVBoxLayout(self.library_welcome)
+        welcome.setContentsMargins(14, 14, 14, 14)
+        welcome.setSpacing(8)
         welcome.addWidget(label("Bring your game into the room", "sectionTitle", True))
         welcome.addWidget(label("Browse the furniture, wallpaper and floors from your own Stardew Valley and installed mods.", "muted", True))
         self.library_welcome_button = button("Connect game library…", self.connect_library, "primary")
         welcome.addWidget(self.library_welcome_button)
         welcome.addWidget(label("One-time setup. Your artwork stays on this computer.", "hint", True))
         layout.addWidget(self.library_welcome)
-        self.plan_first = button("Shape the room first →", lambda: self.tabs.setCurrentIndex(2), "quiet")
-        layout.addWidget(self.plan_first)
+        self.plan_first = button("Shape the room first →", lambda: self.tabs.setCurrentIndex(2), "crumbJump")
+        self.plan_first.setToolTip("Open the Rooms tab to resize, add rooms, or draw interior walls before decorating.")
+        layout.addWidget(self.plan_first, 0, Qt.AlignmentFlag.AlignLeft)
+        self.furnish_welcome_spacer = QWidget()
+        self.furnish_welcome_spacer.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        layout.addWidget(self.furnish_welcome_spacer, 1)
         self.search = QLineEdit()
         self.search.setPlaceholderText("Find a chair, rug, lamp…")
         self.search.setAccessibleName("Search furniture")
-        self.search.textChanged.connect(self.refresh_catalog)
+        self.search.installEventFilter(self)
+        self.search.textChanged.connect(self._on_search_changed)
+        self.search.returnPressed.connect(self._flush_search)
+        self.search.editingFinished.connect(self._flush_search)
         layout.addWidget(self.search)
         self.category = QComboBox()
         for name, value in (("All furniture", "all"), ("♥ Favorites", "favorites"), ("Recently used", "recent"),
@@ -965,7 +1253,7 @@ class InteriorEditor(QDialog):
         layout.addLayout(form)
         layout.addWidget(button("Apply tile animation", self.apply_animation))
         layout.addWidget(button("Remove selected animation", self.remove_animation, "quiet"))
-        layout.addWidget(label("Use Play animation above to preview. Furniture preview frames are configured in that item's details; its installed mod supplies the in-game animation.", "hint", True))
+        layout.addWidget(label("Use Animate above to preview. Furniture preview frames are configured in that item's details; its installed mod supplies the in-game animation.", "hint", True))
         layout.addStretch()
 
     def set_tool(self, value):
@@ -1013,9 +1301,67 @@ class InteriorEditor(QDialog):
             self.remove_button.setText("Remove" if architecture else "Put away")
             self.canvas.update()
 
+    def set_resident_sprite(self, path=None):
+        if hasattr(self, "canvas"):
+            self.canvas.set_resident_sprite(path)
+
+    def _sync_tool_buttons(self):
+        if not hasattr(self, "move_tool"):
+            return
+        tool = self.tool.currentData()
+        for widget, active in (
+            (self.move_tool, tool in ("select", "room-select", "wall-select", "architecture-select")),
+            (self.draw_room_button, tool == "room"),
+            (self.draw_hallway_button, tool == "corridor"),
+            (self.draw_wall_button, tool == "partition"),
+            (self.opening_button, tool == "opening"),
+            (self.entrance_button, tool in ("entry", "spouse_stand")),
+        ):
+            widget.blockSignals(True)
+            widget.setChecked(active)
+            widget.blockSignals(False)
+
+    def _is_idle_for_escape(self):
+        canvas = self.canvas
+        if any((
+            canvas._placement is not None,
+            canvas.drag is not None,
+            canvas.catalogue_drag is not None,
+            canvas._pending_move is not None,
+            canvas._architecture_placement is not None,
+            canvas._architecture_drag is not None,
+            canvas._pending_architecture_place is not None,
+            canvas._pending_architecture_move is not None,
+            canvas._room_start is not None,
+            canvas._room_drag is not None,
+            canvas._room_resize is not None,
+            canvas._structure_start is not None,
+            canvas._doorway_drag is not None,
+            canvas._spouse_stand_drag is not None,
+            canvas._room_preview is not None,
+            canvas._doorway_preview is not None,
+            canvas._spouse_stand_preview is not None,
+            self.tool.currentData() not in ("select", "room-select", "wall-select", "architecture-select"),
+            bool(self.selected_furniture),
+            bool(self.selected_architecture),
+            bool(self.selected_partition),
+        )):
+            return False
+        focus = self.focusWidget()
+        if focus in (self.search, self.architecture_panel.search) and focus.text():
+            return False
+        return True
+
+    def _handle_escape(self):
+        if not self.embedded and self._is_idle_for_escape():
+            self.reject()
+            return
+        self.canvas.cancel_interaction()
+
     def show_library_button(self):
-        # Furnish's welcome card offers the first connection; the heading only repeats it on other tabs.
-        self.library_button.setVisible(bool(self.draft.data["catalog"]) or self.tabs.currentIndex() != 0)
+        on_furnish_welcome = self.tabs.currentIndex() == 0 and not self.draft.data["catalog"]
+        on_surface_welcome = self.tabs.currentIndex() == 1 and not self.draft.data.get("surfaces")
+        self.library_button.setVisible(not (on_furnish_welcome or on_surface_welcome))
 
     def change_mode(self, index):
         self.show_library_button()
@@ -1049,60 +1395,157 @@ class InteriorEditor(QDialog):
             or tool in ("architecture-select", "architecture-place"))
         self.schedule_fit()
 
+    def _visible_room_bounds(self):
+        if self.draft.data["kind"] == "spouse":
+            width, height = self.canvas.view_size
+            return 0, 0, width, height
+        rooms = [r for r in self.draft.data["rooms"] if r["enabled"]]
+        left = min(r["x"] for r in rooms)
+        top = min(r["y"] - 3 for r in rooms)
+        right = max(r["x"] + r["width"] for r in rooms)
+        bottom = max(r["y"] + r["height"] for r in rooms)
+        exit_cell = doorway_exit(self.draft.data)
+        if exit_cell is not None:
+            left = min(left, exit_cell[0])
+            right = max(right, exit_cell[0] + 1)
+            bottom = max(bottom, exit_cell[1] + 1)
+        if self.draft.data.get("room_frame"):
+            canvas_w, canvas_h = self.canvas.view_size
+            left = max(0, left - 1)
+            top = max(0, top - 1)
+            right = min(canvas_w, right + 1)
+            if exit_cell is not None:
+                left = max(0, min(left, exit_cell[0] - 1))
+                right = min(canvas_w, max(right, exit_cell[0] + 2))
+            bottom = min(canvas_h, bottom)
+        return left, top, right, bottom
+
+    def _scroll_available_size(self):
+        contents = self.canvas_scroll.contentsRect().size()
+        if contents.width() > 0 and contents.height() > 0:
+            return contents.width(), contents.height()
+        viewport = self.canvas_scroll.viewport()
+        return max(0, viewport.width()), max(0, viewport.height())
+
     def center_room(self):
         if not hasattr(self, "canvas_scroll"):
             return
-        rooms = [r for r in self.draft.data["rooms"] if r["enabled"]]
-        left, top = min(r["x"] for r in rooms), min(r["y"] - 3 for r in rooms)
-        right = max(r["x"] + r["width"] for r in rooms)
-        bottom = max(r["y"] + r["height"] for r in rooms)
-        if self.draft.data["kind"] == "spouse":
-            left, top = 0, 0
-            right, bottom = self.canvas.view_size
+        left, top, right, bottom = self._visible_room_bounds()
         cell = self.canvas.scale * 16
-        viewport = self.canvas_scroll.viewport()
-        cx, cy = (left + right) * cell / 2, (top + bottom) * cell / 2
-        # Add only the padding needed to center the *room*, including when its
-        # map coordinates are close to an edge. Mouse coordinates stay local.
-        # Round spare half-pixels down: rounding both sides up makes a fitting
-        # stage one pixel too large and repeatedly toggles the scrollbars.
-        px, py = max(0, int(viewport.width()/2 - cx)), max(0, int(viewport.height()/2 - cy))
-        rx = max(0, int(viewport.width()/2 - (self.canvas.width() - cx)))
-        by = max(0, int(viewport.height()/2 - (self.canvas.height() - cy)))
-        self.canvas.move(px, py)
-        self.canvas_stage.setFixedSize(self.canvas.width() + px + rx, self.canvas.height() + py + by)
-        self.canvas_scroll.horizontalScrollBar().setValue(round(px + cx - viewport.width() / 2))
-        self.canvas_scroll.verticalScrollBar().setValue(round(py + cy - viewport.height() / 2))
+        cw, ch = self.canvas.width(), self.canvas.height()
+        rx0, ry0 = left * cell, top * cell
+        rx1, ry1 = right * cell, bottom * cell
+        avail_w, avail_h = self._scroll_available_size()
+
+        spouse = self.draft.data["kind"] == "spouse"
+        border_pad = 0 if (spouse or self.draft.data.get("room_frame")) else 2 * self.canvas.scale
+        tight_x0, tight_x1 = max(0, rx0 - border_pad), min(cw, rx1 + border_pad)
+        tight_y0, tight_y1 = max(0, ry0 - border_pad), min(ch, ry1 + border_pad)
+        tight_w, tight_h = tight_x1 - tight_x0, tight_y1 - tight_y0
+        cx, cy = (tight_x0 + tight_x1) / 2, (tight_y0 + tight_y1) / 2
+
+        hbar = self.canvas_scroll.horizontalScrollBar()
+        vbar = self.canvas_scroll.verticalScrollBar()
+        sb_w = max(0, vbar.sizeHint().width())
+        sb_h = max(0, hbar.sizeHint().height())
+
+        need_h = tight_w > avail_w
+        need_v = tight_h > avail_h
+        if need_v and not need_h and tight_w > avail_w - sb_w:
+            need_h = True
+        if need_h and not need_v and tight_h > avail_h - sb_h:
+            need_v = True
+        vis_w = max(0, avail_w - (sb_w if need_v else 0))
+        vis_h = max(0, avail_h - (sb_h if need_h else 0))
+
+        full_canvas_scroll = not self._auto_fit and self.tabs.currentIndex() == 2 and not spouse
+        scroll_pad = 0 if spouse else (cell if self.tabs.currentIndex() == 2 else cell // 2)
+        if need_h:
+            span_x0 = 0 if full_canvas_scroll else max(0, rx0 - scroll_pad)
+            span_x1 = cw if full_canvas_scroll else min(cw, rx1 + scroll_pad)
+            stage_w = max(vis_w + 1, span_x1 - span_x0)
+            ox = -span_x0
+        else:
+            stage_w = vis_w
+            ox = max(-tight_x0, min(vis_w - tight_x1, int(vis_w / 2 - cx)))
+
+        if need_v:
+            span_y0 = 0 if full_canvas_scroll else max(0, ry0 - scroll_pad)
+            span_y1 = ch if full_canvas_scroll else min(ch, ry1 + scroll_pad)
+            stage_h = max(vis_h + 1, span_y1 - span_y0)
+            oy = -span_y0
+        else:
+            stage_h = vis_h
+            oy = max(-tight_y0, min(vis_h - tight_y1, int(vis_h / 2 - cy)))
+
+        self.canvas.move(ox, oy)
+        self.canvas_stage.setFixedSize(stage_w, stage_h)
+        hbar.setValue(round(ox + cx - vis_w / 2) if need_h else 0)
+        vbar.setValue(round(oy + cy - vis_h / 2) if need_v else 0)
 
     def fit_room(self):
         if not hasattr(self, "canvas_scroll"):
             return
-        rooms = [r for r in self.draft.data["rooms"] if r["enabled"]]
-        width = max(r["x"] + r["width"] for r in rooms) - min(r["x"] for r in rooms) + 1
-        height = max(r["y"] + r["height"] for r in rooms) - min(r["y"] - 3 for r in rooms) + 1
-        if self.draft.data["kind"] == "spouse":
-            width, height = (dimension + 1 for dimension in self.canvas.view_size)
-        viewport = self.canvas_scroll.viewport()
-        scale = max(1, min(4, viewport.width() // (width * 16), viewport.height() // (height * 16)))
+        left, top, right, bottom = self._visible_room_bounds()
+        pad = 0 if self.draft.data.get("room_frame") else 1
+        width = right - left + pad
+        height = bottom - top + pad
+        avail_w, avail_h = self._scroll_available_size()
+        scale = max(1, min(4, avail_w // (width * 16), avail_h // (height * 16)))
         self._auto_fit = True
         self._fitting = True
         self.zoom.setCurrentIndex(self.zoom.findData(scale))
         self._fitting = False
         self.center_room()
 
+    def _sync_selection_bar_heights(self):
+        row_height = max(widget.sizeHint().height() for widget in (
+            self.rotate_button, self.duplicate_button, self.remove_button,
+            self.paint_button, self.original_button,
+        ))
+        self._selection_top_row.setMinimumHeight(row_height)
+        self._selection_action_row.setMinimumHeight(row_height)
+        self.selection_bar.setMinimumHeight(self.selection_bar.sizeHint().height())
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.schedule_fit()
 
+    def hideEvent(self, event):
+        if self.timer.isActive():
+            self._playing_base = self.elapsed_ms
+            self.timer.stop()
+        super().hideEvent(event)
+
     def showEvent(self, event):
         super().showEvent(event)
+        self._sync_selection_bar_heights()
+        if not self._disposed and self.play.isChecked() and not self.timer.isActive():
+            self._playing_base = self.elapsed_ms
+            self._started = time.monotonic()
+            self.timer.start()
         self.schedule_fit()
 
     def eventFilter(self, watched, event):
+        if hasattr(self, "search") and watched is self.search and event.type() == QEvent.Type.KeyPress:
+            self._interactive_search = True
         if (hasattr(self, "canvas_scroll") and watched is self.canvas_scroll.viewport()
                 and event.type() == QEvent.Type.Resize):
             self.schedule_fit()
         return super().eventFilter(watched, event)
+
+    def _on_search_changed(self, *_):
+        if self._interactive_search:
+            self._interactive_search = False
+            self._search_timer.start()
+        else:
+            self._search_timer.stop()
+            self.refresh_catalog()
+
+    def _flush_search(self):
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self.refresh_catalog()
 
     def schedule_fit(self):
         """Wait for the visible viewport after layout changes, preserving manual zoom."""
@@ -1218,9 +1661,14 @@ class InteriorEditor(QDialog):
         layout.addWidget(button("Choose game folder…", choose_folder, "primary"))
         def choose_file():
             path, _ = QFileDialog.getOpenFileName(setup, "Choose a prepared MEETC#TE library", "", "Library (*.json)")
-            if path and self.load_catalog(path):
+            if not path:
+                return
+            if self.load_catalog(path):
                 self.settings.setValue("interiors/libraryFolder", str(Path(path).parent))
                 setup.accept()
+            else:
+                feedback.setText(self.status.text())
+                feedback.show()
         layout.addWidget(button("I already have a library file…", choose_file, "quiet"))
         layout.addWidget(button("Keep planning the room", setup.reject, "quiet"))
         setup.exec()
@@ -1473,6 +1921,8 @@ class InteriorEditor(QDialog):
             self.partition_selection_changed()
 
     def change_opening_width(self, *_):
+        if hasattr(self, "canvas"):
+            self.canvas._room_edit_key = None
         if self._refreshing:
             return
         wall = next((p for p in self.draft.data.get("partitions", []) if p["id"] == self.selected_partition), None)
@@ -1496,6 +1946,8 @@ class InteriorEditor(QDialog):
             self.opening_width.blockSignals(True)
             self.opening_width.setCurrentIndex(self.opening_width.findData(1))
             self.opening_width.blockSignals(False)
+        if hasattr(self, "canvas"):
+            self.canvas._room_edit_key = None
         self.set_tool("opening")
 
     def place_room_drop(self, x, y, width, height):
@@ -1529,10 +1981,18 @@ class InteriorEditor(QDialog):
     def refresh_surfaces(self):
         if not hasattr(self, "surface_list"):
             return
+        all_surfaces = self.draft.data.get("surfaces", [])
+        has_library_surfaces = bool(all_surfaces)
+        self.surface_welcome.setVisible(not has_library_surfaces)
+        for widget in (self.surface_kind, self.surface_list, self.surface_hint, self.surface_all):
+            widget.setVisible(has_library_surfaces)
         kind = self.surface_kind.currentData()
-        surfaces = [d for d in self.draft.data.get("surfaces", []) if d["kind"] == kind]
-        signature = (repr(surfaces), self.draft.data["atlas"].get("asset"), kind)
+        surfaces = [d for d in all_surfaces if d["kind"] == kind]
+        asset = self.draft.data["atlas"].get("asset")
+        columns = self.draft.data["atlas"]["columns"]
+        signature = (repr(surfaces), asset, columns, kind)
         if signature == self._surface_signature:
+            self.surface_empty.setVisible(has_library_surfaces and not surfaces)
             return
         self._surface_signature = signature
         if self.selected_surface not in {s["id"] for s in surfaces}:
@@ -1541,23 +2001,29 @@ class InteriorEditor(QDialog):
                 self.cancel_tool()
         self.surface_list.blockSignals(True)
         self.surface_list.clear()
-        sheet = QPixmap(str(asset_path(self.draft.data["atlas"]["asset"], self.stage_root))) if self.draft.data["atlas"].get("asset") else QPixmap()
-        columns = self.draft.data["atlas"]["columns"]
+        sheet = None
         for surface in surfaces:
-            swatch = QPixmap(surface["width"] * 16, surface["height"] * 16)
-            swatch.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(swatch)
-            if columns and not sheet.isNull():
-                for index, tile in enumerate(surface["tiles"]):
-                    painter.drawPixmap(index % surface["width"] * 16, index // surface["width"] * 16, sheet, tile % columns * 16, tile // columns * 16, 16, 16)
-            painter.end()
-            item = QListWidgetItem(QIcon(swatch.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)), surface["name"])
+            cache_key = (asset, columns, surface["id"], tuple(surface["tiles"]), surface["width"], surface["height"])
+            icon = self._surface_icon_cache.get(cache_key)
+            if icon is None:
+                if sheet is None:
+                    sheet = QPixmap(str(asset_path(asset, self.stage_root))) if asset else QPixmap()
+                swatch = QPixmap(surface["width"] * 16, surface["height"] * 16)
+                swatch.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(swatch)
+                if columns and not sheet.isNull():
+                    for index, tile in enumerate(surface["tiles"]):
+                        painter.drawPixmap(index % surface["width"] * 16, index // surface["width"] * 16, sheet, tile % columns * 16, tile // columns * 16, 16, 16)
+                painter.end()
+                icon = QIcon(swatch.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation))
+                _cache_put(self._surface_icon_cache, cache_key, icon)
+            item = QListWidgetItem(icon, surface["name"])
             item.setData(Qt.ItemDataRole.UserRole, surface["id"])
             self.surface_list.addItem(item)
             if surface["id"] == self.selected_surface:
                 self.surface_list.setCurrentItem(item)
         self.surface_list.blockSignals(False)
-        self.surface_empty.setVisible(not surfaces)
+        self.surface_empty.setVisible(has_library_surfaces and not surfaces)
         self.surface_all.setEnabled(bool(self.selected_surface))
 
     def choose_surface(self, item, previous=None):
@@ -1632,7 +2098,9 @@ class InteriorEditor(QDialog):
             return
         item = next((d for d in self.draft.data["furniture"] if d["id"] == self.selected_furniture), None)
         if item:
-            definition = next(d for d in self.draft.data["catalog"] if d["id"] == item["item_id"])
+            definition = next((d for d in self.draft.data["catalog"] if d["id"] == item["item_id"]), None)
+            if definition is None:
+                return
             self.selected_catalog = item["item_id"]
             self.placement_rotation = item["rotation"]
             self.canvas.set_placement(definition, self.placement_rotation, self.stage_root)
@@ -1641,9 +2109,11 @@ class InteriorEditor(QDialog):
             self.selection_label.setText("Placing a copy of " + definition["name"])
             self.rotate_button.setEnabled(definition["rotations"] > 1)
 
-    def notice(self, message):
-        self.status.setText(str(message))
-        self.status.setVisible(bool(message))
+    def notice(self, message, *, tone="error"):
+        text = str(message)
+        self.status.setText(text)
+        _set_tone(self.status, tone if text else "")
+        self.status.setVisible(bool(text))
 
     def run_change(self, callback, *, remember=True):
         try:
@@ -1665,6 +2135,7 @@ class InteriorEditor(QDialog):
         self._refreshing = True
         access_issues = spouse_access_issues(self.draft.data)
         self.access_notice.setText(access_issues[0]["message"] if access_issues else "")
+        _set_tone(self.access_notice, "error" if access_issues else "")
         self.access_notice.setVisible(bool(access_issues))
         self.farmhouse_caption.setText(
             "Farmhouse surroundings · preview only" if self.draft.data.get("spouse_context")
@@ -1707,6 +2178,7 @@ class InteriorEditor(QDialog):
         self.change_library_button.setVisible(bool(self.draft.data["catalog"] or self.remembered_library()))
         self.library_welcome.setVisible(not self.draft.data["catalog"])
         self.plan_first.setVisible(not self.draft.data["catalog"])
+        self.furnish_welcome_spacer.setVisible(not self.draft.data["catalog"])
         for widget in (self.search, self.category, self.catalog_list, self.catalog_details, self.favorite_button):
             widget.setVisible(bool(self.draft.data["catalog"]))
         room_count = sum(room.get("kind") != "stairway" for room in self.draft.data["rooms"])
@@ -1738,6 +2210,7 @@ class InteriorEditor(QDialog):
         self.canvas.refresh_size()
         self.center_room()
         self._refreshing = False
+        self._sync_tool_buttons()
         self.render()
         self.room_selection_changed()
         self.partition_selection_changed()
@@ -1756,16 +2229,26 @@ class InteriorEditor(QDialog):
     def render(self):
         from meetcute_core.interiors import interior_background
         background = interior_background(self.draft.data)
-        if getattr(self, "_stage_background", None) != background:
-            self._stage_background = background
+        untextured = not self.draft.data["atlas"].get("asset")
+        stage_key = (background, untextured)
+        if getattr(self, "_stage_background", None) != stage_key:
+            self._stage_background = stage_key
+            border = COLORS["cedar_dark"] if untextured else COLORS["canvas_frame"]
             self.canvas_scroll.setStyleSheet(
-                f"QScrollArea#interiorStage {{ background: {background}; border: 2px solid {COLORS['rule_strong']}; border-radius: 4px; }} "
+                f"QScrollArea#interiorStage {{ background: {background}; border: 1px solid {border}; border-radius: 5px; }} "
                 f"QScrollArea#interiorStage > QWidget > QWidget {{ background: {background}; }}")
         try:
             options = self.preview_options()
+            grid_on = self.grid.isChecked()
             preview = render_interior(self.draft.data, self.stage_root, elapsed_ms=self.elapsed_ms,
-                                      grid=self.grid.isChecked(), **options)
-            self.canvas.grid = self.grid.isChecked()
+                                      grid=(grid_on and not untextured), **options)
+            if untextured:
+                polished = _warm_untextured_preview(
+                    preview, self.draft.data, time_of_day=options["time_of_day"], grid=grid_on,
+                )
+                preview.close()
+                preview = polished
+            self.canvas.grid = grid_on
             self.canvas.elapsed_ms = self.elapsed_ms
             self.canvas.time_of_day = options["time_of_day"]
             self.canvas.lights_on = options["lights_on"]
@@ -1798,6 +2281,7 @@ class InteriorEditor(QDialog):
             elif self.canvas.tool == "spouse_stand":
                 self.canvas.selected_room_id = ""
                 self.preview_feedback(True, "")
+            self._sync_tool_buttons()
             self.update_contextual_actions()
 
     def change_zoom(self):
@@ -1828,7 +2312,8 @@ class InteriorEditor(QDialog):
             candidate["animations"] = []
             self.selected_surface = ""
             self.draft.apply(candidate)
-        self.run_change(change)
+            return True
+        return bool(self.run_change(change))
 
     def paint_atlas(self):
         """Paint the custom tilesheet in layers, keeping tile choices, or start a new sheet."""
@@ -1836,7 +2321,7 @@ class InteriorEditor(QDialog):
         root = self.project_file.parent
         editing = bool(atlas.get("asset"))
         if editing and not custom_tilesheet(self.draft.data):
-            self.notice("This tile art comes from your game library. Choose a tilesheet PNG of your own to paint tiles here.")
+            self.notice("This tile art comes from your game library. Choose a tilesheet PNG of your own to paint tiles here.", tone="warning")
             return
         try:
             if editing:
@@ -1852,15 +2337,19 @@ class InteriorEditor(QDialog):
             return
 
         def validate(result):
-            if not editing:
-                return
             with open_png(result) as image:
                 width, height = image.size
+            if width % 16 or height % 16 or width < 16 or height < 16:
+                raise ValueError("Choose a tilesheet with dimensions that are multiples of 16 pixels.")
+            if width > 4096 or height > 4096:
+                raise ValueError("Interior tilesheets must be at most 4096 pixels on each side.")
+            if not editing:
+                return
             candidate = self.draft.snapshot()
             candidate["atlas"] = {**atlas, "columns": width // 16, "tile_count": width * height // 256}
             normalize_interior(candidate)
         dialog = PixelPainterDialog(document, kind="tilesheet", title="Paint your tile art", context="Home · custom tilesheet",
-                                    save_text="Use painted tilesheet", validate=validate, parent=self)
+                                    save_text="Use painted tilesheet", max_bytes=MAX_TEXTURE_BYTES, validate=validate, parent=self)
         if restored:
             dialog.show_message("Your layers from last time are back.")
         try:
@@ -1874,13 +2363,16 @@ class InteriorEditor(QDialog):
                         candidate = self.draft.snapshot()
                         candidate["atlas"] = import_atlas(source, self.stage_root)
                         self.draft.apply(candidate)
-                    self.run_change(change)
+                        return True
+                    applied = self.run_change(change)
                 else:
-                    self.load_atlas(source)
+                    applied = self.load_atlas(source)
+            if not applied:
+                return
             try:
                 save_layers(root, document, dialog.result_png)
             except LayerFileError as exc:
-                self.notice(f"The painted tilesheet is in use, but its layers could not be kept: {exc}")
+                self.notice(f"The painted tilesheet is in use, but its layers could not be kept: {exc}", tone="warning")
         finally:
             dialog.deleteLater()
 
@@ -1947,9 +2439,9 @@ class InteriorEditor(QDialog):
                            "architecture_catalog", "architecture", "animations", "style", "room_styles")
         staged_resources = {}
         def update(candidate, imported):
-            # Most edit snapshots share the same artwork. Reuse PNG staging,
-            # including finish-dependent and kitchen-placement migrations, but
-            # let update_resources validate every complete layout separately.
+
+
+
             cache_key = repr((candidate["kind"], [(key, candidate[key]) for key in resource_fields if key in candidate]))
             if cache_key in staged_resources:
                 cached = staged_resources[cache_key]
@@ -1970,9 +2462,9 @@ class InteriorEditor(QDialog):
                              or definition["preview_asset"] == previous.get("preview_asset"))):
                     preserved["frames"] = previous["frames"]
                 if not definition.get("preview_asset") and previous.get("preview_asset"):
-                    # Native metadata refreshes keep the existing atlas and
-                    # its observed effects. A new atlas must supply its own
-                    # effect rectangles; explicit empty metadata clears them.
+
+
+
                     preserved.update({key: previous[key] for key in ("preview_variants", "preview_lights")
                                       if key not in definition and key in previous})
                 existing[definition["id"]] = {**definition, **preserved}
@@ -2001,6 +2493,7 @@ class InteriorEditor(QDialog):
             imported = import_furniture_library(path, self.stage_root)
             warnings.extend(imported["warnings"])
             self.draft.update_resources(lambda candidate: update(candidate, imported))
+            self._catalog_revision += 1
             succeeded = True
         self.run_change(change, remember=False)
         if succeeded:
@@ -2009,7 +2502,7 @@ class InteriorEditor(QDialog):
             self.settings.setValue("interiors/libraryFolder", str(source.parent))
             self.change_library_button.show()
         if succeeded and warnings:
-            self.notice("Library notes: " + "\n".join(warnings[:3]))
+            self.notice("Library notes: " + "\n".join(warnings[:3]), tone="warning")
         return succeeded
 
     def load_spouse_context(self, path):
@@ -2029,8 +2522,8 @@ class InteriorEditor(QDialog):
             from meetcute_core.interior_surface_design import stage_room_frame, stage_partition_frame
             existing = candidate.get("room_frame", {})
             candidate = stage_room_frame(candidate, frame, self.stage_root)
-            # A remembered library may differ from this design's authored
-            # trim. Complete missing roles without replacing existing art.
+
+
             candidate["room_frame"].update(existing)
             return stage_partition_frame(candidate, self.stage_root)
         def change():
@@ -2052,9 +2545,10 @@ class InteriorEditor(QDialog):
             candidate = self.draft.snapshot()
             candidate["catalog"] = imported["definitions"]
             self.draft.apply(candidate)
+            self._catalog_revision += 1
         self.run_change(change)
         if warnings:
-            self.notice("\n".join(warnings[:4]))
+            self.notice("\n".join(warnings[:4]), tone="warning")
 
     def refresh_catalog(self):
         if not hasattr(self, "catalog_list"):
@@ -2080,7 +2574,7 @@ class InteriorEditor(QDialog):
             self.collection.blockSignals(False)
         self.collection.setVisible(bool(collections))
         selected_collection = self.collection.currentData()
-        signature = (repr(definitions), query, category, selected_collection, tuple(sorted(self.favorites)), tuple(self.recent))
+        signature = (self._catalog_revision, len(definitions), query, category, selected_collection, tuple(sorted(self.favorites)), tuple(self.recent))
         if signature == self._catalog_signature:
             return
         self._catalog_signature = signature
@@ -2099,8 +2593,8 @@ class InteriorEditor(QDialog):
                 continue
             if category == "favorites" and identity not in self.favorites or category == "recent" and identity not in self.recent:
                 continue
-            # Boarded Window is classified as a painting by the game. Keep
-            # its placement behavior while making it discoverable as a window.
+
+
             named_window = definition["kind"] == "painting" and "window" in definition["name"].casefold()
             if category in groups and definition["kind"] not in groups[category] and not (category == "windows" and named_window):
                 continue
@@ -2110,14 +2604,21 @@ class InteriorEditor(QDialog):
             item.setData(Qt.ItemDataRole.UserRole, identity)
             item.setToolTip(self.catalog_description(definition))
             if definition.get("preview_asset"):
-                try:
-                    preview = preview_frame(definition, self.stage_root)
-                    if preview is not None:
-                        pixmap = QPixmap.fromImage(ImageQt(preview))
-                        item.setIcon(QIcon(pixmap.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)))
-                        preview.close()
-                except (ValueError, OSError):
-                    pass
+                icon_key = (identity, definition.get("preview_asset"),
+                            repr(definition.get("frames")), repr(definition.get("preview_variants")))
+                icon = self._catalog_icon_cache.get(icon_key)
+                if icon is None:
+                    try:
+                        preview = preview_frame(definition, self.stage_root)
+                        if preview is not None:
+                            pixmap = QPixmap.fromImage(ImageQt(preview))
+                            icon = QIcon(pixmap.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation))
+                            preview.close()
+                            _cache_put(self._catalog_icon_cache, icon_key, icon)
+                    except (ValueError, OSError):
+                        icon = None
+                if icon is not None:
+                    item.setIcon(icon)
             self.catalog_list.addItem(item)
             if identity == previous:
                 self.catalog_list.setCurrentItem(item)
@@ -2160,7 +2661,7 @@ class InteriorEditor(QDialog):
     def edit_definition(self, checked=False, *, new=False):
         definition = None if new else next((entry for entry in self.draft.data["catalog"] if entry["id"] == self.selected_catalog), None)
         if not new and definition is None:
-            self.notice("Select a furniture item first.")
+            self.notice("Select a furniture item first.", tone="warning")
             return
         dialog = FurnitureDetails(definition, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
@@ -2174,6 +2675,7 @@ class InteriorEditor(QDialog):
                 candidate["catalog"] = [item for item in candidate["catalog"] if item["id"] != (definition or edited)["id"]]
                 candidate["catalog"].append(edited)
                 self.draft.apply(candidate)
+                self._catalog_revision += 1
                 self.selected_catalog = edited["id"]
             self.run_change(change)
         dialog.deleteLater()
@@ -2202,8 +2704,10 @@ class InteriorEditor(QDialog):
             return
         definition = self.architecture_definition(item["piece_id"])
         cell = self.canvas.scale * 16
-        self.canvas_scroll.ensureVisible(self.canvas.x() + round((item["x"] + definition["width"]/2)*cell),
-                                         self.canvas.y() + round((item["y"] + definition["height"]/2)*cell),
+        width = definition["width"] if definition is not None else 1
+        height = definition["height"] if definition is not None else 1
+        self.canvas_scroll.ensureVisible(self.canvas.x() + round((item["x"] + width/2)*cell),
+                                         self.canvas.y() + round((item["y"] + height/2)*cell),
                                          2*cell, 2*cell)
         issue = next((i for i in architecture_rule_issues(self.draft.data) if i["placement_id"] == identity), None)
         if issue:
@@ -2224,7 +2728,7 @@ class InteriorEditor(QDialog):
             self.selected_architecture_piece = ""
             self.select_architecture("")
             self.set_tool("room-select")
-            self.notice("Steps connect a raised room to the ground floor. Drag the raised-room card above a lower room; the steps and landings are added together.")
+            self.notice("Steps connect a raised room to the ground floor. Drag the raised-room card above a lower room; the steps and landings are added together.", tone="warning")
             self.preview_feedback(True, "Drag a raised room above a lower room · Leave four tiles for steps and landings")
             return
         self.layout_mode.setCurrentIndex(self.layout_mode.findData("architecture"))
@@ -2300,7 +2804,7 @@ class InteriorEditor(QDialog):
         tool = self.tool.currentData()
         if tool == "place":
             if not self.selected_catalog:
-                self.notice("Choose furniture in the Furniture tab first.")
+                self.notice("Choose furniture in the Furniture tab first.", tone="warning")
                 return
             self.place_furniture_once(self.selected_catalog, x, y, self.placement_rotation)
         elif tool == "surface" and self.selected_surface:
@@ -2309,7 +2813,7 @@ class InteriorEditor(QDialog):
             if room:
                 self.run_change(lambda: self.draft.apply(apply_surface(self.draft.data, self.selected_surface, room["id"])))
             else:
-                self.notice("Click inside a room to change its finish.")
+                self.notice("Click inside a room to change its finish.", tone="warning")
         elif tool == "entry":
             self.move_doorway(x, y)
         elif tool == "opening":
@@ -2347,7 +2851,7 @@ class InteriorEditor(QDialog):
             widget.setEnabled(selected is not None)
         reason = paintable(definition, self.stage_root) if definition else "Select a piece in the room to paint it."
         self.paint_button.setEnabled(reason is None)
-        # Painting only matters once a piece is picked.
+
         self.paint_button.setVisible(definition is not None)
         self.original_button.setVisible(definition is not None)
         self.paint_button.setToolTip(reason or "Repaint this piece. The game's own furniture stays as it is.")
@@ -2433,13 +2937,14 @@ class InteriorEditor(QDialog):
                 if repainting and painted["id"] != definition["id"]:
                     self._without_unused(candidate, definition["id"])
                 self.draft.apply(candidate)
+                self._catalog_revision += 1
                 return painted
             if self.run_change(change) is None:
                 return
             try:
                 save_layers(root, document, dialog.result_png)
             except LayerFileError as exc:
-                self.notice(f"The painted piece is in use, but its layers could not be kept: {exc}")
+                self.notice(f"The painted piece is in use, but its layers could not be kept: {exc}", tone="warning")
         finally:
             dialog.deleteLater()
 
@@ -2458,6 +2963,7 @@ class InteriorEditor(QDialog):
             next(entry for entry in candidate["furniture"] if entry["id"] == item["id"])["item_id"] = original
             self._without_unused(candidate, definition["id"])
             self.apply_layout(candidate)
+            self._catalog_revision += 1
         self.run_change(change)
 
     def rotate_selected(self):
@@ -2516,6 +3022,7 @@ class InteriorEditor(QDialog):
         def change():
             if not self.draft.undo():
                 return False
+            self._catalog_revision += 1
             self._offsets_redo.append(deepcopy(self._room_offsets))
             self._room_offsets = self._offsets_undo.pop() if self._offsets_undo else {}
             return True
@@ -2526,6 +3033,7 @@ class InteriorEditor(QDialog):
         def change():
             if not self.draft.redo():
                 return False
+            self._catalog_revision += 1
             self._offsets_undo.append(deepcopy(self._room_offsets))
             self._room_offsets = self._offsets_redo.pop() if self._offsets_redo else {}
             return True
@@ -2583,6 +3091,7 @@ class InteriorEditor(QDialog):
         self._disposed = True
         self.timer.stop()
         self._fit_timer.stop()
+        self._search_timer.stop()
         self.advanced.reject()
         self._temporary.cleanup()
 

@@ -47,7 +47,7 @@ class MapSelector(QWidget):
         self.combo.lineEdit().installEventFilter(self)
         layout.addWidget(self.combo)
         self.custom = QLineEdit()
-        # Keep loaded legacy IDs exact; project validation owns the length rule.
+
         self.custom.setMaxLength(8000)
         self.custom.setPlaceholderText("Existing location ID, e.g. Author.Mod_Cottage")
         self.custom.setAccessibleName("Custom or mod location internal name")
@@ -58,7 +58,7 @@ class MapSelector(QWidget):
         layout.addWidget(self.hint)
         self.setFocusProxy(self.combo)
         self.combo.currentIndexChanged.connect(self._selected)
-        self.combo.lineEdit().editingFinished.connect(self._restore_label)
+        self.combo.lineEdit().editingFinished.connect(self._commit_or_restore)
         self.custom.textChanged.connect(self._custom_changed)
         self.set_value(default)
 
@@ -76,6 +76,7 @@ class MapSelector(QWidget):
         known = self.combo.findData(location_id) >= 0
         if not known:
             self.custom.setText(location_id)
+            self.custom.setCursorPosition(0)
         self.combo.setCurrentIndex(self.combo.findData(location_id) if known else self.custom_index)
         self._restore_label()
         self._render()
@@ -110,18 +111,28 @@ class MapSelector(QWidget):
         self.set_value(before)
 
     def _selected(self, index):
-        if self._loading:
+        if self._loading or index < 0:
             return
-        chosen = self.custom.text() if index == self.custom_index else self.combo.itemData(index)
+        if index == self.custom_index:
+            chosen = self.custom.text()
+            before, self._value = self._value, chosen
+            self._render()
+            self.custom.setFocus()
+            if self._value != before:
+                self.changed.emit()
+            return
+        chosen = self.combo.itemData(index)
         if chosen is None:
             return
+        if self.combo.lineEdit() is not None:
+            self.combo.lineEdit().setCursorPosition(0)
         before, self._value = self._value, chosen
         self._render()
         if self._value != before:
             self.changed.emit()
 
     def _custom_changed(self, content):
-        if self._loading or self.combo.currentIndex() != self.custom_index:
+        if self._loading or self.custom_index < 0 or self.combo.currentIndex() != self.custom_index:
             return
         before, self._value = self._value, content
         self._render()
@@ -129,16 +140,42 @@ class MapSelector(QWidget):
             self.changed.emit()
 
     def _render(self):
-        is_custom = self.combo.currentIndex() == self.custom_index
+        is_custom = self.custom_index >= 0 and self.combo.currentIndex() == self.custom_index
         self.custom.setVisible(is_custom)
         note = "A location supplied by this project. Check its entrance, exit, and walkable tiles in-game." if self._value in self._extra_locations else location_note(self._value)
         self.hint.setText(note)
         self.combo.setToolTip(note + "\nType to search, then choose a matching location. Search text is not saved.")
         self.setToolTip(note)
 
+    def _match_typed_index(self, text):
+        query = text.strip().casefold()
+        if not query:
+            return -1
+        for index in range(self.combo.count()):
+            if index == self.custom_index:
+                continue
+            data = self.combo.itemData(index)
+            caption = self.combo.itemText(index)
+            label_part = caption.split(" · ", 1)[0].strip()
+            if data is not None and query in {str(data).casefold(), label_part.casefold(), caption.casefold()}:
+                return index
+        return -1
+
+    def _commit_or_restore(self):
+        if not self._loading:
+            matched = self._match_typed_index(self.combo.currentText())
+            if matched >= 0:
+                if matched != self.combo.currentIndex():
+                    self.combo.setCurrentIndex(matched)
+                self._restore_label()
+                return
+        self._restore_label()
+
     def _restore_label(self):
-        # QComboBox's editable line is a search surface, never an ID editor.
-        self.combo.setEditText(self.combo.itemText(self.combo.currentIndex()))
+        index = self.combo.currentIndex()
+        self.combo.setEditText(self.combo.itemText(index) if index >= 0 else "")
+        if self.combo.lineEdit() is not None:
+            self.combo.lineEdit().setCursorPosition(0)
 
     def eventFilter(self, watched, event):
         if watched is self.combo.lineEdit() and event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:

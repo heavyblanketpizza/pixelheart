@@ -112,7 +112,7 @@ class ArtworkReviewTests(unittest.TestCase):
             for index in (2, 17, 51):
                 x, y = index % 4 * 16, index // 4 * 32
                 image.paste((99, 50, 12, 0), (x, y, x + 16, y + 32))
-            image.putpixel((32, 0), (99, 50, 12, 1))  # cell 2 is faint, not blank
+            image.putpixel((32, 0), (99, 50, 12, 1))
             image.save(path)
         sheet = load_review_sheet(path, "sprite")
         self.assertEqual(sheet.blank_frames, (17, 51))
@@ -264,6 +264,80 @@ class ArtworkReviewTests(unittest.TestCase):
                                    ({"sprite": object()}, None), ([], None), ({}, [])):
             with self.subTest(sheets=sheets, references=references), self.assertRaises(ArtworkValidationError):
                 render_artwork_review_html("Review", sheets, references)
+
+    def test_review_dialog_syncs_direction_preserves_zoom_and_avoids_double_display(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from meetcute.artwork_review import ArtworkReviewDialog
+        app = QApplication.instance() or QApplication([])
+        sprite_path = self.png("sprite.png", (64, 128), (40, 80, 140, 255))
+        sheet = load_review_sheet(sprite_path, "sprite", "Test")
+        dialog = ArtworkReviewDialog("Test", {"sprite": sheet})
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        app.processEvents()
+        # Selecting a frame in row 2 (Up walk, frames 8..11) syncs direction so Play walk plays Up
+        dialog.select_frame(9)
+        self.assertEqual(dialog.direction.currentIndex(), 2)
+        dialog.toggle_play(True)
+        self.assertTrue(dialog.timer.isActive())
+        self.assertIn(dialog.frame.value(), range(8, 12))
+        dialog.stop_playback()
+        # Loading and clearing a reference preserves chosen zoom and calls update_display once per refresh
+        dialog.zoom.setCurrentIndex(dialog.zoom.findData(4))
+        with patch.object(dialog, "update_display", wraps=dialog.update_display) as updated:
+            self.assertTrue(dialog.load_reference("sprite", sprite_path, "Ref"))
+            self.assertEqual(dialog.zoom.currentData(), 4)
+            self.assertEqual(updated.call_count, 1)
+            dialog.clear_reference()
+            self.assertEqual(dialog.zoom.currentData(), 4)
+            self.assertEqual(updated.call_count, 2)
+        # Background modes render cleanly with warm-paper skin tokens
+        for mode in ("checker", "light", "dark"):
+            dialog.background.setCurrentIndex(dialog.background.findData(mode))
+            dialog.detail.grab()
+        dialog.close()
+
+    def test_review_dialog_clears_empty_detail_uses_half_card_margins_skips_playback_scroll_and_defaults_save_path(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QStandardPaths
+        from PySide6.QtWidgets import QApplication
+        from meetcute.artwork_review import ArtworkReviewDialog
+
+        app = QApplication.instance() or QApplication([])
+        sprite_path = self.png("sprite.png", (64, 128), (40, 80, 140, 255))
+        sheet = load_review_sheet(sprite_path, "sprite", "Clara")
+        dialog = ArtworkReviewDialog("Clara", {"sprite": sheet})
+        self.addCleanup(dialog.deleteLater)
+        dialog.show()
+        app.processEvents()
+        self.assertIn("Frame 0", dialog.detail_info.text())
+        # Switching to Portraits (frame_count == 0) clears stale detail_info.
+        dialog.set_kind("portrait")
+        self.assertEqual(dialog.grid.frame_count, 0)
+        self.assertEqual(dialog.detail_info.text(), "")
+        dialog.set_kind("sprite")
+        # User selection passes half card dimensions as margins to ensureVisible().
+        with patch.object(dialog.grid_scroll, "ensureVisible") as ensured:
+            dialog.select_frame(5)
+            ensured.assert_called_once()
+            card_rect = dialog.grid.frame_rect(5)
+            _, _, xmargin, ymargin = ensured.call_args.args
+            self.assertEqual((xmargin, ymargin), (card_rect.width() // 2, card_rect.height() // 2))
+            # Timer playback tick (advance_frame) skips ensureVisible().
+            ensured.reset_mock()
+            dialog.advance_frame()
+            ensured.assert_not_called()
+        # save_html defaults to DocumentsLocation with character filename slug.
+        docs = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation) or str(Path.home())
+        with patch("meetcute.artwork_review.QFileDialog.getSaveFileName", return_value=("", "")) as save_dlg:
+            dialog.save_html()
+        suggested = Path(save_dlg.call_args.args[2])
+        self.assertEqual(suggested.parent, Path(docs))
+        self.assertEqual(suggested.name, "clara-artwork-review.html")
+        dialog.close()
 
 
 if __name__ == "__main__":

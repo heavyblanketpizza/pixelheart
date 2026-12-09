@@ -33,7 +33,7 @@ def content_fingerprint(document):
             result = {key: clean(item, path + (key,)) for key, item in value.items()
                       if key not in {"created_at", "updated_at"}
                       and not (path == ("creator",) and key in _TRACKING)}
-            # The rebrand changed envelope labels, not the revision tested in-game.
+
             if not path and result.get("format") == "meetcute-project":
                 result["format"] = "pixelheart-project"
             if path == ("item_catalog",) and result.get("format") == "meetcute-item-catalog":
@@ -129,7 +129,11 @@ def playtest_cases(document):
     for case in cases:
         case.setdefault("section", {"load": "export", "meet": "identity", "routine": "schedule", "dialogue": "dialogue", "gifts": "gifts", "marriage": "life", "companions": "home"}.get(case["id"], "export"))
         record = records.get(case["id"], {})
-        stale = bool(record and record.get("fingerprint") != fingerprint)
+        stale = bool(
+            isinstance(record, dict)
+            and record.get("status") in ("passed", "failed")
+            and record.get("fingerprint") != fingerprint
+        )
         case.update(status="untested" if stale else record.get("status", "untested"), stale=stale,
                     notes=record.get("notes", ""), previous_status=record.get("status", "untested"))
     return cases

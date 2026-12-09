@@ -312,8 +312,8 @@ def compose_farmer(layers, gender='female'):
         palette[body.getpixel((256 + i, 0))] = shade
     palette[body.getpixel((276, 0))] = (70, 105, 145, 255)
     palette[body.getpixel((277, 0))] = (40, 65, 105, 255)
-    # Restrict palette work to the walking/idle region, leaving source sheets
-    # untouched. Palette matching uses original colours before substitutions.
+
+
     source = body.crop((0, 0, 192, 96))
     source.putdata([palette.get(pixel, pixel) if pixel[3] else pixel for pixel in source.get_flattened_data()])
     result = Image.new('RGBA', (64, 128))

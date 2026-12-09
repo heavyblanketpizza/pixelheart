@@ -13,7 +13,9 @@ from pathlib import Path
 
 from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QRadialGradient
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
+
+from .skin import COLORS, ui_font
 
 
 _DIRECTIONS = ("south", "east", "north", "west")
@@ -52,11 +54,12 @@ class CataloguePreviewCanvas(QWidget):
     clicked = Signal()
     state_changed = Signal(str)
     STAGE_SIZE = QSize(176, 160)
-    WALK_SPEED = 32.0  # native pixels per second; independent of display zoom
+    WALK_SPEED = 32.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(self.STAGE_SIZE)
+        self.setMinimumSize(160, 132)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName("Furniture interaction preview")
@@ -93,7 +96,10 @@ class CataloguePreviewCanvas(QWidget):
         self._timer.timeout.connect(self._tick)
 
     def sizeHint(self):
-        return QSize(352, 320)
+        return QSize(264, 200)
+
+    def minimumSizeHint(self):
+        return QSize(160, 132)
 
     @property
     def duration_ms(self):
@@ -117,13 +123,18 @@ class CataloguePreviewCanvas(QWidget):
         return self._action
 
     def set_scene(self, side: dict, root: Path, actor: dict | None = None,
-                  background: QImage | None = None):
+                  background: QImage | None = None, *, view_index: int = 0):
         self.stop()
         self._side = dict(side or {})
         self._root = Path(root).resolve()
         self._actor = dict(actor or {})
         self._room = QImage(background) if _image(background) is not None else QImage()
-        self.set_view(0)
+        self._image_cache.clear()
+        self.set_view(view_index)
+
+    def set_room_image(self, background: QImage | None):
+        self._room = QImage(background) if _image(background) is not None else QImage()
+        self.update()
 
     def _load_image(self, value):
         if not isinstance(value, str) or not value:
@@ -141,10 +152,9 @@ class CataloguePreviewCanvas(QWidget):
         views = self._side.get("views", [])
         self._view_index = min(max(int(index), 0), max(0, len(views) - 1))
         self._view = dict(views[self._view_index]) if views else {}
-        self._image_cache.clear()
         self._image = self._load_image(self._view.get("image"))
         self._foreground = self._load_image(self._view.get("foreground"))
-        # An unrelated-size foreground cannot honestly demonstrate occlusion.
+
         if self._foreground.size() != self._image.size():
             self._foreground = QImage()
         tiles = _point(self._view.get("footprint")) or (1.0, 1.0)
@@ -186,8 +196,8 @@ class CataloguePreviewCanvas(QWidget):
             images.extend(image for image, _ in state["frames"])
         bounds = QRectF()
         for image in images:
-            # Reading the alpha plane avoids treating transparent PNG padding as
-            # part of a wall ornament, without cropping or resampling its pixels.
+
+
             alpha = image.convertToFormat(QImage.Format.Format_Alpha8)
             data, stride = bytes(alpha.constBits()), alpha.bytesPerLine()
             for y in range(alpha.height()):
@@ -199,8 +209,8 @@ class CataloguePreviewCanvas(QWidget):
 
     @property
     def recommended_wall_height(self):
-        # Two eight-pixel margins and an eight-pixel baseboard. Tile increments
-        # let the existing wallpaper repeat without stretching its texture.
+
+
         return max(64, math.ceil((self._visible_bounds.height() + 24) / 16) * 16) if self.is_wall_piece else 48
 
     def set_wall_height(self, height: int):
@@ -281,8 +291,8 @@ class CataloguePreviewCanvas(QWidget):
                   if isinstance(light, dict) and light.get("when", "always") in ("always", self._time_of_day)
                   and (self._power or not light.get("requires_power", True))]
         if self._window_light_profile() and self._time_of_day == "day":
-            # An explicit pane profile replaces stock window rays in this
-            # preview. Keep the recorded native effects untouched in the pack.
+
+
             lights = [light for light in lights if light.get("blend") != "overlay"]
         return {"image": image, "frame": index, "lights": lights,
                 "ambient": QColor("#526086" if self._time_of_day == "night" else "#ffffff")}
@@ -344,8 +354,8 @@ class CataloguePreviewCanvas(QWidget):
         facing = self._facing()
         seat = _point(self._view.get("sleep", self._view.get("seat")) if kind in _BEDS else self._view.get("seat"))
         seat_valid = seat is not None and 0 <= seat[0] <= width and 0 <= seat[1] <= height + 4
-        # A seat pose without a matching foreground would falsely paint a farmer
-        # on top of chair arms or a bed cover. Fall back to the supported action.
+
+
         if kind in _SEATS and seat_valid and self._pose("seated", facing) is not None and not self._foreground.isNull():
             self._action = "sit"
         elif kind in _BEDS:
@@ -380,9 +390,9 @@ class CataloguePreviewCanvas(QWidget):
             native_anchor = _point(self._actor["native_position_anchor"])
             offset = _point(self._actor["native_sleeping_draw_offset"])
             foot = _point(self._actor.get("foot_anchor")) or (8.0, 32.0)
-            # Walk to the captured resting body's exact top-left, then change
-            # pose in place. The native sleeper stands under its blanket; it
-            # does not rotate or slide toward the pillow while asleep.
+
+
+
             entry = tuple(seat[i] - native_anchor[i] + offset[i] + foot[i] for i in (0, 1))
             bedside = (-12.0, entry[1])
             add(start, bedside)
@@ -527,12 +537,15 @@ class CataloguePreviewCanvas(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#202630"))
+        painter.fillRect(self.rect(), QColor(COLORS["stage_dark"]))
         width, height = self.STAGE_SIZE.width(), self.STAGE_SIZE.height()
         scale = self._scale or max(1, int(min(self.width() / width, self.height() / height)))
         scene = self.render_scene(scale)
         painter.drawImage(QPointF(int((self.width() - width * scale) / 2),
                                  int((self.height() - height * scale) / 2)), scene)
+        painter.setPen(QPen(QColor(COLORS["canvas_frame"]), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
         painter.end()
 
     def render_scene(self, scale: int = 1):
@@ -545,20 +558,20 @@ class CataloguePreviewCanvas(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.scale(scale, scale)
         painter.setClipRect(QRectF(0, 0, width, height))
-        painter.fillRect(QRectF(0, 0, width, height), QColor("#2b3440"))
+        painter.fillRect(QRectF(0, 0, width, height), QColor(COLORS["stage_wall"]))
         layout = self.scene_layout()
         wall_height = layout["wall_height"]
         if self._background_mode == "room" and not self._room.isNull():
             room_x = (width - self._room.width()) // 2
             extra = wall_height - 48
             painter.drawImage(QPointF(room_x, 0), self._room.copy(0, 0, self._room.width(), 40))
-            # Extend only wallpaper; keep the original trim and floor pixels.
+
             for y in range(40, 40 + extra, 16):
                 painter.drawImage(QPointF(room_x, y), self._room.copy(0, 24, self._room.width(), min(16, 40 + extra - y)))
             painter.drawImage(QPointF(room_x, 40 + extra),
                               self._room.copy(0, 40, self._room.width(), self._room.height() - 40))
         else:
-            painter.fillRect(QRectF(0, wall_height, width, height - wall_height), QColor("#303c47"))
+            painter.fillRect(QRectF(0, wall_height, width, height - wall_height), QColor(COLORS["stage_floor"]))
             painter.setPen(QPen(QColor(255, 255, 255, 12), 1))
             for y in range(wall_height, height, 16):
                 painter.drawLine(0, y, width, y)
@@ -574,8 +587,12 @@ class CataloguePreviewCanvas(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(QRectF(anchor.x(), anchor.y(), fw, fh))
         if furniture_image.isNull():
-            painter.setPen(QColor("#b6c2cc"))
-            painter.drawText(QRectF(8, 60, width - 16, 40), Qt.AlignmentFlag.AlignCenter, "Preview unavailable")
+            painter.resetTransform()
+            painter.setClipping(False)
+            painter.setFont(ui_font(12))
+            painter.setPen(QColor(COLORS["paper"]))
+            painter.drawText(QRectF(8, 0, scene.width() - 16, scene.height()),
+                             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, "Preview unavailable")
             painter.end()
             return scene
         state = self.sample(self._elapsed_ms)
@@ -597,9 +614,9 @@ class CataloguePreviewCanvas(QWidget):
                 else:
                     offset = _point(self._actor.get("native_sleeping_draw_offset"))
                 if native_anchor is not None and offset is not None:
-                    # Native seat metadata describes farmer position, while the
-                    # canvas seat describes feet. Keep the captured native pose
-                    # offset instead of treating its image like a standing body.
+
+
+
                     left, top = x - native_anchor[0] + offset[0], y - native_anchor[1] + offset[1]
             position = QPointF(round((actor_anchor.x() + left) * scale) / scale,
                                round((actor_anchor.y() + top) * scale) / scale)
@@ -680,9 +697,9 @@ class CataloguePreviewCanvas(QWidget):
         beam = self._window_daylight_image(layout)
         if beam is None:
             return
-        # Apply the chosen fraction once, after ambient darkness. The daytime
-        # effect's shape, color and fade are reused exactly; a second ambient
-        # multiplication would make "half strength" much darker than requested.
+
+
+
         layer = QImage(scene.size(), QImage.Format.Format_ARGB32_Premultiplied)
         layer.fill(Qt.GlobalColor.transparent)
         painter = QPainter(layer)
@@ -698,9 +715,9 @@ class CataloguePreviewCanvas(QWidget):
         painter.end()
 
     def _apply_lighting(self, scene, anchor, scale, effects):
-        # Multiply the finished room, furniture, and actor together. A light
-        # restores local colour through its captured alpha mask, so a farmer
-        # cannot remain brightly pasted over a dark room or ignore a nearby lamp.
+
+
+
         if effects["ambient"] == QColor("#ffffff") and not effects["lights"]:
             return
         illumination = QImage(scene.size(), QImage.Format.Format_ARGB32_Premultiplied)
@@ -716,8 +733,8 @@ class CataloguePreviewCanvas(QWidget):
                 continue
             mask = self._load_image(light.get("mask"))
             if not light.get("mask") and light.get("blend", "illuminate") == "illuminate":
-                # Packs may author a plain radial light. Captured native masks,
-                # when supplied, always retain their own exact shape instead.
+
+
                 if "_radial_light" not in self._image_cache:
                     radial = QImage(128, 128, QImage.Format.Format_ARGB32_Premultiplied)
                     radial.fill(Qt.GlobalColor.transparent)

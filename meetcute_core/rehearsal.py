@@ -17,7 +17,7 @@ def _gender_text(text, farmer_gender):
         return options[gender] if len(options) in (2, 3) else match.group(0)
 
     result = re.sub(r"\$\{([^{}]*)\}\$", choose, result)
-    # Legacy dialogue uses two alternatives separated across the whole line.
+
     if result.count("^") == 1 and not modern:
         result = result.split("^")[gender]
     return result

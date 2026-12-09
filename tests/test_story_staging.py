@@ -63,9 +63,9 @@ class StagingTests(QtTestCase):
         page.beats.choice_fields[1]["text"].setPlainText("Take as long as you need.")
         page.rehearsal_position = len(page.beats.records) - 1
         page.rehearse()
-        self.assertIn("save you a seat", page.choice_result.text())
+        self.assertIn("save you a seat", " ".join(" ".join(p.lines) for p in page.rehearsal_box.pages))
         page.rehearsal_choice.setCurrentIndex(1)
-        self.assertIn("Take as long as you need", page.choice_result.text())
+        self.assertIn("Take as long as you need", " ".join(" ".join(p.lines) for p in page.rehearsal_box.pages))
         self.assertIn("+0", page.choice_result.text())
         self.assertEqual(page.dump()[0]["story"]["beats"][-1]["choices"][0]["label"], "Tomorrow, then.")
         self.assertTrue(page.mark_ready())

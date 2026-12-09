@@ -108,7 +108,7 @@ class ItemIconTests(QtTestCase):
         with patch("meetcute.item_icons.MAX_CATALOG_ITEMS", 3):
             for record in records:
                 self.store.has_icon(record)
-            # Existing entries are trimmed when a new crop is inserted.
+
             self.store.has_icon({**self.record, "icon": {"texture": "Mods/New", "index": 0}})
             self.assertLessEqual(len(self.store._sprites), 3)
     def test_fallback_is_deterministic_nonnull_cached_and_does_not_write(self):
@@ -130,7 +130,7 @@ class ItemIconTests(QtTestCase):
         path = self.wiki_cache / "synthetic.png"
         image = QImage(48, 48, QImage.Format.Format_ARGB32)
         image.fill(QColor(color))
-        # A distinct corner proves the 48px image is not cropped to 16px.
+
         image.setPixelColor(47, 47, QColor("blue"))
         self.assertTrue(image.save(str(path), "PNG"))
         return path
@@ -163,7 +163,7 @@ class ItemIconTests(QtTestCase):
             for altered in altered_records:
                 self.assertFalse(self.store.has_wiki_icon(altered))
             cached.assert_not_called()
-            # Old project metadata may have only a vanilla ID and name.
+
             self.assertTrue(self.store.has_wiki_icon({"id": "395", "name": "Coffee"}))
 
     def test_wiki_cache_refresh_updates_missing_and_previously_rendered_icons(self):
@@ -209,6 +209,25 @@ class ItemIconTests(QtTestCase):
             self.assertEqual(default_wiki_cache_dir(), expected)
             self.assertEqual(ItemIconStore(self.cache).wiki_cache_dir, expected)
             self.assertFalse(expected.exists())
+
+    def test_empty_writable_location_falls_back_to_home_directory(self):
+        with patch("meetcute.item_icons.QStandardPaths.writableLocation", return_value=""):
+            store = ItemIconStore(wiki_cache_dir=self.wiki_cache)
+            self.assertEqual(store.cache_dir, Path.home() / ".meetcute" / "item-icons")
+
+    def test_texture_cache_keys_are_casefolded_and_whitespace_names_get_placeholder(self):
+        self.texture("Mods/Example/Items")
+        self.store.import_folder(self.exports, [self.record])
+        self.store = ItemIconStore(self.cache, self.wiki_cache)
+        lower_record = {**self.record, "icon": {"texture": "mods/example/items", "index": 1}}
+        with patch("meetcute.item_icons._read_texture", wraps=_read_texture) as read:
+            self.assertTrue(self.store.has_icon(self.record))
+            self.assertTrue(self.store.has_icon(lower_record))
+            self.assertEqual(read.call_count, 1)
+        blank = {"id": "   ", "name": "   ", "category": -7}
+        icon = self.store.icon(blank, 48)
+        self.assertFalse(icon.isNull())
+        self.assertFalse(icon.pixmap(48, 48).isNull())
 
     def test_out_of_range_index_gets_placeholder_and_warning(self):
         self.texture()
@@ -271,7 +290,7 @@ class ItemIconTests(QtTestCase):
         self.assertEqual(len(by_id), 637)
         self.assertFalse({"191", "788", "789", "790", "864", "865", "866", "867", "868", "869", "870"} & by_id.keys())
         self.assertTrue(all("icon" in record for record in by_id.values()))
-        # The Quest type alone does not make a Golden Coconut ineligible.
+
         self.assertEqual(by_id["791"]["name"], "Golden Coconut")
         self.assertEqual(by_id["791"]["icon"], {"texture": "Maps/springobjects", "index": 791})
         self.assertEqual(by_id["Book_Horse"]["icon"], {"texture": "TileSheets/Objects_2", "index": 141})

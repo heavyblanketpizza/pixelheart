@@ -1,4 +1,6 @@
 """Name-first actor selection with an explicit custom-ID option."""
+from PySide6.QtWidgets import QSizePolicy
+
 from meetcute_core.birthdays import birthdays_on
 from .location_picker import MapSelector
 
@@ -11,6 +13,7 @@ class ActorSelector(MapSelector):
     def __init__(self, default="$npc", *, cast_only=False, parent=None):
         self.cast_only = cast_only
         super().__init__(default, compact=True, parent=parent)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.setAccessibleName("Scene character")
         self.combo.setAccessibleName("Choose a scene character")
         self.combo.lineEdit().setPlaceholderText("Search character names")
@@ -49,8 +52,8 @@ class ActorSelector(MapSelector):
         self._loading = True
         self._value = str(identity)
         if self.cast_only and hasattr(self, "_options"):
-            # A missing actor stays visible for repair without becoming a new
-            # cast choice or silently changing the saved beat.
+
+
             blocked = self.combo.blockSignals(True)
             while self.combo.count() > len({identity for _, identity in self._options}):
                 self.combo.removeItem(self.combo.count() - 1)
@@ -58,15 +61,16 @@ class ActorSelector(MapSelector):
                 self.combo.addItem(f"{identity or 'No character'} · missing from cast", identity)
             self.combo.blockSignals(blocked)
         index = self.combo.findData(identity)
-        if index < 0:
+        if index < 0 and not self.cast_only:
             self.custom.setText(str(identity))
-        self.combo.setCurrentIndex(index if index >= 0 else self.custom_index)
+        target = index if index >= 0 else self.custom_index
+        self.combo.setCurrentIndex(target)
         self._restore_label()
         self._render()
         self._loading = False
 
     def _render(self):
-        self.custom.setVisible(not self.cast_only and self.combo.currentIndex() == self.custom_index)
+        self.custom.setVisible(not self.cast_only and self.custom_index >= 0 and self.combo.currentIndex() == self.custom_index)
         self.hint.hide()
-        self.combo.setToolTip("Choose someone in this scene. Add other characters under Set the stage first." if self.cast_only else "Choose the farmer, a villager, or a character supplied by another mod.")
+        self.combo.setToolTip("Choose someone in this scene. Add other characters in the Cast tab first." if self.cast_only else "Choose the farmer, a villager, or a character supplied by another mod.")
         self.custom.setToolTip("Use the exact internal character name supplied by the other mod, and declare that mod as a dependency.")

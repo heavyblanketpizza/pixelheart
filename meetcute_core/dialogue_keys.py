@@ -45,7 +45,9 @@ def parse_trigger(key, *, places=()):
     if match:
         return {"occasion": "date", "season": match[1], "day": int(match[2])}
     if key.startswith("AcceptGift_") and len(key) > len("AcceptGift_"):
-        return {"occasion": "gift", "item": key[len("AcceptGift_"):]}
+        item = key[len("AcceptGift_"):]
+        if not any(ch.isspace() for ch in item):
+            return {"occasion": "gift", "item": item}
     if key in ("AcceptBirthdayGift_Positive", "AcceptBirthdayGift_Negative"):
         return {"occasion": "birthday_gift", "liked": key.endswith("Positive")}
     known = set(LOCATIONS_BY_ID) | set(places)
@@ -81,7 +83,10 @@ def build_trigger(spec):
         item = spec.get("item", "")
         if not isinstance(item, str) or not item.strip():
             raise ValueError("Choose the gift.")
-        return "AcceptGift_" + item.strip()
+        cleaned = item.strip()
+        if any(ch.isspace() for ch in cleaned):
+            raise ValueError("Use a gift item ID without spaces, such as (O)74.")
+        return "AcceptGift_" + cleaned
     if occasion == "birthday_gift":
         return "AcceptBirthdayGift_" + ("Positive" if spec.get("liked", True) else "Negative")
     if occasion == "other":

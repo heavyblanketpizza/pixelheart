@@ -13,7 +13,7 @@ using StardewValley.Pathfinding;
 
 namespace MeetCute.Interiors;
 
-/// <summary>Optional, short furniture routines for an already idle real NPC.</summary>
+
 internal sealed class FurnitureActivities
 {
     internal const string AssetName = "Pixelheart.Interiors/FurnitureActivities";
@@ -49,7 +49,7 @@ internal sealed class FurnitureActivities
         public bool SpouseOnly { get; set; } = true;
         public List<Frame> Frames { get; set; } = new();
         public MirrorDefinition? MirrorReflection { get; set; }
-        // Opt-in. Existing definitions retain their adjacent, rotation-zero behavior.
+
         public bool SeekFurniture { get; set; }
         public List<string> AllowedLocations { get; set; } = new();
         public Dictionary<int, RotationProfile> Profiles { get; set; } = new();
@@ -72,19 +72,19 @@ internal sealed class FurnitureActivities
         public string Texture { get; set; } = "";
         public int Width { get; set; }
         public int Height { get; set; }
-        // SHA-256 of row-major runtime RGBA bytes (premultiplied, including alpha).
+
         public string RgbaSha256 { get; set; } = "";
         public List<Frame> Frames { get; set; } = new();
         public MirrorDefinition? MirrorReflection { get; set; }
     }
 
-    /// <summary>A transparent, pre-clipped atlas synchronized to the NPC's actual sprite frame.</summary>
+
     public sealed class MirrorDefinition
     {
         public string Texture { get; set; } = "";
         public int FrameWidth { get; set; }
         public int FrameHeight { get; set; }
-        // Native texture pixels from the furniture sprite's top-left, not its placement tile.
+
         public int[] OffsetPixels { get; set; } = new[] { 0, 0 };
         public Dictionary<int, int> Frames { get; set; } = new();
     }
@@ -146,9 +146,9 @@ internal sealed class FurnitureActivities
         }
     }
 
-    // Native furniture already draws correct seat backs/fronts for an occupied
-    // seat. Expose that state only while drawing this one NPC's chair, without
-    // registering a fake farmer or changing the placed furniture.
+
+
+
     internal static void InstallSeatDrawing(IMonitor monitor)
     {
         if (seatDrawingReady) return;
@@ -173,7 +173,7 @@ internal sealed class FurnitureActivities
     private static void BeginSeatDraw(Furniture __instance, out DrawScope __state)
     {
         __state = new(true, drawingSeat);
-        // Clear an outer chair's scope during a nested furniture draw.
+
         drawingSeat = null;
         if (instance is not { active: { } state } runner || !seatDrawingReady
             || !Furniture.isDrawingLocationFurniture || !state.Definition.SeekFurniture
@@ -393,7 +393,7 @@ internal sealed class FurnitureActivities
         {
             if (texture.Width != appearance.Width || texture.Height != appearance.Height || texture.IsDisposed) continue;
             if (!string.Equals(npc.Sprite.loadedTexture?.Replace('\\', '/'), appearance.Texture.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase)) continue;
-            // Loading the final patched asset proves identity; dimensions alone don't identify an appearance.
+
             try
             {
                 if (!ReferenceEquals(texture, helper.GameContent.Load<Texture2D>(appearance.Texture))) continue;
@@ -504,7 +504,7 @@ internal sealed class FurnitureActivities
     private static bool RouteTileClear(GameLocation location, Point tile, NPC npc)
     {
         if (!TileClear(location, tile, npc) || location.warps.Any(warp => warp.X == tile.X && warp.Y == tile.Y)) return false;
-        // A route may not execute a map's touch action (warps, events, damage or scripted movement).
+
         return string.IsNullOrEmpty(location.doesTileHaveProperty(tile.X, tile.Y, "TouchAction", "Back"));
     }
 
@@ -595,8 +595,8 @@ internal sealed class FurnitureActivities
 
     private void Start(string id, Definition data, NPC npc, GameLocation location, Station station)
     {
-        // Native body depth follows physical Y, independently of drawOffset. Seek
-        // stations use an exact side approach so the native NPC depth stays valid.
+
+
         if (data.SeekFurniture && npc.Position.Y != station.SeatPosition.Y)
         {
             candidate = null;
@@ -617,8 +617,8 @@ internal sealed class FurnitureActivities
         }
         AnimatedSprite sprite = npc.Sprite;
         var frames = data.Frames.Select(frame => new FarmerSprite.AnimationFrame(frame.Index, frame.Duration)).ToList();
-        // Seek routines remain physically on reachable floor. Only the seated drawing is
-        // projected onto its seat; starting/stopping cannot teleport through solid chairs.
+
+
         Vector2 position = data.SeekFurniture ? npc.Position : station.SeatPosition;
         Vector2 offset = npc.drawOffset + new Vector2(data.DrawOffsetPixels[0], data.DrawOffsetPixels[1])
             + (data.SeekFurniture ? station.SeatPosition - position : Vector2.Zero);
@@ -628,12 +628,12 @@ internal sealed class FurnitureActivities
         if (!data.SeekFurniture) npc.Position = position;
         npc.faceDirection(data.FacingDirection);
         npc.drawOffset = offset;
-        // A standing shadow would remain on the approach; offsetting it would
-        // include the seated pose's vertical adjustment. Hide it while seated.
+
+
         if (data.SeekFurniture) npc.hideShadow.Value = true;
         sprite.setCurrentAnimation(frames);
-        // The native setter copies into a reusable list. Retain the installed
-        // list AND its frames so an external animation replacement is not ours.
+
+
         active = active with { Animation = sprite.CurrentAnimation, AnimationFrames = sprite.CurrentAnimation.ToArray() };
         sprite.loop = true;
         completed.Add(id);
@@ -659,15 +659,20 @@ internal sealed class FurnitureActivities
 
     private void RenderMirror(object? sender, RenderedStepEventArgs e)
     {
-        // This hook runs inside the game's depth-sorted, PointClamp world batch.
-        // RenderedWorld would instead paint over characters and map foreground.
+
+
         if (e.Step != RenderSteps.World_Sorted || active is not { ReflectionTexture: { } texture } state
             || !WorldAvailable || paused || Interrupted) return;
         try
         {
             if (!MayContinue(state) || state.Location.shouldHideCharacters()) return;
+            int expectedRotation = state.Definition.SeekFurniture ? state.Station.VanityRotation : 0;
+            if (state.Definition.SeekFurniture
+                && (!state.Definition.Profiles.TryGetValue(expectedRotation, out RotationProfile? profile)
+                    || !profile.Appearances.Any(appearance => ReferenceEquals(appearance.MirrorReflection, state.Definition.MirrorReflection))))
+                return;
             DrawMirror(e.SpriteBatch, state.Station.Vanity, state.Definition.MirrorReflection!, texture,
-                state.Sprite.CurrentFrame);
+                state.Sprite.CurrentFrame, expectedRotation);
         }
         catch (Exception ex)
         {
@@ -676,15 +681,17 @@ internal sealed class FurnitureActivities
     }
 
     internal static void DrawMirror(SpriteBatch batch, Furniture furniture, MirrorDefinition mirror,
-        Texture2D texture, int npcFrame)
+        Texture2D texture, int npcFrame, int expectedRotation = 0)
     {
-        if (texture.IsDisposed || furniture.isTemporarilyInvisible || furniture.shakeTimer > 0
-            || furniture.currentRotation.Value != 0) return;
+        if (mirror == null || mirror.OffsetPixels is not { Length: 2 } || texture.IsDisposed
+            || furniture.isTemporarilyInvisible || furniture.shakeTimer > 0
+            || expectedRotation is < 0 or > 3
+            || furniture.currentRotation.Value != expectedRotation) return;
         Rectangle? source = MirrorSource(mirror, texture.Width, texture.Height, npcFrame);
         if (source == null) return;
         Rectangle bounds = furniture.boundingBox.Value;
-        // Match Furniture.updateDrawPosition and Furniture.draw, including rugs and
-        // furniture types whose native sort line is higher than ordinary furniture.
+
+
         var origin = new Vector2(bounds.X, bounds.Bottom - furniture.sourceRect.Height * 4);
         var offset = new Vector2(mirror.OffsetPixels[0], mirror.OffsetPixels[1]) * 4;
         int type = furniture.furniture_type.Value;
@@ -748,8 +755,8 @@ internal sealed class FurnitureActivities
             if (ReferenceEquals(travel.Npc.controller, travel.Controller))
             {
                 travel.Npc.controller = null;
-                // Halt only our ordinary walking. Never clear a replacement animation,
-                // event actor's movement, or a controller installed by another system.
+
+
                 if (travel.Npc.temporaryController == null && travel.Npc.Sprite.CurrentAnimation == null && !travel.Npc.EventActor
                     && !Game1.eventUp && travel.Npc.currentLocation == travel.Location) travel.Npc.Halt();
             }
@@ -764,9 +771,9 @@ internal sealed class FurnitureActivities
     {
         NPC npc = state.Npc;
         bool ours = OwnAnimation(state);
-        // Dialogue may set a facing timer or movement pause while the NPC is
-        // still in our exact seat position. Those startup-idle restrictions
-        // must not strand the NPC inside a chair during normal conversation.
+
+
+
         bool positionOwned = (ours || npc.Sprite.CurrentAnimation == null) && npc.currentLocation == state.Location && npc.Position == state.SeatPosition
             && !npc.isMoving() && npc.controller == null && npc.temporaryController == null
             && !npc.isMovingOnPathFindPath.Value && !npc.EventActor && !npc.isSleeping.Value
@@ -785,8 +792,8 @@ internal sealed class FurnitureActivities
         if (TileClear(state.Location, state.Station.Approach, npc)) npc.Position = state.OriginalPosition;
         else
         {
-            // A player can occupy the approach during the routine. Use only an
-            // immediately adjacent free floor tile; never restore across rooms.
+
+
             Point seat = state.Station.SeatTile.ToPoint();
             foreach (Point point in new[] { new Point(seat.X - 1, seat.Y), new Point(seat.X + 1, seat.Y), new Point(seat.X, seat.Y + 1), new Point(seat.X, seat.Y - 1) })
                 if (TileClear(state.Location, point, npc)) { npc.Position = point.ToVector2() * 64; break; }

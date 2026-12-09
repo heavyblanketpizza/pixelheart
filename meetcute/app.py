@@ -5,15 +5,18 @@ from __future__ import annotations
 from copy import deepcopy
 from functools import partial
 from datetime import datetime, timezone
+import io
+import json
 from pathlib import Path
+import zipfile
 
-from PySide6.QtCore import Qt, QFile, QSize, QSaveFile, QIODevice, QTimer
-from PySide6.QtGui import QAction, QImage, QKeySequence, QPainter, QPixmap
+from PySide6.QtCore import Qt, QByteArray, QFile, QObject, QRect, QRectF, QSize, QSaveFile, QIODevice, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget, QScrollArea,
     QListWidget, QListWidgetItem, QFrame, QFileDialog, QMessageBox, QTabWidget,
-    QApplication, QLineEdit, QPlainTextEdit, QTextEdit, QAbstractScrollArea, QDialog,
-    QStyledItemDelegate,
+    QApplication, QLabel, QLineEdit, QMenu, QPlainTextEdit, QTextEdit,
+    QAbstractScrollArea, QDialog, QSizePolicy, QSpacerItem, QStyle, QStyledItemDelegate,
 )
 from shiboken6 import isValid
 
@@ -26,6 +29,7 @@ from meetcute_core.exporting import validate_character, build_mod_archive, Expor
 from meetcute_core.artwork import inspect_artwork, ArtworkValidationError
 from meetcute_core.interior_runtime import INTERIORS_MOD_ID, INTERIORS_MIN_GAME_VERSION, INTERIORS_MIN_SMAPI_VERSION
 from meetcute_core.romance import new_romance_events
+from meetcute_core.starters import create_starter_project
 from . import __version__
 from .artwork_page import ArtworkPage
 from .editors import IdentityPage, DialoguePage, SchedulePage
@@ -35,18 +39,20 @@ from .playtest_page import PlaytestPage
 from .life_page import LifePage
 from .world_page import WorldPage
 from .location_picker import MapSelector
-from meetcute_core.playtesting import record_export
-from .theme import apply_theme, heart_icon
+from meetcute_core.playtesting import record_export, record_install
+from .theme import apply_theme, ensure_readable_font, heart_icon
 from .game_connection import game_connection, open_find_game
-from .skin import current_notice, easy_read_enabled, set_easy_read
+from .skin import COLORS, current_notice, easy_read_enabled, set_easy_read
 from .welcome_page import WelcomePage
 from .overview_page import OverviewPage
 from .new_character import NewCharacterDialog
 from .designer_panel import DesignerPanel
+from .pixel_widgets import PortraitFrame
+from . import craft_icons
 from . import designer_setup
 from . import game_import
 from meetcute_core.library import TRASH_NAME, character_folder, default_library_root, internal_name_for, new_project_path, remember_recent
-from meetcute_core.progress import project_progress
+from meetcute_core.progress import hearts_earned, next_step, project_progress
 from meetcute_core.route_maps import load_route_map
 from .navigation_icons import navigation_icon
 from .widgets import label, button, card
@@ -54,7 +60,7 @@ from .project_history import ProjectHistoryController
 from .autosave import AutosaveController
 
 
-# Stable keys keep issue links and editor actions independent of sidebar order.
+
 SECTIONS = [
     ("overview", "Overview", "Your character at a glance.", "See what's done and what to try next."),
     ("identity", "About them", "A new face in the valley.", "Their name, birthday, personality, and where they live."),
@@ -67,14 +73,321 @@ SECTIONS = [
     ("export", "Play in Stardew", "Bring them into Stardew Valley.", "Check your character, put them in your game, and playtest their story."),
 ]
 SECTION_INDEX = {section[0]: index for index, section in enumerate(SECTIONS)}
-# Sidebar rows carry their step's progress: True, False, or None (no heart).
-PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 1
-# Pages that draw their own heading instead of the shared title.
-UNTITLED_SECTIONS = {"home", "overview"}
 
-# These describe actions already performed outside the editor. Undoing authored
-# content must not claim that an older pack is still installed or exported.
+PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 1
+NEXT_ROLE = Qt.ItemDataRole.UserRole + 2
+
+UNTITLED_SECTIONS = {"home", "overview", "story"}
+
+WINDOW_GEOMETRY_KEY = "window/geometry"
+SIDEBAR_VISIBLE_KEY = "view/sidebarVisible"
+
 EXTERNAL_HISTORY_FIELDS = {"exports", "installation", "installations", "last_export", "last_install", "updated_at"}
+
+
+class _SharedCatalog(dict):
+    """Immutable item_catalog wrapper that avoids deep-copying large catalogs on every undo snapshot."""
+
+    def __deepcopy__(self, memo):
+        return self
+
+
+def _shortcut_text(shortcut) -> str:
+    return QKeySequence(shortcut).toString(QKeySequence.SequenceFormat.NativeText)
+
+
+def _set_widget_property(widget, name, value):
+    if widget.property(name) != value:
+        widget.setProperty(name, value)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+
+def _saved_sidebar_visible() -> bool:
+    settings = game_import.game_import_settings()
+    if not hasattr(settings, "value"):
+        return True
+    raw = settings.value(SIDEBAR_VISIBLE_KEY, True)
+    if isinstance(raw, bool):
+        return raw
+    return str(raw).strip().lower() not in ("false", "0", "no", "off")
+
+
+_IDENTITY_LABELS = {
+    "name": "Character name",
+    "internal_name": "Internal ID",
+    "season": "Birthday",
+    "day": "Birthday",
+    "home_map": "Home location",
+    "home_x": "Home location",
+    "home_y": "Home location",
+    "tagline": "Tagline",
+    "occupation": "Occupation",
+    "bio": "Bio",
+    "romanceable": "Romance setting",
+    "portrait": "Portrait sheet",
+    "sprite": "Walking sprite",
+    "artwork": "Portraits & sprites",
+    "gifts": "Gifts",
+    "export": "Export",
+    "project": "Project",
+    "world": "Home",
+    "interior": "Home interior",
+}
+_TASTE_LABELS = {"love": "Loved gifts", "like": "Liked gifts", "dislike": "Disliked gifts", "hate": "Hated gifts", "reactions": "Gift reactions"}
+_LIFE_KIND_LABELS = {"dialogues": "Story reaction", "spouse_dialogue": "Marriage dialogue", "routines": "Conditional routine"}
+_SCHEDULE_COLUMNS = {"time": 0, "location": 1, "x": 2, "y": 3, "facing": 4, "activity": 5}
+
+
+def format_issue_field(field, document=None):
+    """Turn an internal validation path like 'events.0.story.beats.2.text' into friendly player copy."""
+    raw = str(field or "").strip()
+    if not raw:
+        return "Character"
+    parts = raw.split(".")
+    group = parts[0]
+    character = document.get("character", {}) if isinstance(document, dict) else {}
+    world = document.get("world", {}) if isinstance(document, dict) else {}
+
+    if len(parts) == 1 and group in _IDENTITY_LABELS:
+        return _IDENTITY_LABELS[group]
+
+    if group == "appearances":
+        variant = parts[1].replace("_", " ").title() if len(parts) > 1 else "Seasonal"
+        kind = {"portrait": "portrait", "sprite": "sprite"}.get(parts[2] if len(parts) > 2 else "", "artwork")
+        return f"{variant} {kind}"
+
+    if group == "dialogues":
+        if len(parts) > 1 and parts[1].isdigit():
+            idx = int(parts[1])
+            rows = character.get("dialogues", []) if isinstance(character, dict) else []
+            trigger = rows[idx].get("trigger", "") if 0 <= idx < len(rows) and isinstance(rows[idx], dict) else ""
+            suffix = trigger if trigger else f"Line #{idx + 1}"
+            return f"Conversations · {suffix}"
+        return "Conversations"
+
+    if group == "schedule":
+        if len(parts) > 1 and parts[1].isdigit():
+            idx = int(parts[1])
+            return f"Daily routine · Stop #{idx + 1}"
+        return "Daily routine"
+
+    if group == "gifts":
+        if len(parts) > 1 and parts[1] in _TASTE_LABELS:
+            return f"Gifts · {_TASTE_LABELS[parts[1]]}"
+        return "Gifts"
+
+    if group == "events":
+        if len(parts) > 1 and parts[1].isdigit():
+            idx = int(parts[1])
+            rows = character.get("events", []) if isinstance(character, dict) else []
+            event = rows[idx] if 0 <= idx < len(rows) and isinstance(rows[idx], dict) else {}
+            title = (event.get("name") or "").strip() or (f"{event.get('hearts')}-heart event" if event.get("hearts") is not None else f"Event #{idx + 1}")
+            extra = ""
+            if "beats" in parts:
+                b_pos = parts.index("beats")
+                if b_pos + 1 < len(parts) and parts[b_pos + 1].isdigit():
+                    extra = f" · Beat #{int(parts[b_pos + 1]) + 1}"
+                else:
+                    extra = " · Script"
+            elif "actors" in parts:
+                extra = " · Cast"
+            return f"Heart event · {title}{extra}"
+        return "Heart events"
+
+    if group == "relationships":
+        if len(parts) > 1 and parts[1].isdigit():
+            idx = int(parts[1])
+            rows = character.get("relationships", []) if isinstance(character, dict) else []
+            rel = rows[idx] if 0 <= idx < len(rows) and isinstance(rows[idx], dict) else {}
+            name = (rel.get("name") or "").strip() or f"#{idx + 1}"
+            return f"Relationship · {name}"
+        return "Relationships"
+
+    if group == "storyline":
+        if len(parts) > 2 and parts[1] == "chapters" and parts[2].isdigit():
+            return f"Storyline · Chapter #{int(parts[2]) + 1}"
+        return "Storyline"
+
+    if group == "life":
+        kind = parts[1] if len(parts) > 1 else ""
+        base = _LIFE_KIND_LABELS.get(kind, "Life rule")
+        if len(parts) > 2 and parts[2].isdigit():
+            idx = int(parts[2])
+            records = (character.get("life", {}) or {}).get(kind, []) if isinstance(character, dict) else []
+            rec = records[idx] if 0 <= idx < len(records) and isinstance(records[idx], dict) else {}
+            name = (rec.get("name") or "").strip() or f"#{idx + 1}"
+            extra = ""
+            if "stops" in parts:
+                s_pos = parts.index("stops")
+                if s_pos + 1 < len(parts) and parts[s_pos + 1].isdigit():
+                    extra = f" · Stop #{int(parts[s_pos + 1]) + 1}"
+            return f"{base} · {name}{extra}"
+        return base
+
+    if group == "world":
+        if len(parts) > 2 and parts[1] == "locations" and parts[2].isdigit():
+            idx = int(parts[2])
+            locations = world.get("locations", []) if isinstance(world, dict) else []
+            loc = locations[idx] if 0 <= idx < len(locations) and isinstance(locations[idx], dict) else {}
+            name = (loc.get("name") or "").strip() or f"Place #{idx + 1}"
+            extra = ""
+            if "entrance" in parts:
+                extra = " · Entrance"
+            elif "interior" in parts:
+                extra = " · Interior"
+            elif "map" in parts:
+                extra = " · Map"
+            return f"Home · {name}{extra}"
+        if len(parts) > 2 and parts[1] == "dependencies" and parts[2].isdigit():
+            return f"Home · Required mod #{int(parts[2]) + 1}"
+        return "Home"
+
+    if group == "artwork":
+        return "Portraits & sprites"
+
+    return _IDENTITY_LABELS.get(group, raw.replace("_", " ").replace(".", " · ").capitalize())
+
+
+def _extract_manifest_from_archive(payload, fallback_name):
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        entry = next(
+            (name for name in archive.namelist() if name.endswith("/manifest.json") or name == "manifest.json"),
+            f"[CP] {fallback_name}/manifest.json",
+        )
+        try:
+            return json.loads(archive.read(entry))
+        except (KeyError, ValueError):
+            return {}
+
+
+class _ElidingLabel(QLabel):
+    """Single-line label that shrinks cleanly and paints right-elided text while preserving text()."""
+
+    def sizeHint(self):
+        base = super().sizeHint()
+        text = self.text()
+        if not text:
+            return base
+        metrics_width = self.fontMetrics().horizontalAdvance(text) + 2 * self.margin() + 4
+        return QSize(max(base.width(), metrics_width), base.height())
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def displayed_text(self, width: int | None = None) -> str:
+        text = self.text()
+        if not text:
+            return ""
+        if width is None:
+            rect = self.contentsRect()
+            margin = self.margin()
+            width = rect.width() - 2 * margin
+        if width <= 0:
+            return ""
+        metrics = self.fontMetrics()
+        if metrics.horizontalAdvance(text) <= width:
+            return text
+        return metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        self.drawFrame(painter)
+        rect = self.contentsRect()
+        margin = self.margin()
+        if margin:
+            rect = rect.adjusted(margin, margin, -margin, -margin)
+        display = self.displayed_text(rect.width())
+        if display:
+            self.style().drawItemText(
+                painter,
+                rect,
+                int(self.alignment() | Qt.TextFlag.TextSingleLine),
+                self.palette(),
+                self.isEnabled(),
+                display,
+                self.foregroundRole(),
+            )
+        painter.end()
+
+
+class _BreadcrumbLabel(_ElidingLabel):
+    """Single-line breadcrumb that elides long prefixes while keeping the section suffix visible."""
+
+    def displayed_text(self, width: int | None = None) -> str:
+        text = self.text()
+        if not text:
+            return ""
+        if width is None:
+            rect = self.contentsRect()
+            margin = self.margin()
+            width = rect.width() - 2 * margin
+        if width <= 0:
+            return ""
+        metrics = self.fontMetrics()
+        if metrics.horizontalAdvance(text) <= width:
+            return text
+        if "  /  " in text:
+            prefix, suffix = text.split("  /  ", 1)
+            tail = f"  /  {suffix}"
+            remaining = width - metrics.horizontalAdvance(tail)
+            if remaining >= metrics.horizontalAdvance("…"):
+                elided_prefix = metrics.elidedText(prefix, Qt.TextElideMode.ElideRight, remaining)
+                candidate = f"{elided_prefix}{tail}"
+                if elided_prefix and metrics.horizontalAdvance(candidate) <= width:
+                    return candidate
+                if elided_prefix:
+                    overshoot = metrics.horizontalAdvance(candidate) - width
+                    tighter = metrics.elidedText(prefix, Qt.TextElideMode.ElideRight, max(0, remaining - overshoot))
+                    if tighter and metrics.horizontalAdvance(f"{tighter}{tail}") <= width:
+                        return f"{tighter}{tail}"
+        return metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
+
+
+class _ClickableFrame(QFrame):
+    """Compact panel that emits clicked on left-button release or Enter/Space."""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setProperty("pressed", False)
+
+    def _set_pressed(self, active: bool):
+        _set_widget_property(self, "pressed", bool(active))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._set_pressed(True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        was_pressed = bool(self.property("pressed"))
+        self._set_pressed(False)
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+            event.accept()
+            return
+        if was_pressed:
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        if self.property("pressed"):
+            self._set_pressed(False)
+        super().leaveEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 def scroll_page(page):
@@ -102,11 +415,129 @@ def _export_completion_message(filename, manifest):
 
 
 
+class ValidationIssueDelegate(QStyledItemDelegate):
+    """Render validation entries with clear severity bars, readable labels, and click-to-fix affordance."""
+
+    _THEMES = {
+        "error": ("Fix", "danger", "danger_soft", "danger_rule"),
+        "warning": ("Check", "warning", "warning_soft", "warning_rule"),
+        "success": ("Ready", "success", "success_soft", "success_rule"),
+    }
+
+    def _parts(self, index):
+        issue = index.data(Qt.ItemDataRole.UserRole) or {}
+        level = issue.get("level", "warning")
+        badge, fg_key, bg_key, rule_key = self._THEMES.get(level, self._THEMES["warning"])
+        label_text = index.data(Qt.ItemDataRole.UserRole + 2) or format_issue_field(issue.get("field", ""))
+        message = str(issue.get("message", ""))
+        field = str(issue.get("field", ""))
+        if field.split(".")[0] in ("export", "project", "source"):
+            cta = ""
+        elif level == "error":
+            cta = "Click to fix →"
+        elif level == "warning":
+            cta = "Review →"
+        else:
+            cta = "Open →"
+        return badge, COLORS[fg_key], COLORS[bg_key], COLORS[rule_key], label_text, message, cta
+
+    def sizeHint(self, option, index):
+        _, _, _, _, label_text, message, _ = self._parts(index)
+        width = max(240, option.rect.width() - 28) if option.rect.width() > 60 else 480
+        title_font = QFont(option.font)
+        title_font.setBold(True)
+        body_font = QFont(option.font)
+        title_h = QFontMetrics(title_font).height()
+        body_rect = QFontMetrics(body_font).boundingRect(
+            QRect(0, 0, width, 1000),
+            Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
+            message,
+        )
+        return QSize(width + 28, max(60, title_h + body_rect.height() + 32))
+
+    def paint(self, painter, option, index):
+        badge, fg_hex, bg_hex, rule_hex, label_text, message, cta = self._parts(index)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        card_rect = option.rect.adjusted(2, 3, -2, -3)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        bg = QColor(COLORS["paper"] if selected else (COLORS["hover"] if hovered else bg_hex))
+        border = QColor(COLORS["outline"] if selected else rule_hex)
+        pen_width = 1.5 if selected else 1.0
+        inset = pen_width / 2.0
+        card_f = QRectF(card_rect).adjusted(inset, inset, -inset, -inset)
+        painter.setPen(QPen(border, pen_width))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(card_f, 4.0, 4.0)
+
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.fillRect(
+            QRect(
+                card_rect.left() + 4,
+                card_rect.top() + 5,
+                3,
+                max(8, card_rect.height() - 10),
+            ),
+            QColor(fg_hex),
+        )
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        inner = card_rect.adjusted(14, 7, -10, -7)
+        title_font = QFont(option.font)
+        title_font.setBold(True)
+        title_metrics = QFontMetrics(title_font)
+        title_h = title_metrics.height()
+
+        badge_font = QFont(option.font)
+        base_px = option.font.pixelSize()
+        badge_font.setPixelSize(max(11, base_px - 1) if base_px > 0 else 11)
+        badge_font.setBold(True)
+        badge_metrics = QFontMetrics(badge_font)
+        badge_w = badge_metrics.horizontalAdvance(badge) + 14
+        badge_h = max(title_h + 2, badge_metrics.height() + 4)
+        badge_rect = QRect(inner.left(), inner.top(), badge_w, badge_h)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(fg_hex))
+        painter.drawRoundedRect(QRectF(badge_rect), 3.0, 3.0)
+        painter.setFont(badge_font)
+        painter.setPen(QColor(COLORS["primary_text"]))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge)
+
+        cta_w = 0
+        if cta:
+            cta_font = QFont(option.font)
+            cta_font.setWeight(QFont.Weight.DemiBold)
+            cta_metrics = QFontMetrics(cta_font)
+            cta_w = cta_metrics.horizontalAdvance(cta) + 8
+            cta_rect = QRect(inner.right() - cta_w + 1, inner.top(), cta_w, badge_h)
+            painter.setFont(cta_font)
+            painter.setPen(QColor(fg_hex))
+            painter.drawText(cta_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, cta)
+
+        heading_left = badge_rect.right() + 8
+        heading_w = max(20, inner.right() - heading_left - cta_w - 4)
+        heading_rect = QRect(heading_left, inner.top(), heading_w, badge_h)
+        painter.setFont(title_font)
+        painter.setPen(QColor(COLORS["text"]))
+        elided_heading = title_metrics.elidedText(label_text, Qt.TextElideMode.ElideRight, heading_w)
+        painter.drawText(heading_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_heading)
+
+        body_top = badge_rect.bottom() + 5
+        body_rect = QRect(inner.left(), body_top, inner.width(), max(12, inner.bottom() - body_top + 1))
+        painter.setFont(option.font)
+        painter.setPen(QColor(COLORS["text"]))
+        painter.drawText(body_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap, message)
+        painter.restore()
+
+
 class ExportPage(QWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
         self.issues = []
+        self._last_errors = 1
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.tabs = QTabWidget()
@@ -117,22 +548,35 @@ class ExportPage(QWidget):
         root.setContentsMargins(0, 14, 10, 10)
         root.setSpacing(20)
         summary, content = card("Before they move to the valley")
-        self.summary = label("Check your character before exporting.", "profileName", True)
+        self.summary = label("Check your character before exporting.", "statusHeading", True)
         content.addWidget(self.summary)
         content.addWidget(label("These checks cover your project and artwork sizes. Walking routes and how scenes feel still need a look in the game.", "muted", True))
         actions = QHBoxLayout()
+        actions.setSpacing(10)
         actions.addWidget(button("Check again", self.refresh))
         actions.addStretch()
         self.export_button = button("Export for Stardew…", window.export_project, "primary")
         actions.addWidget(self.export_button)
+        self.export_install_button = button(
+            "Export && install to Stardew",
+            lambda: window.export_and_install_project(stay_on_current_tab=False),
+            "primary",
+        )
+        self.export_install_button.setToolTip("Export this character pack and install it straight into your Stardew Valley Mods folder.")
+        actions.addWidget(self.export_install_button)
         content.addLayout(actions)
         root.addWidget(summary)
         self.list = QListWidget()
         self.list.setWordWrap(True)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.list.setMinimumHeight(310)
-        self.list.setAccessibleName("Validation results; activate a result to open its editor")
+        self.list.setMinimumHeight(88)
+        self.list.setSpacing(2)
+        self.list.setItemDelegate(ValidationIssueDelegate(self.list))
+        self.list.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.list.setAccessibleName("Validation results; click or activate a result to open its editor")
+        self.list.itemClicked.connect(self.open_issue)
         self.list.itemActivated.connect(self.open_issue)
         root.addWidget(self.list)
         root.addWidget(label("WHAT GOES INTO YOUR GAME", "eyebrow"))
@@ -143,6 +587,16 @@ class ExportPage(QWidget):
         self.playtest = PlaytestPage(window)
         self.tabs.addTab(scroll_page(self.playtest), "Put in game && playtest")
         self.tabs.currentChanged.connect(self.refresh_tab)
+        self._sync_install_button()
+
+    def _sync_install_button(self):
+        install = game_connection().install()
+        has_mods = install is not None and bool(getattr(install, "mods", None))
+        self.export_install_button.setVisible(has_mods)
+        self.export_install_button.setEnabled(has_mods and self._last_errors == 0)
+        self.export_button.setObjectName("" if has_mods else "primary")
+        self.export_button.style().unpolish(self.export_button)
+        self.export_button.style().polish(self.export_button)
 
     def refresh_tab(self, index):
         if not self.window.loading:
@@ -157,70 +611,158 @@ class ExportPage(QWidget):
         self.list.clear()
         counts = {level: sum(issue["level"] == level for issue in self.issues) for level in ("error", "warning", "success")}
         errors, warnings = counts["error"], counts["warning"]
+        self._last_errors = errors
         self.summary.setText(f"{errors} {'thing' if errors == 1 else 'things'} to fix before they can move in." if errors else "Ready to meet you in Stardew Valley.")
         for issue in sorted(self.issues, key=lambda item: {"error": 0, "warning": 1, "success": 2}[item["level"]]):
             prefix = {"error": "Fix", "warning": "Check", "success": "Ready"}[issue["level"]]
-            item = QListWidgetItem(f"{prefix}  ·  {issue['field'].replace('_', ' ').capitalize()}\n{issue['message']}")
+            readable = format_issue_field(issue.get("field", ""), self.window.document)
+            item = QListWidgetItem(f"{prefix}  ·  {readable}\n{issue['message']}")
             item.setData(Qt.ItemDataRole.UserRole, issue)
-            item.setToolTip("Activate to open the related editor")
+            item.setData(Qt.ItemDataRole.UserRole + 2, readable)
+            item.setToolTip("Click to open the related editor")
             self.list.addItem(item)
         self.export_button.setEnabled(errors == 0)
+        self._sync_install_button()
+        self._sync_list_height()
         self.window.statusBar().showMessage(f"Checked · {errors} to fix · {warnings} to look at", 8000)
         return self.issues
 
+    def _sync_list_height(self):
+        count = self.list.count()
+        if count == 0:
+            self.list.setFixedHeight(88)
+            return
+        total = self.list.frameWidth() * 2 + 8
+        for row in range(count):
+            hint = self.list.sizeHintForRow(row)
+            total += max(60, hint) + self.list.spacing() * 2
+        self.list.setFixedHeight(max(88, total))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.list.count():
+            self._sync_list_height()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.list.count():
+            self._sync_list_height()
+
     def open_issue(self, item):
-        field = item.data(Qt.ItemDataRole.UserRole)["field"]
-        group = field.split(".")[0]
-        destination = {"dialogues": "dialogue", "schedule": "schedule", "gifts": "gifts", "events": "story", "relationships": "story", "storyline": "story", "portrait": "artwork", "sprite": "artwork", "appearances": "artwork", "life": "dialogue", "world": "home"}.get(group, "identity")
+        issue = item.data(Qt.ItemDataRole.UserRole) or {}
+        field = str(issue.get("field", ""))
+        parts = field.split(".")
+        group = parts[0]
+        if group in ("export", "project", "source"):
+            self.window.open_section("export")
+            self.tabs.setCurrentIndex(0)
+            return
+        if group == "life":
+            kind = parts[1] if len(parts) > 1 and parts[1] in self.window.life.editors else "dialogues"
+            self.window.open_life_editor(kind)
+            self.window.life.open_issue(field)
+            return
+        destination = {
+            "dialogues": "dialogue",
+            "schedule": "schedule",
+            "gifts": "gifts",
+            "events": "story",
+            "relationships": "story",
+            "storyline": "story",
+            "portrait": "artwork",
+            "sprite": "artwork",
+            "appearances": "artwork",
+            "artwork": "artwork",
+            "world": "home",
+            "interior": "home",
+        }.get(group, "identity")
         self.window.open_section(destination)
         if destination == "story":
             self.window.story.open_issue(field)
-        if group == "life":
-            self.window.life.open_issue(field)
         elif group == "dialogues":
             self.window.dialogue_tabs.setCurrentIndex(0)
+            if len(parts) > 1 and parts[1].isdigit():
+                row = int(parts[1])
+                if 0 <= row < self.window.dialogue.list.count():
+                    self.window.dialogue.list.setCurrentRow(row)
         elif group == "schedule":
             self.window.schedule_tabs.setCurrentIndex(0)
-        if destination == "home":
+            if len(parts) > 1 and parts[1].isdigit():
+                row = int(parts[1])
+                if 0 <= row < self.window.schedule.table.rowCount():
+                    col = _SCHEDULE_COLUMNS.get(parts[2], 0) if len(parts) > 2 else 0
+                    self.window.schedule.table.setCurrentCell(row, col)
+                    widget = self.window.schedule.table.cellWidget(row, col)
+                    if widget is not None:
+                        widget.setFocus()
+        elif group == "gifts":
+            if len(parts) > 1 and parts[1] in self.window.gifts.lists:
+                self.window.gifts.lists[parts[1]].setFocus()
+            elif len(parts) > 2 and parts[1] == "reactions" and parts[2] in self.window.gifts.reaction_fields:
+                self.window.gifts.reactions_toggle.setChecked(True)
+                self.window.gifts.reaction_fields[parts[2]].setFocus()
+        elif destination == "home":
             self.window.world.open_issue(field)
-        if destination == "artwork":
-            parts = field.split(".")
+        elif destination == "artwork":
             self.window.artwork.select_appearance(parts[1] if group == "appearances" and len(parts) > 1 else None)
-        if group in self.window.identity.fields:
-            self.window.identity.fields[group].setFocus()
-        if group in ("season", "day"):
-            self.window.identity.birthday.focus_selected()
-        if group == "dialogues" and "." in field:
-            try:
-                self.window.dialogue.list.setCurrentRow(int(field.split(".")[1]))
-            except ValueError:
-                pass
+        else:
+            if group in self.window.identity.fields:
+                self.window.identity.fields[group].setFocus()
+            if group in ("season", "day"):
+                self.window.identity.birthday.focus_selected()
 
 
 class NavigationDelegate(QStyledItemDelegate):
-    """Paint a small friendship heart on sidebar rows that track progress."""
+    """Paint a warm accent bar on the active row and a completion seal on progress rows."""
 
     def paint(self, painter, option, index):
         super().paint(painter, option, index)
+        if bool(option.state & QStyle.StateFlag.State_Selected):
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.fillRect(
+                QRect(
+                    option.rect.left() + 5,
+                    option.rect.top() + 6,
+                    3,
+                    max(8, option.rect.height() - 12),
+                ),
+                QColor(COLORS["accent"]),
+            )
+            painter.restore()
         done = index.data(PROGRESS_ROLE)
         if done is None:
             return
-        from . import skin
-        piece = skin.current_pieces().get("heart_full" if done else "heart_empty")
-        if piece is None:
-            return
+        if done is True:
+            seal_state = "done"
+        elif index.data(NEXT_ROLE) is True:
+            seal_state = "next"
+        else:
+            seal_state = "todo"
+        device = painter.device()
+        dpr = (
+            max(1.0, float(device.devicePixelRatioF()))
+            if device is not None and hasattr(device, "devicePixelRatioF")
+            else 1.0
+        )
+        pixmap = craft_icons.completion_seal_pixmap(seal_state, size=16, dpr=dpr)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.drawPixmap(option.rect.right() - 24, option.rect.center().y() - 6, 14, 12, QPixmap(str(piece.path)))
+        painter.drawPixmap(option.rect.right() - 23, option.rect.center().y() - 8, pixmap)
         painter.restore()
 
 
 class MainWindow(QMainWindow):
     def __init__(self, path=None, *, auto_download_icons=False, preload_story=True, show_welcome=False):
+        app = QApplication.instance()
+        if app is not None and app.font().family() == "Sans Serif":
+            ensure_readable_font(app)
         super().__init__()
         self.auto_download_icons = auto_download_icons
         self.preload_story = preload_story
         self._closing_after_download = False
+        self._closing_after_designer = False
+        self._global_connections = []
         self.document = new_project()
         if preload_story and not path:
             self.document["character"]["events"] = new_romance_events(self.document["character"])
@@ -232,16 +774,27 @@ class MainWindow(QMainWindow):
         self.room_save_issue = None
         self._last_saved_at = None
         self._theme_notices = set()
+        self._cached_catalog_source = None
+        self._cached_catalog_copy = None
+        self._cached_catalog_shared = None
+        self._last_validation_issues = None
+        self._cached_artwork_valid = None
+        self._section_shortcuts = []
+        self._sidebar_visible = _saved_sidebar_visible()
         self.autosave = AutosaveController(self)
         self.project_history = ProjectHistoryController(self)
         self.setWindowIcon(heart_icon())
         self.setMinimumSize(1020, 700)
         self.resize(1360, 900)
+        self._restore_window_geometry()
         self.build_workspace()
         self.designer = DesignerPanel(self)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.designer)
         self.designer.setVisible(self.designer.remembered_visible())
+        self.designer.visibilityChanged.connect(self._sync_designer_toggle)
+        self._sync_designer_toggle(not self.designer.isHidden())
         self.build_menus()
+        self._install_section_shortcuts()
         self._workspace = self.takeCentralWidget()
         self.welcome = WelcomePage(self)
         self.root_stack = QStackedWidget()
@@ -249,16 +802,175 @@ class MainWindow(QMainWindow):
         self.root_stack.addWidget(self._workspace)
         self.setCentralWidget(self.root_stack)
         self.root_stack.setCurrentWidget(self._workspace)
-        game_connection().changed.connect(self._game_changed)
-        # Notice a game drive plugged in (or removed) while MEETC#TE was in the background.
-        QApplication.instance().applicationStateChanged.connect(self._application_state_changed)
+        self._global_connections.append(game_connection().changed.connect(self._game_changed))
+        if app is not None:
+            self._global_connections.append(app.applicationStateChanged.connect(self._application_state_changed))
+        self._refresh_game_indicator()
         self.load_document(self.document)
         if path:
             self.open_path(path)
         elif show_welcome:
             self.root_stack.setCurrentWidget(self.welcome)
             self.designer.set_workspace_visible(False)
+        else:
+            if self._sidebar_visible:
+                self.navigation.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._sync_workspace_actions()
+        self.update_title()
         self.show_theme_notice()
+
+    def _restore_window_geometry(self):
+        settings = game_import.game_import_settings()
+        if not hasattr(settings, "value"):
+            return
+        value = settings.value(WINDOW_GEOMETRY_KEY)
+        if isinstance(value, (QByteArray, bytes, bytearray)) and len(value) > 0:
+            self.restoreGeometry(QByteArray(value))
+
+    def _save_window_geometry(self):
+        if self.isMinimized():
+            return
+        settings = game_import.game_import_settings()
+        if not hasattr(settings, "setValue"):
+            return
+        settings.setValue(WINDOW_GEOMETRY_KEY, self.saveGeometry())
+        if hasattr(settings, "sync"):
+            settings.sync()
+
+    def workspace_active(self):
+        return not hasattr(self, "root_stack") or self.root_stack.currentWidget() is not self.welcome
+
+    def _sync_workspace_actions(self):
+        in_workspace = self.workspace_active()
+        for action in (
+            getattr(self, "save_action", None),
+            getattr(self, "save_copy_action", None),
+            getattr(self, "play_action", None),
+            getattr(self, "designer_action", None),
+            getattr(self, "sidebar_action", None),
+        ):
+            if action is not None:
+                action.setEnabled(in_workspace)
+        for shortcut in self._section_shortcuts:
+            shortcut.setEnabled(in_workspace)
+        self.project_history.sync()
+
+    def _install_section_shortcuts(self):
+        self._section_shortcuts = []
+        for idx, (key, *_) in enumerate(SECTIONS, start=1):
+            if idx > 9:
+                break
+            shortcut = QShortcut(QKeySequence(f"Ctrl+{idx}"), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(lambda k=key: self.open_section(k) if self.workspace_active() else None)
+            self._section_shortcuts.append(shortcut)
+
+    def _sync_designer_toggle(self, visible):
+        toggle = getattr(self, "designer_toggle_button", None)
+        if toggle is not None and isValid(toggle):
+            toggle.blockSignals(True)
+            toggle.setChecked(bool(visible))
+            toggle.blockSignals(False)
+
+    def toggle_designer(self):
+        if not self.workspace_active():
+            return
+        visible = self.designer.isHidden()
+        self.designer.setVisible(visible)
+        if visible:
+            self.designer.raise_()
+        self.designer.remember_visible(visible)
+        self._sync_designer_toggle(visible)
+
+    def sidebar_visible(self) -> bool:
+        return self._sidebar_visible
+
+    def set_sidebar_visible(self, visible: bool, *, remember: bool = True):
+        visible = bool(visible)
+        self._sidebar_visible = visible
+        self.sidebar.setVisible(visible)
+        self._sync_sidebar_chrome()
+        if remember:
+            settings = game_import.game_import_settings()
+            if hasattr(settings, "setValue"):
+                settings.setValue(SIDEBAR_VISIBLE_KEY, visible)
+                if hasattr(settings, "sync"):
+                    settings.sync()
+
+    def toggle_sidebar(self):
+        if not self.workspace_active():
+            return
+        self.set_sidebar_visible(not self._sidebar_visible)
+
+    def _current_section(self, index=None):
+        row = self.navigation.currentRow() if index is None else index
+        if not 0 <= row < len(SECTIONS):
+            row = 0
+        return SECTIONS[row]
+
+    def _update_breadcrumb(self, index=None, *, name=None):
+        key, section_title, _, _ = self._current_section(index)
+        character_name = name if name is not None else (self.document["character"].get("name") or "Your character")
+        full_crumb = f"{character_name.upper()}  /  {section_title.upper()}"
+        crumb_text = full_crumb if self._sidebar_visible else f"{character_name.upper()}  /"
+        self.breadcrumb.setText(crumb_text)
+        self.breadcrumb.setToolTip(full_crumb)
+        self.section_jump_button.setIcon(navigation_icon(key))
+        self.section_jump_button.setText(section_title.replace("&", "&&"))
+        self.section_jump_button.setVisible(not self._sidebar_visible)
+
+    def _sync_sidebar_chrome(self):
+        self.sidebar_toggle_button.setIcon(
+            craft_icons.sidebar_toggle_icon(collapsed=not self._sidebar_visible, size=18)
+        )
+        shortcut = _shortcut_text("Ctrl+B")
+        self.sidebar_toggle_button.setToolTip(
+            f"Hide sidebar ({shortcut})" if self._sidebar_visible else f"Show sidebar ({shortcut})"
+        )
+        self.breadcrumb.setSizePolicy(
+            QSizePolicy.Policy.Expanding if self._sidebar_visible else QSizePolicy.Policy.Maximum,
+            QSizePolicy.Policy.Preferred,
+        )
+        if hasattr(self, "_topbar_spacer"):
+            self._topbar_spacer.changeSize(
+                0,
+                0,
+                QSizePolicy.Policy.Fixed if self._sidebar_visible else QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Minimum,
+            )
+            self._topbar_layout.invalidate()
+        action = getattr(self, "sidebar_action", None)
+        if action is not None and isValid(action):
+            action.blockSignals(True)
+            action.setChecked(self._sidebar_visible)
+            action.blockSignals(False)
+        self._update_breadcrumb()
+
+    def _populate_section_jump_menu(self):
+        menu = self.section_jump_menu
+        menu.clear()
+        current_key = self._current_section()[0]
+        for key, title, _, _ in SECTIONS:
+            label_text = title.replace("&", "&&")
+            if key == current_key:
+                label_text = f"{label_text} ✓"
+            action = menu.addAction(navigation_icon(key), label_text)
+            action.setData(key)
+            action.triggered.connect(lambda _checked=False, target=key: self.open_section(target))
+        menu.addSeparator()
+        menu.addAction("← All characters", self.show_home)
+
+    def _refresh_game_indicator(self):
+        indicator = getattr(self, "game_status_button", None)
+        if indicator is None or not isValid(indicator):
+            return
+        connection = game_connection()
+        short_fn = getattr(connection, "short_status", None)
+        text = short_fn() if callable(short_fn) else connection.message()
+        if not text:
+            text = "Stardew Valley not connected"
+        indicator.setText(text)
+        indicator.setToolTip(f"{connection.message()}\n{connection.tools_message()}\nClick to change Stardew Valley folder.")
 
     def build_workspace(self):
         central = QWidget()
@@ -269,73 +981,152 @@ class MainWindow(QMainWindow):
         root.setSpacing(0)
         sidebar = QWidget()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(272)
+        sidebar.setFixedWidth(244)
+        self.sidebar = sidebar
         side = QVBoxLayout(sidebar)
-        side.setContentsMargins(10, 24, 10, 16)
-        side.setSpacing(8)
-        brand = QHBoxLayout()
-        brand.setSpacing(9)
+        side.setContentsMargins(12, 12, 12, 10)
+        side.setSpacing(4)
+        self.brand_header = _ClickableFrame()
+        self.brand_header.setObjectName("brandPlaque")
+        self.brand_header.setToolTip(f"Return to all characters ({_shortcut_text('Ctrl+Shift+H')})")
+        self.brand_header.setAccessibleName("Return to all characters")
+        self.brand_header.clicked.connect(self.show_home)
+        brand = QHBoxLayout(self.brand_header)
+        brand.setContentsMargins(6, 3, 6, 3)
+        brand.setSpacing(7)
         icon = label("")
-        icon.setPixmap(heart_icon().pixmap(28, 28))
-        icon.setFixedSize(28, 28)
-        brand.addWidget(icon)
-        brand.addWidget(label("MEETC#TE", "brand"))
+        icon.setPixmap(heart_icon(24).pixmap(24, 24))
+        icon.setFixedSize(24, 24)
+        brand.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        brand.addWidget(label("MEETC#TE", "brand"), 0, Qt.AlignmentFlag.AlignVCenter)
         brand.addStretch()
-        side.addLayout(brand)
-        side.addSpacing(18)
-        new_button = button("+  New character", self.start_new_character, "sidebarAction")
-        new_button.setMinimumHeight(34)
-        side.addWidget(new_button)
-        open_button = button("Open a project…", self.open_dialog, "sidebarOpen")
-        open_button.setMinimumHeight(30)
-        side.addWidget(open_button)
-        side.addSpacing(8)
+        side.addWidget(self.brand_header)
+        self.home_button = button("← All characters", self.show_home, "sidebarOpen")
+        self.home_button.setToolTip(f"Back to your character library ({_shortcut_text('Ctrl+Shift+H')})")
+        self.home_button.setMinimumHeight(26)
+        side.addWidget(self.home_button)
+        sidebar_actions = QHBoxLayout()
+        sidebar_actions.setContentsMargins(0, 0, 0, 0)
+        sidebar_actions.setSpacing(6)
+        self.new_button = button("+ New", self.start_new_character, "sidebarCompact")
+        self.new_button.setToolTip(f"Create a new character ({_shortcut_text(QKeySequence.StandardKey.New)})")
+        self.new_button.setAccessibleName("New character")
+        self.new_button.setMinimumHeight(28)
+        self.open_button = button("Open…", self.open_dialog, "sidebarCompact")
+        self.open_button.setToolTip(f"Open an existing project ({_shortcut_text(QKeySequence.StandardKey.Open)})")
+        self.open_button.setAccessibleName("Open a project")
+        self.open_button.setMinimumHeight(28)
+        sidebar_actions.addWidget(self.new_button, 1)
+        sidebar_actions.addWidget(self.open_button, 1)
+        side.addLayout(sidebar_actions)
+        side.addSpacing(2)
         sidebar_separator = QFrame()
         sidebar_separator.setObjectName("sidebarSeparator")
         sidebar_separator.setFixedHeight(1)
         side.addWidget(sidebar_separator)
-        side.addSpacing(8)
-        side.addWidget(label("YOUR WORKSPACE", "eyebrow"))
+        side.addSpacing(2)
+
+        self.character_badge = _ClickableFrame()
+        self.character_badge.setObjectName("panel")
+        self.character_badge.setProperty("clickable", True)
+        self.character_badge.setToolTip("View character overview")
+        self.character_badge.clicked.connect(lambda: self.open_section("overview"))
+        badge_layout = QHBoxLayout(self.character_badge)
+        badge_layout.setContentsMargins(9, 5, 9, 5)
+        badge_layout.setSpacing(9)
+        self.sidebar_portrait = PortraitFrame(32)
+        badge_layout.addWidget(self.sidebar_portrait, 0, Qt.AlignmentFlag.AlignVCenter)
+        badge_text = QVBoxLayout()
+        badge_text.setSpacing(1)
+        self.sidebar_character_name = _ElidingLabel("New character")
+        self.sidebar_character_name.setTextFormat(Qt.TextFormat.PlainText)
+        self.sidebar_character_name.setObjectName("sidebarName")
+        self.sidebar_character_name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.sidebar_character_name.setToolTip("New character")
+        badge_text.addWidget(self.sidebar_character_name)
+        self.sidebar_character_hearts = label("0/8 ♥", "hint")
+        badge_text.addWidget(self.sidebar_character_hearts)
+        badge_layout.addLayout(badge_text, 1)
+        side.addWidget(self.character_badge)
+
+        workspace_eyebrow = label("YOUR WORKSPACE", "eyebrow")
+        workspace_eyebrow.setContentsMargins(8, 2, 0, 0)
+        side.addWidget(workspace_eyebrow)
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
         self.navigation.setAccessibleName("Editor sections")
-        self.navigation.setSpacing(1)
+        self.navigation.setSpacing(0)
         self.navigation.setIconSize(QSize(20, 20))
         self.navigation.setItemDelegate(NavigationDelegate(self.navigation))
         for key, title, _, _ in SECTIONS:
             item = QListWidgetItem(navigation_icon(key), title)
-            item.setSizeHint(QSize(176, 36))
             item.setToolTip(title)
             self.navigation.addItem(item)
+        self._sync_navigation_row_heights()
         self.navigation.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.navigation.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.navigation.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         side.addWidget(self.navigation, 1)
-        side.addSpacing(4)
         side.addWidget(label("Your characters stay on your computer. An unofficial fan tool for Stardew Valley.", "hint", True))
         root.addWidget(sidebar)
+        self.sidebar.setVisible(self._sidebar_visible)
         main = QVBoxLayout()
-        main.setContentsMargins(20, 22, 20, 0)
-        main.setSpacing(18)
+        main.setContentsMargins(26, 18, 26, 0)
+        main.setSpacing(14)
         root.addLayout(main, 1)
         top = QHBoxLayout()
-        top.setSpacing(12)
-        self.breadcrumb = label("YOUR CHARACTER  /  IDENTITY", "breadcrumb")
-        top.addWidget(self.breadcrumb)
-        top.addStretch()
+        top.setSpacing(8)
+        self._topbar_layout = top
+        self.sidebar_toggle_button = button("", self.toggle_sidebar, "sidebarToggle")
+        self.sidebar_toggle_button.setFixedSize(32, 32)
+        self.sidebar_toggle_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.sidebar_toggle_button.setIconSize(QSize(18, 18))
+        self.sidebar_toggle_button.setAccessibleName("Toggle sidebar")
+        top.addWidget(self.sidebar_toggle_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.breadcrumb = _BreadcrumbLabel("YOUR CHARACTER  /  OVERVIEW")
+        self.breadcrumb.setTextFormat(Qt.TextFormat.PlainText)
+        self.breadcrumb.setObjectName("breadcrumb")
+        self.breadcrumb.setMinimumWidth(0)
+        self.breadcrumb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        top.addWidget(self.breadcrumb, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.section_jump_button = button("", lambda: None, "crumbJump")
+        self.section_jump_button.setFixedHeight(32)
+        self.section_jump_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.section_jump_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.section_jump_button.setIconSize(QSize(16, 16))
+        self.section_jump_button.setToolTip("Jump to another section")
+        self.section_jump_button.setAccessibleName("Jump to section")
+        self.section_jump_menu = QMenu(self.section_jump_button)
+        self.section_jump_menu.aboutToShow.connect(self._populate_section_jump_menu)
+        self.section_jump_button.setMenu(self.section_jump_menu)
+        top.addWidget(self.section_jump_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._topbar_spacer = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        top.addItem(self._topbar_spacer)
+        self.designer_toggle_button = button("AI designer", self.toggle_designer, "designerToggle")
+        self.designer_toggle_button.setIcon(craft_icons.sparkle_icon(16))
+        self.designer_toggle_button.setIconSize(QSize(16, 16))
+        self.designer_toggle_button.setCheckable(True)
+        self.designer_toggle_button.setFixedHeight(32)
+        self.designer_toggle_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.designer_toggle_button.setToolTip(f"Show or hide the AI designer ({_shortcut_text('Ctrl+Shift+A')})")
+        top.addWidget(self.designer_toggle_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.save_state = label("Unsaved project", "saveState")
         self.save_state.setAccessibleName("Project save status")
-        top.addWidget(self.save_state)
+        self.save_state.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        top.addWidget(self.save_state, 0, Qt.AlignmentFlag.AlignVCenter)
         self.save_button = button("Save", self.save, "primary")
-        self.save_button.setMinimumHeight(34)
-        top.addWidget(self.save_button)
+        self.save_button.setProperty("topbar", True)
+        self.save_button.setFixedHeight(32)
+        self.save_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        top.addWidget(self.save_button, 0, Qt.AlignmentFlag.AlignVCenter)
         main.addLayout(top)
+        self._sync_sidebar_chrome()
         separator = QFrame()
         separator.setObjectName("workspaceSeparator")
         separator.setFixedHeight(1)
         main.addWidget(separator)
         heading = QVBoxLayout()
-        heading.setSpacing(6)
+        heading.setSpacing(4)
         self.title_label = label(SECTIONS[0][2], "title", True)
         self.subtitle = label(SECTIONS[0][3], "muted", True)
         heading.addWidget(self.title_label)
@@ -384,6 +1175,10 @@ class MainWindow(QMainWindow):
         main.addWidget(self.stack, 1)
         self.navigation.currentRowChanged.connect(self.navigate)
         self.navigation.setCurrentRow(0)
+        self.game_status_button = button("", self.find_game, "quiet")
+        self.game_status_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.game_status_button.setAccessibleName("Stardew Valley connection status")
+        self.statusBar().addPermanentWidget(self.game_status_button)
         self.statusBar().addPermanentWidget(label("MEETC#TE  " + __version__, "hint"))
         self._progress_timer = QTimer(self)
         self._progress_timer.setSingleShot(True)
@@ -420,11 +1215,16 @@ class MainWindow(QMainWindow):
             action.triggered.connect(callback)
             file_menu.addAction(action)
             if callback == self.save:
+                self.save_action = action
                 self.autosave_action = QAction("Save &automatically", self)
                 self.autosave_action.setCheckable(True)
                 self.autosave_action.setChecked(self.autosave.enabled)
                 self.autosave_action.toggled.connect(self.toggle_autosave)
                 file_menu.addAction(self.autosave_action)
+            elif callback == self.save_as:
+                self.save_copy_action = action
+            elif callback == self.open_play:
+                self.play_action = action
         file_menu.addSeparator()
         close = QAction("&Close", self)
         close.setShortcut(QKeySequence.StandardKey.Close)
@@ -437,8 +1237,14 @@ class MainWindow(QMainWindow):
         view_menu.addAction(find)
         self.designer_action = self.designer.toggleViewAction()
         self.designer_action.setText("&AI designer")
+        self.designer_action.setShortcut("Ctrl+Shift+A")
         self.designer_action.triggered.connect(self.designer.remember_visible)
         view_menu.addAction(self.designer_action)
+        self.sidebar_action = view_menu.addAction("&Show sidebar")
+        self.sidebar_action.setCheckable(True)
+        self.sidebar_action.setShortcut("Ctrl+B")
+        self.sidebar_action.setChecked(self._sidebar_visible)
+        self.sidebar_action.toggled.connect(lambda checked: self.set_sidebar_visible(checked))
         self.designer_setup_action = QAction("Set up AI designer…", self)
         self.designer_setup_action.triggered.connect(self.designer.open_setup)
         view_menu.addAction(self.designer_setup_action)
@@ -446,6 +1252,7 @@ class MainWindow(QMainWindow):
         self.easy_read_action = QAction("&Easier-to-read text", self)
         self.easy_read_action.setCheckable(True)
         self.easy_read_action.setChecked(easy_read_enabled())
+        self.easy_read_action.setShortcut("Ctrl+Shift+R")
         self.easy_read_action.toggled.connect(self.toggle_easy_read)
         view_menu.addAction(self.easy_read_action)
         help_menu = self.menuBar().addMenu("&Help")
@@ -502,8 +1309,7 @@ class MainWindow(QMainWindow):
             return
         self.stack.setCurrentIndex(index)
         key, name, title, subtitle = SECTIONS[index]
-        character_name = self.document["character"].get("name") or "Your character"
-        self.breadcrumb.setText(character_name.upper() + "  /  " + name.upper())
+        self._update_breadcrumb(index)
         self.title_label.setText(title)
         self.subtitle.setText(subtitle)
         self.title_label.setVisible(key not in UNTITLED_SECTIONS)
@@ -511,13 +1317,19 @@ class MainWindow(QMainWindow):
         if self.loading:
             return
         if key == "overview":
-            self.overview.refresh(project_progress(self.document), blockers=self.validate_project())
+            self.refresh_progress(validate=True)
         elif key == "export":
             self.export_page.refresh_tab(self.export_page.tabs.currentIndex())
         elif key == "story":
             self.story.refresh_context()
             self.events.update_preview()
-        elif key in ("dialogue", "schedule"):
+        elif key == "dialogue":
+            self.dialogue.update_preview()
+            self.life.refresh_context()
+            for editor in self.life.editors.values():
+                if hasattr(editor, "box"):
+                    editor.update_box()
+        elif key == "schedule":
             self.life.refresh_context()
         elif key == "home":
             self.world.activate_workspace()
@@ -526,7 +1338,30 @@ class MainWindow(QMainWindow):
         if not self.loading:
             self.project_history.record_current()
 
+    def _sync_catalog_cache(self):
+        raw = self.gifts.custom_catalog
+        if raw is None:
+            self._cached_catalog_source = None
+            self._cached_catalog_copy = None
+            self._cached_catalog_shared = None
+            return None
+        if raw is not self._cached_catalog_source:
+            plain = deepcopy(raw)
+            self._cached_catalog_source = raw
+            self._cached_catalog_copy = plain
+            self._cached_catalog_shared = _SharedCatalog(plain)
+        return self._cached_catalog_copy
+
+    def _shared_catalog(self, catalog):
+        if isinstance(catalog, _SharedCatalog):
+            return catalog
+        if self._cached_catalog_copy is not None and catalog is self._cached_catalog_copy:
+            return self._cached_catalog_shared
+        return _SharedCatalog(deepcopy(catalog))
+
     def collect(self):
+        if hasattr(self, "playtest"):
+            self.playtest.flush_notes()
         self.document["character"].update(self.identity.dump())
         self.document["character"].update(
             dialogues=self.dialogue.dump(), schedule=self.schedule.dump(), gifts=self.gifts.dump(),
@@ -534,7 +1369,7 @@ class MainWindow(QMainWindow):
         )
         self.document["character"].update(self.story.dump())
         self.document["world"] = self.world.dump()
-        snapshot = self.gifts.catalog_snapshot()
+        snapshot = self._sync_catalog_cache()
         if snapshot is None:
             self.document.pop("item_catalog", None)
         else:
@@ -543,10 +1378,11 @@ class MainWindow(QMainWindow):
     def content_changed(self):
         if self.loading:
             return
+        self._last_validation_issues = None
         self.collect()
         self.refresh_locations()
         self.world.refresh_home_actions()
-        self.project_history.record_current()
+        self.project_history.record(self.project_snapshot(collect=False))
         self._progress_timer.start()
 
     def history_record_editors(self):
@@ -561,10 +1397,14 @@ class MainWindow(QMainWindow):
                 self.events.phases.currentIndex(), *selected, self.schedule.table.currentRow(),
                 self.schedule.table.currentColumn(), self.playtest.current_test)
 
-    def project_snapshot(self):
+    def project_snapshot(self, *, collect=True):
         """Read all editors, including the uncommitted Home draft, without closing it."""
-        self.collect()
-        return self._history_form(self.world.history_snapshot(self.document))
+        if collect:
+            self.collect()
+        prepared = self.document
+        if "item_catalog" in prepared:
+            prepared = {**prepared, "item_catalog": self._shared_catalog(prepared["item_catalog"])}
+        return self._history_form(self.world.history_snapshot(prepared))
 
     @staticmethod
     def _history_form(document):
@@ -577,19 +1417,83 @@ class MainWindow(QMainWindow):
             snapshot.pop("creator", None)
         return snapshot
 
+    @staticmethod
+    def _artwork_valid_from_issues(issues):
+        if issues is None:
+            return None
+        for issue in issues:
+            if issue.get("level") != "error":
+                continue
+            field = str(issue.get("field", ""))
+            if field in ("portrait", "sprite", "artwork") or field.startswith("appearances."):
+                return False
+        return True
+
+    def _artwork_valid_quick(self):
+        artwork = self.document.get("artwork", {})
+        if not isinstance(artwork, dict) or (not artwork.get("portrait") and not artwork.get("sprite")):
+            return None
+        if not self.project_file:
+            return False
+        path_issues = []
+        portrait, sprite = self.artwork_paths(issues=path_issues)
+        if path_issues:
+            return False
+        romanceable = bool(self.document["character"].get("romanceable", True))
+        if portrait is not None:
+            try:
+                info = inspect_artwork(portrait)
+            except ArtworkValidationError:
+                return False
+            if info["width"] != 128 or info["height"] < 192 or info["height"] % 64 != 0:
+                return False
+        if sprite is not None:
+            try:
+                info = inspect_artwork(sprite)
+            except ArtworkValidationError:
+                return False
+            min_h = 416 if romanceable else 128
+            if info["width"] != 64 or info["height"] < min_h or info["height"] % 32 != 0:
+                return False
+        return True
+
     def project_edited(self):
         """Called by project history after each recorded change, undo or redo."""
         self.autosave.schedule()
         self.update_title()
+        if not self.loading:
+            self._progress_timer.start()
 
-    def refresh_progress(self):
-        """Update sidebar hearts and the Overview from the current document."""
-        steps = project_progress(self.document)
+    def refresh_progress(self, *, validate=False, blockers=None):
+        """Update sidebar hearts, character badge, and the Overview from the current document."""
+        self._progress_timer.stop()
+        if blockers is None:
+            if validate or (not self.loading and self.stack.currentIndex() == SECTION_INDEX["overview"]):
+                blockers = self.validate_project()
+            else:
+                blockers = self._last_validation_issues
+        artwork_valid = (
+            self._artwork_valid_from_issues(blockers)
+            if blockers is not None
+            else self._artwork_valid_quick()
+        )
+        steps = project_progress(self.document, artwork_valid=artwork_valid)
+        upcoming = next_step(steps)
+        upcoming_key = upcoming["key"] if upcoming is not None else None
+        overview_item = self.navigation.item(SECTION_INDEX["overview"])
+        if overview_item is not None:
+            overview_item.setData(NEXT_ROLE, False)
         for step in steps:
             item = self.navigation.item(SECTION_INDEX[step["key"]])
             item.setData(PROGRESS_ROLE, step["done"])
+            item.setData(NEXT_ROLE, step["key"] == upcoming_key)
             item.setToolTip(f"{step['title']} · {step['status']}")
-        self.overview.refresh(steps)
+        earned = hearts_earned(steps)
+        name = self.document["character"].get("name") or "New character"
+        self.sidebar_character_name.setText(name)
+        self.sidebar_character_name.setToolTip(name)
+        self.sidebar_character_hearts.setText(f"{earned}/{len(steps)} ♥")
+        self.overview.refresh(steps, blockers=blockers)
         return steps
 
     def external_project_changed(self):
@@ -628,26 +1532,41 @@ class MainWindow(QMainWindow):
         external = {key: deepcopy(value) for key, value in self.document.get("creator", {}).items()
                     if key in EXTERNAL_HISTORY_FIELDS}
         self.loading = True
+        self._last_validation_issues = None
         try:
             self.document = deepcopy(snapshot)
+            restored_catalog = self.document.get("item_catalog")
+            if restored_catalog is None:
+                if self.gifts.custom_catalog is not None:
+                    self.gifts.load_catalog_snapshot(None)
+                self._cached_catalog_source = self._cached_catalog_copy = self._cached_catalog_shared = None
+            elif restored_catalog is self._cached_catalog_shared and self._cached_catalog_copy is not None:
+                self.document["item_catalog"] = self._cached_catalog_copy
+            else:
+                plain_catalog = deepcopy(dict(restored_catalog))
+                self.gifts.load_catalog_snapshot(plain_catalog)
+                self._sync_catalog_cache()
+                self.document["item_catalog"] = self._cached_catalog_copy or plain_catalog
             if external:
                 self.document.setdefault("creator", {}).update(external)
             character = self.document["character"]
+            self.refresh_locations()
             self.identity.load(character)
+            self.world.load(self.document.get("world", {}), from_history=True)
+            self.refresh_locations()
             self.dialogue.load(character["dialogues"])
             self.schedule.load(character["schedule"])
-            self.gifts.load_catalog_snapshot(self.document.get("item_catalog"))
             self.gifts.load(character["gifts"])
             self.story.load(character)
             self.life.load(character)
             self.story.refresh_context()
-            self.world.load(self.document.get("world", {}), from_history=True)
-            self.refresh_locations()
             for editor, identity, index in selections:
-                # Romance resolves missing/restored scenes within the active
-                # heart milestone during load. A flat-index fallback would
-                # jump to another milestone or clear a newly restored scene.
-                fallback = editor.current if editor is self.events and getattr(editor, "romance", False) else min(index, len(editor.records) - 1)
+                if editor is self.events and getattr(editor, "romance", False):
+                    fallback = editor.current
+                elif editor.records:
+                    fallback = max(0, min(index, len(editor.records) - 1))
+                else:
+                    fallback = -1
                 selected = next((row for row, record in enumerate(editor.records)
                                  if identity is not None and record.get("id") == identity),
                                 fallback)
@@ -662,8 +1581,8 @@ class MainWindow(QMainWindow):
                 editor.loading = True
                 try:
                     editor.apply_filter()
-                    # Keep the record being edited visible even if its restored
-                    # name no longer matches the search, as ordinary typing does.
+
+
                     if editor.list.currentItem() is not None:
                         editor.list.currentItem().setHidden(False)
                         if hasattr(editor, "no_matches"):
@@ -695,6 +1614,7 @@ class MainWindow(QMainWindow):
             self.world.activate_workspace()
         elif self.stack.currentIndex() == SECTION_INDEX["export"] and self.export_page.tabs.currentIndex() == 0:
             self.export_page.refresh()
+        self.refresh_progress()
         for widget, horizontal, vertical in scrolls:
             if isValid(widget):
                 widget.horizontalScrollBar().setValue(horizontal)
@@ -741,40 +1661,47 @@ class MainWindow(QMainWindow):
                 selector.set_extra_locations(locations)
 
     def artwork_changed(self):
+        self._last_validation_issues = None
         self.content_changed()
         self.update_portrait()
         self.story.refresh_context()
 
     def update_title(self):
+        if not self.workspace_active():
+            self.setWindowTitle("MEETC#TE")
+            self.setWindowModified(False)
+            return
         name = self.document["character"].get("name") or "Untitled character"
         self.setWindowTitle(f"{name}[*] — MEETC#TE")
-        section = SECTIONS[max(0, self.navigation.currentRow())][1]
-        self.breadcrumb.setText(name.upper() + "  /  " + section.upper())
+        self._update_breadcrumb(name=name)
+        self.sidebar_character_name.setText(name)
+        self.sidebar_character_name.setToolTip(name)
         self.setWindowModified(self.dirty)
-        text, tip, action = self._save_status()
+        text, tip, action, state = self._save_status()
         self.save_state.setText(text)
         self.save_state.setToolTip(tip)
+        _set_widget_property(self.save_state, "state", state)
         self.save_button.setText(action or "Save")
         self.save_button.setVisible(action is not None)
 
     def _save_status(self):
-        """Status text, its tooltip, and the save button's text (None hides the button)."""
+        """Status text, tooltip, save button text (None hides button), and semantic state."""
         if not self.project_file:
-            return ("Unsaved changes" if self.dirty else "New project"), "Choose Save to pick a portable project folder.", "Save"
+            return ("Unsaved changes" if self.dirty else "New project"), "Choose Save to pick a portable project folder.", "Save", ("saving" if self.dirty else "")
         where = str(self.project_file)
         if not self.autosave.enabled:
-            return ("Unsaved changes" if self.dirty else "Saved locally"), where, "Save"
+            return ("Unsaved changes" if self.dirty else "Saved locally"), where, "Save", ("saving" if self.dirty else "saved")
         if self.autosave_error:
-            return "Couldn't save your changes", self.autosave_error, "Try again"
+            return "Couldn't save your changes", self.autosave_error, "Try again", "error"
         if self.dirty and self.room_save_issue and not self.autosave.pending():
             return ("Saved, except the room you're editing",
-                    f"The room you're editing in Home isn't saved yet: {self.room_save_issue}", None)
+                    f"The room you're editing in Home isn't saved yet: {self.room_save_issue}", None, "error")
         if self.dirty:
-            return "Saving…", where, None
+            return "Saving…", where, None, "saving"
         if self._last_saved_at is not None:
             moment = self._last_saved_at
             where += f"\nLast saved at {moment.hour % 12 or 12}:{moment.minute:02d} {'AM' if moment.hour < 12 else 'PM'}"
-        return "All changes saved", where, None
+        return "All changes saved", where, None, "saved"
 
     def toggle_autosave(self, enabled):
         self.autosave.set_enabled(enabled)
@@ -815,8 +1742,8 @@ class MainWindow(QMainWindow):
         self.autosave_error = None
         self.room_save_issue = room_issue
         self._last_saved_at = datetime.now()
-        # Compare later edits with what was written: the whole live project, or
-        # everything except the room that could not be saved yet.
+
+
         saved = self.project_snapshot() if room_issue is None else self._history_form(self.document)
         self.project_history.mark_clean(saved)
         return room_issue is None
@@ -831,23 +1758,29 @@ class MainWindow(QMainWindow):
         if designer is not None:
             designer.reset_for_project()
         self.loading = True
+        self._progress_timer.stop()
         self.autosave.timer.stop()
         self.autosave_error = self.room_save_issue = self._last_saved_at = None
+        self._last_validation_issues = None
+        self._cached_artwork_valid = None
+        self._cached_catalog_source = self._cached_catalog_copy = self._cached_catalog_shared = None
         self.world.reset_workspace()
         self.document = deepcopy(document)
         self.project_file = project_path(path) if path else None
         self.dialogue.set_project_file(self.project_file)
         character = self.document["character"]
+        self.refresh_locations()
         self.identity.load(character)
+        self.world.load(self.document.get("world", {}))
+        self.refresh_locations()
         self.dialogue.load(character["dialogues"])
         self.schedule.load(character["schedule"])
         self.gifts.load_catalog_snapshot(document.get("item_catalog"))
+        self._sync_catalog_cache()
         self.gifts.load(character["gifts"])
         self.story.load(character)
         self.life.load(character)
         self.story.refresh_context()
-        self.world.load(self.document.get("world", {}))
-        self.refresh_locations()
         self.artwork.select_appearance()
         self.artwork.refresh()
         self.update_portrait()
@@ -857,7 +1790,6 @@ class MainWindow(QMainWindow):
         self.dialogue_tabs.setCurrentIndex(0)
         self.schedule_tabs.setCurrentIndex(0)
         self.export_page.tabs.setCurrentIndex(0)
-        self.refresh_progress()
         self.open_section("overview")
         self.navigate(SECTION_INDEX["overview"])
         self.playtest.refresh()
@@ -891,11 +1823,12 @@ class MainWindow(QMainWindow):
         except (ProjectError, ArtworkValidationError):
             path = None
             self.identity.portrait.set_image()
-        # Dialogue shows the character's own expressions on its feeling buttons and box.
+
+        self.sidebar_portrait.set_portrait(path)
         self.dialogue.set_portrait(path)
         for editor in self.life.editors.values():
             editor.set_portrait(path)
-        # Routine maps show the character standing at each stop.
+
         try:
             sprite = resolve_artwork(self.document, self.project_file, "sprite") if self.project_file else None
         except ProjectError:
@@ -905,6 +1838,8 @@ class MainWindow(QMainWindow):
             page.set_sprite(image)
 
     def confirm_discard(self):
+        if hasattr(self, "playtest"):
+            self.playtest.flush_notes()
         autosaving = bool(self.project_file) and self.autosave.enabled
         if self.dirty and autosaving:
             self.autosave.flush()
@@ -983,7 +1918,7 @@ class MainWindow(QMainWindow):
         self.load_document(document)
 
     def start_new_character(self):
-        """Ask only for a name, then save straight into the character library."""
+        """Ask for a name and optional starter archetype, then save straight into the character library."""
         if not self.confirm_discard():
             return False
         dialog = NewCharacterDialog(self)
@@ -991,13 +1926,13 @@ class MainWindow(QMainWindow):
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return False
             name, romanceable = dialog.values()
+            starter_id = dialog.starter_id()
+            open_designer = dialog.open_designer_after()
         finally:
             dialog.deleteLater()
-        document = new_project()
-        character = document["character"]
-        character.update(name=name, internal_name=internal_name_for(name), romanceable=romanceable)
-        if self.preload_story:
-            character["events"] = new_romance_events(character)
+        document = create_starter_project(name, starter_id=starter_id, romanceable=romanceable)
+        if not self.preload_story:
+            document["character"]["events"] = []
         self.load_document(document)
         try:
             destination = new_project_path(default_library_root(), name)
@@ -1007,28 +1942,45 @@ class MainWindow(QMainWindow):
             self.save_as()
         self.show_workspace()
         self.open_section("overview")
+        if open_designer:
+            self.open_designer()
         return True
 
     def show_workspace(self):
         self.root_stack.setCurrentWidget(self._workspace)
         self.designer.set_workspace_visible(True)
+        self._sync_workspace_actions()
+        self.update_title()
+        if self._sidebar_visible:
+            self.navigation.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def show_home(self):
         """Return to the welcome screen, offering to save first."""
         if not self.confirm_discard():
             return False
+        self._progress_timer.stop()
+        self.autosave.timer.stop()
+        designer = getattr(self, "designer", None)
+        if designer is not None and isValid(designer) and getattr(designer, "turn", None) is not None:
+            if getattr(designer, "session", None) is not None and hasattr(designer, "reset_for_project"):
+                designer.reset_for_project()
+            elif hasattr(designer, "_retire_active_turn"):
+                designer._retire_active_turn()
+        self._external_dirty = False
         self.dirty = False
-        self.update_title()
+        self.project_history.reset(self.project_snapshot())
         self.welcome.refresh()
         self.root_stack.setCurrentWidget(self.welcome)
         self.designer.set_workspace_visible(False)
+        self._sync_workspace_actions()
+        self.update_title()
         return True
 
     def _application_state_changed(self, state):
         if state == Qt.ApplicationState.ApplicationActive:
             game_connection().refresh()
         elif self.dirty:
-            # Leaving MEETC#TE is a natural moment to save.
+
             self.autosave.flush()
 
     def show_theme_notice(self):
@@ -1038,10 +1990,28 @@ class MainWindow(QMainWindow):
             self._theme_notices.add(notice)
             self.statusBar().showMessage(notice, 15000)
 
+    def _sync_navigation_row_heights(self):
+        row_height = 38 if easy_read_enabled() else 36
+        for row in range(self.navigation.count()):
+            item = self.navigation.item(row)
+            if item is not None:
+                item.setSizeHint(QSize(176, row_height))
+
+    def _refresh_theme_icons(self):
+        self.sidebar_toggle_button.setIcon(
+            craft_icons.sidebar_toggle_icon(collapsed=not self._sidebar_visible, size=18)
+        )
+        self.designer_toggle_button.setIcon(craft_icons.sparkle_icon(16))
+        self.section_jump_button.setIcon(navigation_icon(self._current_section()[0]))
+        self.navigation.viewport().update()
+
     def _game_changed(self):
         apply_theme(QApplication.instance())
         self.show_theme_notice()
-        self.welcome.refresh_game()
+        self._refresh_theme_icons()
+        self._refresh_game_indicator()
+        self.export_page._sync_install_button()
+        self.identity.birthday._refresh_icons()
         self.dialogue.set_project_file(self.project_file)
         for page in self.route_pages():
             page.set_map_source(self.route_map)
@@ -1051,6 +2021,8 @@ class MainWindow(QMainWindow):
     def toggle_easy_read(self, enabled):
         set_easy_read(enabled)
         apply_theme(QApplication.instance())
+        self._sync_navigation_row_heights()
+        self._refresh_theme_icons()
         self.show_theme_notice()
 
     def find_game(self):
@@ -1097,10 +2069,15 @@ class MainWindow(QMainWindow):
             return self.save_as()
         if self.autosave.enabled:
             saved = self.autosave.flush(force=True)
-            if not saved and self.autosave_error:
-                # Saving on request reports failures as it always has; automatic saves stay quiet.
-                self.show_error("Could not save project", self.autosave_error)
-            return saved
+            if not saved:
+                if self.autosave_error:
+                    self.show_error("Could not save project", self.autosave_error)
+                elif self.room_save_issue:
+                    self.show_error("Could not save the room you're editing", self.room_save_issue)
+                return False
+            self.update_title()
+            self.statusBar().showMessage("All changes saved", 5000)
+            return True
         return self.save_to(self.project_file)
 
     def save_as(self):
@@ -1194,8 +2171,8 @@ class MainWindow(QMainWindow):
             issues = [issue for issue in issues if issue["field"] not in invalid_paths and issue["level"] != "success"] + path_issues
         try:
             authored = deepcopy({key: val for key, val in self.document["character"].items() if key in EDITABLE_FIELDS})
-            # Portable projects may carry extension metadata. Validate only the
-            # editable fields here, while keeping the full records in storage.
+
+
             nested_fields = {
                 "dialogues": {"id", "trigger", "text"},
                 "schedule": {"id", "time", "location", "x", "y", "facing", "activity"},
@@ -1215,15 +2192,27 @@ class MainWindow(QMainWindow):
                      if self.gifts.key(value) not in vanilla_ids}
         if nonvanilla:
             issues.append({"level": "warning", "field": "gifts", "message": "Some gift references are outside the bundled vanilla catalog. If they come from mods, players need those mods too. The item snapshot does not identify their owning mod; declare required dependencies before sharing the pack."})
+        self._last_validation_issues = issues
+        self._cached_artwork_valid = self._artwork_valid_from_issues(issues)
         return issues
 
-    def export_project(self):
-        self.open_section("export")
-        self.export_page.tabs.setCurrentIndex(0)
+    def _write_archive_payload(self, path, payload):
+        output = QSaveFile(str(path))
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise OSError(output.errorString())
+        if output.write(payload) != len(payload) or not output.commit():
+            raise OSError(output.errorString())
+
+    def export_project(self, *, stay_on_current_tab=False):
+        if not stay_on_current_tab:
+            self.open_section("export")
+            self.export_page.tabs.setCurrentIndex(0)
         issues = self.export_page.refresh()
         if any(issue["level"] == "error" for issue in issues):
+            self.open_section("export")
+            self.export_page.tabs.setCurrentIndex(0)
             return False
-        name = self.document["character"]["internal_name"]
+        name = self.document["character"]["internal_name"].strip()
         path, _ = QFileDialog.getSaveFileName(self, "Export NPC Content Patcher pack", str((self.project_file.parent if self.project_file else Path.cwd()) / f"[CP] {name}.zip"), "Mod archive (*.zip)")
         if not path:
             return False
@@ -1234,24 +2223,69 @@ class MainWindow(QMainWindow):
             payload = build_mod_archive(self.document["character"], portrait, sprite, appearances=self.artwork_appearances(),
                                         world=self.document.get("world"), project_root=self.project_file.parent if self.project_file else None,
                                         project_document=self.document)
-            output = QSaveFile(path)
-            if not output.open(QIODevice.OpenModeFlag.WriteOnly):
-                raise OSError(output.errorString())
-            if output.write(payload) != len(payload) or not output.commit():
-                raise OSError(output.errorString())
+            self._write_archive_payload(path, payload)
             self.document = record_export(self.document, path, payload)
             self.playtest.refresh()
             self.external_project_changed()
             self.statusBar().showMessage(f"Exported · {path}", 15000)
-            import io
-            import json
-            import zipfile
-            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-                manifest = json.loads(archive.read(f"[CP] {name}/manifest.json"))
+            manifest = _extract_manifest_from_archive(payload, name)
             QMessageBox.information(self, "Exported for playtesting", _export_completion_message(Path(path).name, manifest))
             return True
         except (ExportValidationError, OSError, ProjectError) as exc:
             self.show_error("Could not export character", str(exc))
+            return False
+
+    def export_and_install_project(self, *, stay_on_current_tab=True) -> bool:
+        """Validate, export a ZIP beside the project, and install directly into the connected Mods folder."""
+        install = game_connection().install()
+        mods_dir = Path(install.mods) if install is not None and getattr(install, "mods", None) else None
+        if mods_dir is None:
+            self.show_error(
+                "Connect Stardew Valley first",
+                "Connect your Stardew Valley folder under View → Find Stardew Valley… before installing directly into Mods.",
+            )
+            return False
+        issues = self.export_page.refresh()
+        if any(issue["level"] == "error" for issue in issues):
+            self.open_section("export")
+            self.export_page.tabs.setCurrentIndex(0)
+            return False
+        name = self.document["character"]["internal_name"].strip()
+        base_dir = self.project_file.parent if self.project_file else default_library_root()
+        zip_path = base_dir / f"[CP] {name}.zip"
+        try:
+            base_dir.mkdir(parents=True, exist_ok=True)
+            mods_dir.mkdir(parents=True, exist_ok=True)
+            portrait, sprite = self.artwork_paths()
+            payload = build_mod_archive(
+                self.document["character"], portrait, sprite,
+                appearances=self.artwork_appearances(),
+                world=self.document.get("world"),
+                project_root=self.project_file.parent if self.project_file else None,
+                project_document=self.document,
+            )
+            self._write_archive_payload(zip_path, payload)
+            self.document = record_export(self.document, str(zip_path), payload)
+            from meetcute_core.world import exported_mod_id, install_archive
+            from meetcute_core.installation import dependency_report
+            mod_id = exported_mod_id(self.document["character"])
+            installed = install_archive(payload, str(mods_dir), mod_id)
+            self.document = record_install(self.document, str(installed["installed_path"]), payload)
+            manifest = _extract_manifest_from_archive(payload, name)
+            self.document["creator"]["last_install"]["dependencies"] = dependency_report(str(mods_dir), manifest)
+            self.external_project_changed()
+            self.playtest.refresh()
+            self.refresh_progress()
+            if not stay_on_current_tab:
+                self.open_section("export")
+                self.export_page.tabs.setCurrentIndex(1)
+            self.statusBar().showMessage(
+                f"Exported & installed to {mods_dir} · Launch Stardew Valley through SMAPI to meet them!",
+                15000,
+            )
+            return True
+        except (ExportValidationError, OSError, ProjectError, ValueError) as exc:
+            self.show_error("Could not export and install character", str(exc))
             return False
 
     def show_error(self, title, message):
@@ -1263,10 +2297,23 @@ class MainWindow(QMainWindow):
     def about(self):
         QMessageBox.about(self, "About MEETC#TE", f"MEETC#TE {__version__}\n\nA fan-made character studio for Stardew Valley.\n\nStardew Valley is by ConcernedApe. MEETC#TE is unofficial and not affiliated with or endorsed by ConcernedApe.\n\nFree for personal, noncommercial use under the MEETC#TE Source-Available License 1.1. No game artwork is bundled; the in-game look is read from your own copy of the game.")
 
+    def _disconnect_global_signals(self):
+        for conn in self._global_connections:
+            if conn:
+                QObject.disconnect(conn)
+        self._global_connections.clear()
+        welcome = getattr(self, "welcome", None)
+        if welcome is not None and isValid(welcome) and hasattr(welcome, "disconnect_signals"):
+            welcome.disconnect_signals()
+
     def closeEvent(self, event):
-        if not self._closing_after_download and not self.confirm_discard():
+        if (not self._closing_after_download
+                and not self._closing_after_designer
+                and not self.confirm_discard()):
             event.ignore()
             return
+        self._progress_timer.stop()
+        self.autosave.timer.stop()
         self.gifts.cancel_wiki_download()
         if self.gifts.is_downloading_icons():
             self._closing_after_download = True
@@ -1275,11 +2322,15 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         if self.designer.finish_then(self.close):
-            # The worker may be mid-way through a blocking call back to this thread.
+            self._closing_after_designer = True
+            self.setEnabled(False)
             self.statusBar().showMessage("Finishing the AI designer's turn before closing…")
             event.ignore()
             return
         designer_setup.wait_for_checks()
+        self._save_window_geometry()
+        self.project_history.detach()
+        self._disconnect_global_signals()
         event.accept()
         self.world.reset_workspace()
 

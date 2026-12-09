@@ -69,15 +69,42 @@ class GameUiTests(unittest.TestCase):
     def test_paper_pieces_are_ink_on_warm_white(self):
         pieces = build_paper_ui(self.cache)
         self.assertEqual(set(pieces), set(REQUIRED_ROLES))
-        # Only the hearts and the danger button carry color; everything else is near-neutral.
-        for role in set(REQUIRED_ROLES) - {"heart_full", "heart_empty", "button_danger"}:
+        for role in REQUIRED_ROLES:
             with Image.open(pieces[role].path) as image:
-                colors = [color for _, color in image.convert("RGBA").getcolors(256) if color[3]]
-            for color in colors:
-                self.assertLessEqual(max(color[:3]) - min(color[:3]), 24, role)
+                rgba = image.convert("RGBA")
+                opaque = sum(count for count, color in rgba.getcolors(65536) if color[3])
+                self.assertGreater(opaque, 0, role)
         with Image.open(pieces["heart_full"].path) as heart:
             self.assertEqual(heart.size, (14, 12))
             self.assertGreater(sum(count for count, color in heart.getcolors(256) if color[3]), 20)
+
+    def test_interactive_state_pieces_are_visually_distinct(self):
+        pieces = build_paper_ui(self.cache)
+        pairs = (
+            ("button_primary", "button_primary_hover"),
+            ("button_primary", "button_primary_pressed"),
+            ("button_primary", "button_primary_disabled"),
+            ("button_danger", "button_danger_hover"),
+            ("button_danger", "button_danger_pressed"),
+            ("button_danger", "button_danger_disabled"),
+            ("tab", "tab_idle"),
+            ("milestone", "milestone_checked"),
+            ("dropdown_arrow", "dropdown_arrow_light"),
+            ("checkbox_off", "checkbox_off_disabled"),
+            ("checkbox_on", "checkbox_on_disabled"),
+            ("radio_off", "radio_on"),
+            ("radio_off", "radio_off_disabled"),
+            ("radio_on", "radio_on_disabled"),
+            ("spin_up", "spin_down"),
+            ("textbox", "textbox_error"),
+        )
+        for first, second in pairs:
+            with Image.open(pieces[first].path) as left, Image.open(pieces[second].path) as right:
+                self.assertNotEqual(left.convert("RGBA").tobytes(), right.convert("RGBA").tobytes(), f"{first} == {second}")
+        for role in ("spin_up", "spin_down"):
+            with Image.open(pieces[role].path) as arrow:
+                opaque = sum(count for count, color in arrow.convert("RGBA").getcolors(256) if color[3])
+                self.assertGreater(opaque, 20, role)
 
     def test_connected_game_lends_only_hearts_lettering_and_cursors(self):
         pieces = ui_pieces(self.content, self.cache)

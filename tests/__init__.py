@@ -4,7 +4,7 @@ import os
 import shutil
 import tempfile
 
-# Keep every test away from the player's real settings, library and game cache.
+
 _ROOT = tempfile.mkdtemp(prefix="meetcute-tests-")
 atexit.register(shutil.rmtree, _ROOT, True)
 os.environ.setdefault("MEETCUTE_SETTINGS_FILE", os.path.join(_ROOT, "settings.ini"))

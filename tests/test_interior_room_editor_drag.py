@@ -90,7 +90,7 @@ class RoomEditorDragTests(QtTestCase):
         self.assertEqual(self.dialog.canvas.room_candidate(None, 12, 5, 6, 6)['catalog'], [])
         captions = {control.text() for control in self.dialog.findChildren(QPushButton)}
         self.assertFalse(captions & {'← Left', 'Right →', '↓ Below'})
-        self.native_drag(15, 8)  # Center of a 6x6 room at (12, 5).
+        self.native_drag(15, 8)
         room = self.dialog.draft.data['rooms'][-1]
         self.assertEqual((room['x'], room['y'], room['width'], room['height']), (12, 5, 6, 6))
         self.assertEqual(len(self.dialog.draft._undo), len(self.history) + 1)

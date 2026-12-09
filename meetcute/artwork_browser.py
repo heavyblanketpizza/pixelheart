@@ -2,11 +2,11 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QHBoxLayout, QPushButton, QSpinBox,
-    QVBoxLayout, QWidget,
+    QToolButton, QVBoxLayout, QWidget,
 )
 
 from meetcute_core.artwork import ArtworkValidationError, inspect_artwork
@@ -21,10 +21,11 @@ EXPRESSION_NAMES = ("Neutral", "Happy", "Sad", "Unique", "Love", "Angry")
 def _checkerboard(painter, rect):
     painter.save()
     painter.setClipRect(rect)
+    light, dark = QColor(COLORS["checker_a"]), QColor(COLORS["checker_b"])
     for y in range(rect.top(), rect.bottom() + 1, 10):
         for x in range(rect.left(), rect.right() + 1, 10):
-            color = "#f3eee3" if ((x - rect.left()) // 10 + (y - rect.top()) // 10) % 2 else "#eae4d5"
-            painter.fillRect(x, y, 10, 10, QColor(color))
+            color = light if ((x - rect.left()) // 10 + (y - rect.top()) // 10) % 2 else dark
+            painter.fillRect(x, y, 10, 10, color)
     painter.restore()
 
 
@@ -69,6 +70,13 @@ class _FramePreview(QWidget):
         bottom = target.top() + round((source.bottom() + 1) * target.height() / browser.pixmap.height())
         return QRect(x, y, right - x, bottom - y)
 
+    @staticmethod
+    def _selection_pen_widths(rect):
+        min_side = min(rect.width(), rect.height())
+        if min_side < 24:
+            return 2, 1
+        return 3, 2
+
     def paintEvent(self, event):
         painter = QPainter(self)
         browser = self.browser
@@ -86,15 +94,21 @@ class _FramePreview(QWidget):
                 tint = QColor(COLORS["selected"])
                 tint.setAlpha(65)
                 painter.fillRect(selected, tint)
-                painter.setPen(QPen(QColor(COLORS["paper"]), 4))
+                outer_width, inner_width = self._selection_pen_widths(selected)
+                painter.setPen(QPen(QColor(COLORS["paper"]), outer_width))
                 painter.drawRect(selected)
-                painter.setPen(QPen(QColor(COLORS["text"]), 2))
+                painter.setPen(QPen(QColor(COLORS["text"]), inner_width))
                 painter.drawRect(selected)
         else:
             paint_artwork_placeholder(painter, self.rect(), f"Add a {browser.kind} sheet to preview it", portrait=browser.kind == "portrait")
         if self.hasFocus():
-            painter.setPen(QPen(QColor(COLORS["outline"]), 2))
-            painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+            painter.setPen(QPen(QColor(COLORS["cedar_dark"]), 1.5))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75))
+        elif not browser.pixmap.isNull():
+            painter.setPen(QPen(QColor(COLORS["rule"]), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
         painter.end()
 
     def mousePressEvent(self, event):
@@ -141,6 +155,7 @@ class SheetBrowser(QWidget):
         self.frame_count = 0
         self.current_frame = 0
         self.frame_size = QSize()
+        self._source_key = None
         self.setAccessibleName(kind.title() + " sheet browser")
         self.setMinimumWidth(220)
         root = QVBoxLayout(self)
@@ -151,9 +166,11 @@ class SheetBrowser(QWidget):
 
         browse = QHBoxLayout()
         browse.setSpacing(6)
-        self.previous_button = QPushButton("‹")
-        self.previous_button.setObjectName("quiet")
-        self.previous_button.setFixedWidth(28)
+        self.previous_button = QToolButton()
+        self.previous_button.setObjectName("painterToggle")
+        self.previous_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.previous_button.setText("‹")
+        self.previous_button.setFixedSize(30, 28)
         self.previous_button.setAccessibleName("Previous " + kind + " frame")
         self.previous_button.setToolTip("Previous frame")
         browse.addWidget(self.previous_button)
@@ -167,9 +184,11 @@ class SheetBrowser(QWidget):
             self.frame_selector.setAccessibleName("Sprite frame index")
             self.frame_selector.valueChanged.connect(self.select_frame)
         browse.addWidget(self.frame_selector, 1)
-        self.next_button = QPushButton("›")
-        self.next_button.setObjectName("quiet")
-        self.next_button.setFixedWidth(28)
+        self.next_button = QToolButton()
+        self.next_button.setObjectName("painterToggle")
+        self.next_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.next_button.setText("›")
+        self.next_button.setFixedSize(30, 28)
         self.next_button.setAccessibleName("Next " + kind + " frame")
         self.next_button.setToolTip("Next frame")
         browse.addWidget(self.next_button)
@@ -222,11 +241,15 @@ class SheetBrowser(QWidget):
 
     def set_image(self, path=None):
         """Safely load an image, or clear it; never alter the source artwork."""
+        prev_key = getattr(self, "_source_key", None)
+        prev_frame = self.current_frame
+        prev_sheet_layout = self.sheet_layout.isChecked()
         self.stop_playback()
         self.pixmap = QPixmap()
         self.frame_count = 0
         self.current_frame = 0
         self.frame_size = QSize()
+        new_key = None
         issue = ""
         if path:
             try:
@@ -242,12 +265,19 @@ class SheetBrowser(QWidget):
                 if width >= minimum_width and width % self.columns == 0 and height % frame_height == 0 and height >= frame_height:
                     self.frame_size = QSize(frame_width, frame_height)
                     self.frame_count = self.columns * (height // frame_height)
+                    try:
+                        resolved = str(Path(path).resolve())
+                    except OSError:
+                        resolved = str(path)
+                    new_key = (resolved, width, height)
                 else:
                     layout = "2 columns of square expressions" if self.kind == "portrait" else "4 columns of 1:2 frames"
                     issue = f"Showing the whole sheet. Frame preview needs {layout} at the dimensions above or a larger proportional size."
             except (ArtworkValidationError, OSError, ValueError) as exc:
                 self.pixmap = QPixmap()
                 issue = str(exc)
+        same_sheet = new_key is not None and new_key == prev_key
+        self._source_key = new_key
         self.controls.setEnabled(self.frame_count >= 16)
         self.frame_selector.blockSignals(True)
         if self.kind == "portrait":
@@ -261,10 +291,12 @@ class SheetBrowser(QWidget):
         self.direction.blockSignals(True)
         self.direction.setCurrentIndex(0)
         self.direction.blockSignals(False)
-        self.sheet_layout.setChecked(False)
+        self.sheet_layout.setChecked(prev_sheet_layout if same_sheet else False)
         self.sheet_layout.setEnabled(self.frame_count > 0)
         if self.frame_count:
-            self._show_frame(0)
+            target_frame = max(0, min(prev_frame, self.frame_count - 1)) if same_sheet else 0
+            self.current_frame = target_frame
+            self._show_frame(target_frame)
             self.hint.setText("Walking preview needs the first four rows." if self.kind == "sprite" and self.frame_count < 16 else "")
         else:
             self.previous_button.setEnabled(False)

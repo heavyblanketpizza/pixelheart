@@ -94,7 +94,7 @@ class PlaytestDesktopTests(QtTestCase):
             content_name = next(name for name in zipped.namelist() if name.endswith('/content.json'))
             content = json.loads(zipped.read(content_name))
         scenes = [entry for entry in content['Changes'] if entry.get('Target') == 'Data/Events/Town']
-        self.assertEqual(sum('/Friendship ' in key for entry in scenes for key in entry['Entries']), 1)
+        self.assertEqual(sum(len(entry['Entries']) for entry in scenes), 1)
         mods = self.root / 'Mods'
         mods.mkdir()
         with patch('meetcute.playtest_page.QFileDialog.getExistingDirectory', return_value=str(mods)):

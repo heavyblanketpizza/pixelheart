@@ -1,7 +1,7 @@
 """An original paper birthday board for the valley's four seasons."""
 
-from PySide6.QtCore import QEvent, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
@@ -10,43 +10,95 @@ from PySide6.QtWidgets import (
 from meetcute_core.birthdays import (
     DAYS_PER_SEASON, SEASONS, birthdays_on, festivals_on, festivals_for_season,
 )
-from .calendar_art import MOTIF_SIZE, draw_lettering, draw_motif, draw_paper_frame, lettering_width
+from .calendar_art import (
+    MOTIF_SIZE, draw_day_hover_highlight, draw_lettering, draw_motif,
+    draw_wood_calendar_frame, lettering_width,
+)
 from .calendar_icons import CalendarIconStore
-from .skin import COLORS
-from .widgets import label
+from .skin import COLORS, ui_font
+from .widgets import button, label
+
+
+def _draw_cedar_plaque(painter, rect, *, border, fill, top_hi=None, bottom_lo=None, px=2, pegs=False):
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    if w < 6 * px or h < 6 * px:
+        painter.fillRect(rect, QColor(fill))
+        return
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    painter.fillRect(x + px, y, w - 2 * px, h, QColor(border))
+    painter.fillRect(x, y + px, w, h - 2 * px, QColor(border))
+    painter.fillRect(x + 2 * px, y + px, w - 4 * px, h - 2 * px, QColor(fill))
+    painter.fillRect(x + px, y + 2 * px, w - 2 * px, h - 4 * px, QColor(fill))
+    if top_hi:
+        painter.fillRect(x + 2 * px, y + px, w - 4 * px, px, QColor(top_hi))
+    if bottom_lo:
+        painter.fillRect(x + 2 * px, y + h - 2 * px, w - 4 * px, px, QColor(bottom_lo))
+    if pegs and w >= 24 * px:
+        peg_y = y + (h - px) // 2
+        painter.fillRect(x + 2 * px + 5, peg_y, px, px, QColor(COLORS["cedar_mid"]))
+        painter.fillRect(x + w - 3 * px - 5, peg_y, px, px, QColor(COLORS["cedar_mid"]))
 
 
 class CalendarBoard(QFrame):
     def paintEvent(self, event):
         painter = QPainter(self)
-        draw_paper_frame(painter, self.rect(), COLORS["rule_strong"], COLORS["paper"])
+        draw_wood_calendar_frame(
+            painter,
+            self.rect(),
+            outer=COLORS["wood_outer"],
+            mid=COLORS["wood_mid"],
+            lip=COLORS["wood_lip"],
+            fill=COLORS["paper"],
+        )
 
 
 class SeasonPicker(QComboBox):
-    """A pixel-lettered plaque with the usual combo box keyboard and popup behavior."""
+    """A pixel-lettered wooden plaque with the usual combo box keyboard and popup behavior."""
 
     def __init__(self, icons=None):
         super().__init__()
         self.icons = icons
         self.setFixedSize(234, 48)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         season = self.currentData()
-        if self.underMouse() or self.hasFocus():
-            painter.fillRect(self.rect().adjusted(2, 2, -2, -2), QColor(COLORS["hover"]))
+        active = self.underMouse() or self.hasFocus()
+        _draw_cedar_plaque(
+            painter,
+            self.rect(),
+            border=COLORS["wood_outer"] if active else COLORS["cedar_dark"],
+            fill=COLORS["gold_soft"] if active else COLORS["dialogue_paper"],
+            top_hi=COLORS["paper"],
+            bottom_lo=COLORS["rule"],
+            pegs=True,
+        )
         if season:
             width = lettering_width(season, 3)
-            left = (self.width() - width - 54) // 2
+            motif_width = MOTIF_SIZE * 2
+            chevron_width = 10
+            total = motif_width + 10 + width + 12 + chevron_width
+            left = max(12, (self.width() - total) // 2)
             draw_motif(painter, season, left, 8, icons=self.icons)
-            draw_lettering(painter, season, left + 42, 15, 3, COLORS["rule"])
-            draw_lettering(painter, season, left + 42, 13, 3, COLORS["text"])
-        for row in range(3):
-            painter.fillRect(self.width() - 16 + row * 2, 22 + row * 2, 10 - row * 4, 2, QColor(COLORS["muted"]))
+            text_x = left + motif_width + 10
+            draw_lettering(painter, season, text_x, 15, 3, COLORS["title_shadow"])
+            draw_lettering(painter, season, text_x, 13, 3, COLORS["text"])
+            chevron_x = text_x + width + 12
+            for row in range(3):
+                painter.fillRect(chevron_x + row * 2, 22 + row * 2, 10 - row * 4, 2, QColor(COLORS["cedar_dark"]))
         if self.hasFocus():
-            painter.setPen(QPen(QColor(COLORS["outline"]), 1, Qt.PenStyle.DashLine))
-            painter.drawRect(self.rect().adjusted(2, 2, -3, -3))
+            painter.setPen(QPen(QColor(COLORS["cedar_dark"]), 1, Qt.PenStyle.DashLine))
+            painter.drawRect(self.rect().adjusted(4, 4, -5, -5))
 
 
 class CalendarArrow(QPushButton):
@@ -58,16 +110,39 @@ class CalendarArrow(QPushButton):
         self.clicked.connect(callback)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
 
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        fill = "pressed" if self.isDown() else "hover" if self.underMouse() else "paper"
-        painter.fillRect(self.rect(), QColor(COLORS[fill]))
-        painter.setPen(QPen(QColor(COLORS["outline" if self.hasFocus() else "rule_strong"]), 1))
-        painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
+        down = self.isDown()
+        hovered = self.underMouse()
+        focused = self.hasFocus()
+        border = COLORS["wood_outer"] if down else COLORS["cedar_dark"] if (hovered or focused) else COLORS["cedar_button"]
+        fill = COLORS["pressed"] if down else COLORS["gold_soft"] if hovered else COLORS["dialogue_paper"]
+        _draw_cedar_plaque(
+            painter,
+            self.rect(),
+            border=border,
+            fill=fill,
+            top_hi=COLORS["rule"] if down else COLORS["paper"],
+            bottom_lo=None if down else COLORS["rule"],
+        )
+        arrow_color = QColor(COLORS["wood_outer"] if (down or hovered) else COLORS["text"])
+        left = (self.width() - 7) // 2
+        top = (self.height() - 10) // 2
         for row in range(5):
             offset = abs(2 - row) * 2
-            x = 11 + offset if self.direction < 0 else 19 - offset
-            painter.fillRect(x, 12 + row * 2, 3, 2, QColor(COLORS["text"]))
+            x = left + offset if self.direction < 0 else left + 4 - offset
+            painter.fillRect(x, top + row * 2, 3, 2, arrow_color)
+        if focused:
+            painter.setPen(QPen(QColor(COLORS["cedar_dark"]), 1, Qt.PenStyle.DashLine))
+            painter.drawRect(self.rect().adjusted(4, 4, -5, -5))
 
 
 class CalendarDay(QPushButton):
@@ -79,17 +154,59 @@ class CalendarDay(QPushButton):
         self.day = day
         self.names = ()
         self.festivals = ()
+        self._tile_height = 80
+        self._hovered = False
         self.setObjectName("calendarDay")
         self.setCheckable(True)
         self.setMinimumWidth(54)
-        self.setFixedHeight(72)
+        self.setFixedHeight(80)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+    def is_hovered(self):
+        return bool(self._hovered and self.isEnabled() and not self.names)
+
+    def enterEvent(self, event):
+        if self.isEnabled() and not self.names and not self._hovered:
+            self._hovered = True
+            self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if self._hovered:
+            self._hovered = False
+            self.update()
+        super().leaveEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange and not self.isEnabled() and self._hovered:
+            self._hovered = False
+            self.update()
+        elif event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.ApplicationFontChange,
+        ):
+            self.update()
+
+    def set_tile_height(self, height):
+        self._tile_height = height
+        self.setFixedHeight(height)
+
+    def sizeHint(self):
+        return QSize(max(54, self.minimumWidth()), self._tile_height)
+
+    def minimumSizeHint(self):
+        return QSize(54, self._tile_height)
 
     def show_date(self, season, day, selected):
         self.day = day
         self.names = names = birthdays_on(season, day)
         self.festivals = festivals = festivals_on(season, day)
+        if names:
+            self._hovered = False
         self.setProperty("occupied", bool(names))
         self.setChecked(selected)
         self.setEnabled(not names)
@@ -109,37 +226,87 @@ class CalendarDay(QPushButton):
         self.setToolTip("\n".join(description))
         self.update()
 
+    def motif_rects(self):
+        """Return (main_rect, flag_rect) in tile coordinates without overlap at narrow widths."""
+        selected = self.isChecked()
+        compact = self.height() < 86
+        motif = "gift" if self.names else "heart" if selected else "festival" if self.festivals else None
+        has_corner_flag = bool(self.festivals and (self.names or selected))
+        main_rect = None
+        if motif:
+            motif_scale = 1 if (self.width() < 50 or (has_corner_flag and self.width() < 74)) else 2
+            motif_px = MOTIF_SIZE * motif_scale
+            motif_y = (22 if motif_scale == 2 else 26) if compact else 26
+            main_rect = QRect((self.width() - motif_px) // 2, motif_y, motif_px, motif_px)
+        flag_rect = None
+        if has_corner_flag:
+            flag_rect = QRect(self.width() - MOTIF_SIZE - 5, 4 if compact else 5, MOTIF_SIZE, MOTIF_SIZE)
+        return main_rect, flag_rect
+
     def paintEvent(self, event):
         painter = QPainter(self)
-        selected = self.isChecked()
-        conflict = selected and bool(self.names)
-        hovered = self.isEnabled() and self.underMouse()
-        paper = ("danger_soft" if conflict else "selected" if selected else "hover" if hovered
-                 else "highlight" if self.names else "paper")
-        painter.fillRect(self.rect(), QColor(COLORS[paper]))
-        painter.fillRect(0, 0, self.width(), 1, QColor(COLORS["paper"]))
-        if selected or hovered or self.hasFocus():
-            border = "danger_rule" if conflict else "outline" if selected else "rule_strong"
-            painter.setPen(QPen(QColor(COLORS[border]), 2 if selected else 1))
-            painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
-        if self.hasFocus():
-            painter.setPen(QPen(QColor(COLORS["outline"]), 1, Qt.PenStyle.DashLine))
-            painter.drawRect(self.rect().adjusted(4, 4, -5, -5))
-        draw_lettering(painter, str(self.day), 9, 8, 3, COLORS["muted"])
-        compact = self.height() < 84
-        motif = "gift" if self.names else "heart" if selected else "festival" if self.festivals else None
-        if motif:
-            draw_motif(painter, motif, (self.width() - MOTIF_SIZE * 2) // 2, 24 if compact else 28, 2, self.icons)
-        if self.festivals and (self.names or selected):
-            draw_motif(painter, "festival", self.width() - MOTIF_SIZE - 4, 5, 1, self.icons)
-        caption = ", ".join(self.names) if self.names else "Your birthday" if selected else _festival_caption(self.festivals)
-        font = QFont(self.font())
-        font.setPixelSize(11)
-        font.setBold(selected)
-        painter.setFont(font)
-        painter.setPen(QColor(COLORS["text" if selected and not self.names else "muted"]))
-        caption = painter.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, self.width() - 10)
-        painter.drawText(QRect(5, 55 if compact else 62, self.width() - 10, 16 if compact else 20), Qt.AlignmentFlag.AlignCenter, caption)
+        try:
+            selected = self.isChecked()
+            conflict = selected and bool(self.names)
+            hovered = self.isEnabled() and not self.names and (self._hovered or self.underMouse())
+            pressed = hovered and self.isDown()
+            paper = (
+                "danger_soft" if conflict
+                else "gold_soft" if selected
+                else "pressed" if pressed
+                else "gold_soft" if hovered
+                else "highlight" if self.names
+                else "paper"
+            )
+            painter.fillRect(self.rect(), QColor(COLORS[paper]))
+            if conflict or selected:
+                painter.fillRect(0, 0, self.width(), 1, QColor(COLORS["wood_lip"] if hovered and not conflict else COLORS["paper"]))
+                border = "danger" if conflict else "accent"
+                painter.setPen(QPen(QColor(COLORS[border]), 2))
+                painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+            elif hovered:
+                draw_day_hover_highlight(
+                    painter,
+                    self.rect(),
+                    border=COLORS["cedar_dark"] if pressed else COLORS["gold"],
+                    sheen=COLORS["rule"] if pressed else COLORS["wood_lip"],
+                    corner=COLORS["gold_rule"],
+                )
+            else:
+                painter.fillRect(0, 0, self.width(), 1, QColor(COLORS["paper"]))
+                if self.hasFocus():
+                    painter.setPen(QPen(QColor(COLORS["cedar_dark"]), 1))
+                    painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+            if self.hasFocus():
+                painter.setPen(QPen(QColor(COLORS["cedar_dark"]), 1, Qt.PenStyle.DashLine))
+                painter.drawRect(self.rect().adjusted(4, 4, -5, -5))
+            compact = self.height() < 86
+            day_color = (
+                COLORS["danger"] if conflict
+                else COLORS["gold_ink"] if selected
+                else COLORS["text"] if hovered
+                else COLORS["muted"]
+            )
+            draw_lettering(painter, str(self.day), 7 if compact else 8, 6 if compact else 7, 2 if compact else 3, day_color)
+            motif = "gift" if self.names else "heart" if selected else "festival" if self.festivals else None
+            main_rect, flag_rect = self.motif_rects()
+            if motif and main_rect is not None:
+                motif_scale = max(1, main_rect.width() // MOTIF_SIZE)
+                draw_motif(painter, motif, main_rect.x(), main_rect.y(), motif_scale, self.icons)
+            if flag_rect is not None:
+                draw_motif(painter, "festival", flag_rect.x(), flag_rect.y(), 1, self.icons)
+            caption = ", ".join(self.names) if self.names else "Your birthday" if selected else _festival_caption(self.festivals)
+            painter.setFont(ui_font(11, bold=selected))
+            caption_color = (
+                COLORS["danger"] if conflict
+                else COLORS["text"] if ((selected or hovered) and not self.names)
+                else COLORS["muted"]
+            )
+            painter.setPen(QColor(caption_color))
+            caption = painter.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, max(1, self.width() - 8))
+            painter.drawText(QRect(4, 56 if compact else 63, self.width() - 8, 18 if compact else 20), Qt.AlignmentFlag.AlignCenter, caption)
+        finally:
+            painter.end()
 
 
 def _festival_caption(festivals):
@@ -196,10 +363,11 @@ class BirthdayCalendar(QWidget):
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(12)
         paper = CalendarBoard()
+        self.board = paper
         paper.setObjectName("birthdayCalendar")
         paper_layout = QVBoxLayout(paper)
-        paper_layout.setContentsMargins(17, 13, 17, 18)
-        paper_layout.setSpacing(9)
+        paper_layout.setContentsMargins(18, 16, 18, 18)
+        paper_layout.setSpacing(10)
         navigation = QHBoxLayout()
         self.previous_button = CalendarArrow(-1, lambda: self._browse(-1))
         self.previous_button.setAccessibleName("Previous season")
@@ -248,7 +416,7 @@ class BirthdayCalendar(QWidget):
         self.content_layout.addWidget(left, 1, Qt.AlignmentFlag.AlignTop)
 
         self.details = QWidget()
-        # Keep longer festival notes from squeezing the fixed-height day cells.
+
         self.details.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         details_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.details)
         self.details_layout = details_layout
@@ -264,15 +432,23 @@ class BirthdayCalendar(QWidget):
         receipt_layout.addWidget(self.selection_label)
         self.conflict_label = label("", "birthdayStatus", True)
         receipt_layout.addWidget(self.conflict_label)
+        self.festival_note = label("", "calendarNote", True)
+        self.festival_note.hide()
+        receipt_layout.addWidget(self.festival_note)
+        self.jump_button = button("Jump to selected", self.focus_selected, "quiet")
+        self.jump_button.setAccessibleName("Jump calendar to selected birthday")
+        self.jump_button.hide()
+        receipt_layout.addWidget(self.jump_button, 0, Qt.AlignmentFlag.AlignLeft)
         details_layout.addWidget(self.receipt, 1, Qt.AlignmentFlag.AlignTop)
-        festivals = QWidget()
+        festivals = QFrame()
+        festivals.setObjectName("panel")
         festival_layout = QVBoxLayout(festivals)
-        festival_layout.setContentsMargins(0, 0, 0, 0)
-        festival_layout.setSpacing(14)
+        festival_layout.setContentsMargins(16, 14, 16, 14)
+        festival_layout.setSpacing(12)
         self.festival_heading = label("", "calendarDetailsHeading")
         festival_layout.addWidget(self.festival_heading)
         self.festival_rows = QVBoxLayout()
-        self.festival_rows.setSpacing(13)
+        self.festival_rows.setSpacing(10)
         festival_layout.addLayout(self.festival_rows)
         festival_layout.addWidget(label("Festival days are available unless they share an NPC birthday.", "calendarNote", True))
         festival_layout.addWidget(label("Base-game birthdays, including Leo. Modded NPCs are not included.", "calendarNote", True))
@@ -327,13 +503,34 @@ class BirthdayCalendar(QWidget):
             self.conflict_label.setText(f"Shared birthdays are not allowed. This date belongs to {', '.join(names)}. Choose an open day before exporting.")
         else:
             self.conflict_label.setText("An open day — no existing NPC birthday.")
+        selected_festivals = festivals_on(self.selected_season, self.selected_day)
+        if selected_festivals:
+            self.festival_note.setText("Festival on this day: " + ", ".join(selected_festivals) + ".")
+            self.festival_note.show()
+        else:
+            self.festival_note.clear()
+            self.festival_note.hide()
+        self.jump_button.setVisible(season != self.selected_season)
         self._render_festivals(season)
 
-    def _refresh_icons(self):
-        if self.icons.reload():
+    def _refresh_icons(self, *, force_repaint=False):
+        if self.icons.reload() or force_repaint:
+            self.board.update()
             self.season_picker.update()
+            self.previous_button.update()
+            self.next_button.update()
             for widget in (*self.day_buttons.values(), *self.findChildren(CalendarLegend)):
                 widget.update()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.ApplicationFontChange,
+        ):
+            self._refresh_icons(force_repaint=True)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -359,7 +556,7 @@ class BirthdayCalendar(QWidget):
             layout.setSpacing(8)
             date = str(days[0]) if len(days) == 1 else f"{days[0]}–{days[-1]}"
             date_label = label(date, "calendarFestivalDate")
-            date_label.setFixedWidth(40)
+            date_label.setMinimumWidth(46)
             layout.addWidget(date_label, 0, Qt.AlignmentFlag.AlignTop)
             layout.addWidget(label(name, "calendarFestivalName", True), 1)
             self.festival_rows.addWidget(row)
@@ -374,7 +571,7 @@ class BirthdayCalendar(QWidget):
             self.content_layout.setDirection(QBoxLayout.Direction.LeftToRight if wide else QBoxLayout.Direction.TopToBottom)
             self.details_layout.setDirection(QBoxLayout.Direction.TopToBottom if wide else QBoxLayout.Direction.LeftToRight)
             for day_button in self.day_buttons.values():
-                day_button.setFixedHeight(90 if wide else 72)
+                day_button.set_tile_height(90 if wide else 80)
 
     def eventFilter(self, watched, event):
         if event.type() == QEvent.Type.KeyPress and watched in self.day_buttons.values():

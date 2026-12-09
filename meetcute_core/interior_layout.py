@@ -248,8 +248,8 @@ def paint_partitions(data, layers, enabled=None):
     def put(layer, x, y, tile):
         if 0 <= x < width and 0 <= y < height:
             layers[layer][y*width+x] = tile + 1
-    # Horizontal faces rise above their collision base in Front. Vertical
-    # structural trim draws last to finish corner and T-shaped junctions.
+
+
     walls = sorted(data.get("partitions", []), key=lambda wall: wall["axis"] == "vertical")
     for wall in walls:
         if wall["room_id"] not in active or wall.get("thickness", 1) > 1:

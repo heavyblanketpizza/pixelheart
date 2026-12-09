@@ -4,9 +4,9 @@ from copy import deepcopy
 from html import escape
 import re
 
-from PySide6.QtCore import QSignalBlocker, QThread, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QEvent, QSignalBlocker, QThread, Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLayout, QLineEdit, QListWidget,
+    QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QPlainTextEdit, QScrollArea, QSizePolicy, QSplitter,
     QStackedWidget, QVBoxLayout, QWidget,
 )
@@ -17,6 +17,7 @@ from meetcute_core.dialogue_templates import (
 from meetcute_core.local_templates import (
     LOCAL_TEMPLATES, CONTENT_PATCHER_EXPORT_URL, game_villagers, load_game_dialogue, load_project_dialogue,
 )
+from .dialogue_tools import DialogueBoxPreview
 from .game_connection import game_connection
 from .game_import import ProjectDialogueSourceWidget
 from .widgets import button, card, label
@@ -94,6 +95,7 @@ class DialogueTemplateDialog(QDialog):
         self.imported_records = None
         self.worker = None
         self.closing = False
+        self._export_folder_prepared = False
         self.setWindowTitle("Load character dialogue")
         self.resize(980, 780)
         root = QVBoxLayout(self)
@@ -117,7 +119,7 @@ class DialogueTemplateDialog(QDialog):
         self.load_button = button("Load full dialogue", self.load_examples, "primary")
         choose.addWidget(self.load_button)
         root.addLayout(choose)
-        self.game_source = ProjectDialogueSourceWidget("abigail", project_file, self)
+        self.game_source = ProjectDialogueSourceWidget("abigail", None, self)
         root.addWidget(self.game_source)
         self.status = label("", "muted", True)
         self.status.setAccessibleName("Dialogue template loading status")
@@ -137,6 +139,7 @@ class DialogueTemplateDialog(QDialog):
         self.list.setAccessibleName("Full dialogue template entries")
         self.list.setMinimumWidth(235)
         self.list.setWordWrap(True)
+        self.list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         list_layout.addWidget(self.list, 1)
         splitter.addWidget(list_panel)
@@ -144,9 +147,8 @@ class DialogueTemplateDialog(QDialog):
         scroll.setWidgetResizable(True)
         self.detail = QWidget()
         content = QVBoxLayout(self.detail)
-        content.setContentsMargins(12, 0, 4, 0)
+        content.setContentsMargins(12, 0, 10, 12)
         content.setSpacing(12)
-        content.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         self.example_title = ReadingLabel("Choose a character to begin", "sectionTitle")
         content.addWidget(self.example_title)
         self.when = ReadingLabel("", "notice")
@@ -161,8 +163,9 @@ class DialogueTemplateDialog(QDialog):
         self.raw_text.setMaximumHeight(100)
         content.addWidget(self.raw_text)
         preview_card, preview_layout = card("A first listen")
-        self.preview = ReadingLabel("", "profileName")
-        self.preview.setStyleSheet("font-size: 19px;")
+        self.box_preview = DialogueBoxPreview()
+        preview_layout.addWidget(self.box_preview)
+        self.preview = ReadingLabel("", "muted")
         self.preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         preview_layout.addWidget(self.preview)
         self.preview_note = label("Text preview · Expressions and dialogue timing need in-game review.", "hint", True)
@@ -198,6 +201,7 @@ class DialogueTemplateDialog(QDialog):
             "⚠ Any matching dialogue will be overwritten when you use this template. Other dialogue will be kept.",
             "notice", True,
         )
+        self.overwrite_warning.setProperty("tone", "warning")
         self.overwrite_warning.setAccessibleName("Existing dialogue overwrite warning")
         self.overwrite_warning.setVisible(bool(self.records))
         root.addWidget(self.overwrite_warning)
@@ -223,6 +227,20 @@ class DialogueTemplateDialog(QDialog):
         self.search.textChanged.connect(self.filter_examples)
         self.populate_characters()
 
+    def _set_status(self, text, *, error=False):
+        target_name = "notice" if error else "muted"
+        target_tone = "error" if error else ""
+        changed = self.status.objectName() != target_name or (self.status.property("tone") or "") != target_tone
+        self.status.setText(text)
+        if changed:
+            self.status.setObjectName(target_name)
+            self.status.setProperty("tone", target_tone or None)
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
+            QCoreApplication.sendEvent(self.status, QEvent(QEvent.Type.StyleChange))
+            self.status.updateGeometry()
+        self.status.setVisible(bool(text))
+
     def game_mode(self):
         return self.source_choice.currentData() == "game"
 
@@ -236,6 +254,12 @@ class DialogueTemplateDialog(QDialog):
                 for template_id, template in LOCAL_TEMPLATES.items():
                     self.character.addItem(template["name"], template_id)
         self.game_source.setVisible(not self.game_mode())
+        if not self.game_mode():
+            if self.game_source.project_file != self.project_file:
+                self.game_source.project_file = self.project_file
+            if not self._export_folder_prepared:
+                self._export_folder_prepared = True
+                self.game_source.prepare_folder()
         self.clear_examples()
 
     def clear_examples(self):
@@ -253,15 +277,15 @@ class DialogueTemplateDialog(QDialog):
         self.overwrite_warning.setVisible(bool(self.records))
         guide = '<a href="https://stardewvalleywiki.com/Modding:Dialogue">Dialogue guide</a>'
         if self.game_mode():
-            self.status.setText("Choose a villager, then load their conversations.")
+            self._set_status("Choose a villager, then load their conversations.")
             self.load_button.setEnabled(self.character.count() > 0 and self.worker is None)
             self.source.setText("From your game · " + guide)
             return
-        self.status.setText("Load the complete template from this project’s dialogue folder.")
+        self._set_status("Load the complete template from this project’s dialogue folder.")
         self.game_source.set_template(self.character.currentData())
         self.load_button.setEnabled(self.project_file is not None and self.worker is None)
         self.source.setText(
-            'From my game · <a href="' + escape(CONTENT_PATCHER_EXPORT_URL, quote=True)
+            'From a Content Patcher export · <a href="' + escape(CONTENT_PATCHER_EXPORT_URL, quote=True)
             + '">Export instructions</a> · ' + guide
         )
 
@@ -271,7 +295,7 @@ class DialogueTemplateDialog(QDialog):
         if self.game_mode() and self.character.count() == 0:
             return
         self.clear_examples()
-        self.status.setText("Loading conversations…")
+        self._set_status("Loading conversations…")
         self.character.setEnabled(False)
         self.source_choice.setEnabled(False)
         self.load_button.setEnabled(False)
@@ -306,7 +330,7 @@ class DialogueTemplateDialog(QDialog):
         self.list.setCurrentRow(0)
         skipped = result.get("skipped", 0)
         extra = f" {skipped} line{'s' if skipped != 1 else ''} the editor can't hold {'were' if skipped != 1 else 'was'} left out." if skipped else ""
-        self.status.setText(f"Loaded all {len(self.examples)} entries. Ready to use the complete collection.{extra}")
+        self._set_status(f"Loaded all {len(self.examples)} entries. Ready to use the complete collection.{extra}")
         self.filter_examples()
         self.update_summary()
 
@@ -335,6 +359,7 @@ class DialogueTemplateDialog(QDialog):
         self.when.setText(example["when"])
         self.lesson.setText(example["lesson"])
         self.raw_text.setPlainText(text)
+        self.box_preview.set_dialogue(text, name=self.character.currentText() or "Villager", reset_page=True)
         self.preview.setText(dialogue_preview(text))
         advanced = dialogue_has_advanced_commands(text)
         self.preview_note.setText(
@@ -382,7 +407,10 @@ class DialogueTemplateDialog(QDialog):
 
     def show_failure(self, message):
         if not self.closing:
-            self.status.setText("Couldn’t load this dialogue. " + message + " Try again, or close this browser to keep writing.")
+            self._set_status(
+                "Couldn’t load this dialogue. " + message + " Try again, or close this browser to keep writing.",
+                error=True,
+            )
 
     def load_finished(self):
         worker, self.worker = self.worker, None
@@ -402,7 +430,7 @@ class DialogueTemplateDialog(QDialog):
             self.closing = True
             self.worker.requestInterruption()
             self.buttons.setEnabled(False)
-            self.status.setText("Stopping local import…")
+            self._set_status("Stopping local import…")
             return
         super().reject()
 

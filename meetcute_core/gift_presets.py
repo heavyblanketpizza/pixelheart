@@ -44,10 +44,10 @@ GIFT_PRESETS = (
         name="Everyday favorites",
         description="Coffee, cake, and thoughtful little gifts. An easy place to start.",
         gifts={
-            "love": ("395", "221", "72"),  # Coffee, Pink Cake, Diamond
-            "like": ("591", "18", "613", "340"),  # Tulip, Daffodil, Apple, Honey
-            "dislike": ("330", "167"),  # Clay, Joja Cola
-            "hate": ("168", "170"),  # Trash, Broken Glasses
+            "love": ("395", "221", "72"),
+            "like": ("591", "18", "613", "340"),
+            "dislike": ("330", "167"),
+            "hate": ("168", "170"),
         },
     ),
     GiftPreset(
@@ -55,10 +55,10 @@ GIFT_PRESETS = (
         name="Botanist",
         description="Flowers, garden greens, and a quiet cup of tea.",
         gifts={
-            "love": ("595", "421", "614"),  # Fairy Rose, Sunflower, Green Tea
-            "like": ("376", "402", "18", "196"),  # Poppy, Sweet Pea, Daffodil, Salad
-            "dislike": ("390", "335"),  # Stone, Iron Bar
-            "hate": ("168", "420"),  # Trash, Red Mushroom
+            "love": ("595", "421", "614"),
+            "like": ("376", "402", "18", "196"),
+            "dislike": ("390", "335"),
+            "hate": ("168", "420"),
         },
     ),
     GiftPreset(
@@ -66,10 +66,10 @@ GIFT_PRESETS = (
         name="Baker",
         description="Sweet treats and fresh ingredients for the next batch.",
         gifts={
-            "love": ("221", "220", "340"),  # Pink Cake, Chocolate Cake, Honey
-            "like": ("176", "184", "246", "245"),  # Egg, Milk, Wheat Flour, Sugar
-            "dislike": ("227", "152"),  # Sashimi, Seaweed
-            "hate": ("92", "168"),  # Sap, Trash
+            "love": ("221", "220", "340"),
+            "like": ("176", "184", "246", "245"),
+            "dislike": ("227", "152"),
+            "hate": ("92", "168"),
         },
     ),
     GiftPreset(
@@ -77,10 +77,10 @@ GIFT_PRESETS = (
         name="Angler",
         description="Fresh catches and a good meal after a day by the water.",
         gifts={
-            "love": ("715", "143", "138"),  # Lobster, Catfish, Rainbow Trout
-            "like": ("139", "130", "131", "227"),  # Salmon, Tuna, Sardine, Sashimi
-            "dislike": ("246", "420"),  # Wheat Flour, Red Mushroom
-            "hate": ("168", "170"),  # Trash, Broken Glasses
+            "love": ("715", "143", "138"),
+            "like": ("139", "130", "131", "227"),
+            "dislike": ("246", "420"),
+            "hate": ("168", "170"),
         },
     ),
     GiftPreset(
@@ -88,10 +88,10 @@ GIFT_PRESETS = (
         name="Miner",
         description="Sparkling gems and useful finds from below the valley.",
         gifts={
-            "love": ("72", "64", "60"),  # Diamond, Ruby, Emerald
-            "like": ("66", "70", "68", "334"),  # Amethyst, Jade, Topaz, Copper Bar
-            "dislike": ("18", "376"),  # Daffodil, Poppy
-            "hate": ("167", "168"),  # Joja Cola, Trash
+            "love": ("72", "64", "60"),
+            "like": ("66", "70", "68", "334"),
+            "dislike": ("18", "376"),
+            "hate": ("167", "168"),
         },
     ),
     GiftPreset(
@@ -99,10 +99,10 @@ GIFT_PRESETS = (
         name="Artist",
         description="Soft fabrics, colorful treasures, and materials to create with.",
         gifts={
-            "love": ("428", "444", "394"),  # Cloth, Duck Feather, Rainbow Shell
-            "like": ("440", "814", "393", "66"),  # Wool, Squid Ink, Coral, Amethyst
-            "dislike": ("335", "334"),  # Iron Bar, Copper Bar
-            "hate": ("168", "170"),  # Trash, Broken Glasses
+            "love": ("428", "444", "394"),
+            "like": ("440", "814", "393", "66"),
+            "dislike": ("335", "334"),
+            "hate": ("168", "170"),
         },
     ),
 )

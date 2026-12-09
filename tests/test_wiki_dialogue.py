@@ -33,8 +33,8 @@ class WikiDialogueTests(unittest.TestCase):
         self.templates = deepcopy(wiki.DIALOGUE_TEMPLATES)
         self.payloads = {}
         for template_id, template in self.templates.items():
-            # A fifth entry proves that every source entry is returned even
-            # when it has no dedicated teaching notes.
+
+
             entries = {example["trigger"]: f"Synthetic {template_id} {index}.#$b#A test continuation.$h" for index, example in enumerate(template["examples"])}
             entries["ExtraEntry"] = "Synthetic text from the rest of the archived file."
             payload = json.dumps(entries).encode()

@@ -257,7 +257,7 @@ class InteriorDecoratingFlowTests(QtTestCase):
         self.assertIsNone(dialog.canvas.ghost)
         self.assertEqual((dialog.draft.snapshot(), dialog.draft._undo, dialog.draft._redo), before)
 
-        # A fresh catalogue click explicitly picks up the next piece.
+
         self.choose_chair(dialog)
         self.move(dialog, 9, 8)
         self.assertEqual(dialog.draft.data["furniture"][0], first)

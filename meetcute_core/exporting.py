@@ -24,10 +24,13 @@ from .life import compile_life, life_issues
 from .world import WorldError, world_character, world_issues, compile_world, exported_location_id
 from .validation import GENDERS
 from .dialogue_templates import MAX_DIALOGUES
+from .installation import _compare_semver, _parse_semver
 from .provenance import source_metadata
 
 
 CONTENT_PATCHER_FORMAT = "2.9.0"
+EVENT_REPEATER_MIN_VERSION = "6.5.8"
+_EVENT_REPEATER_MIN_SEMVER = _parse_semver(EVENT_REPEATER_MIN_VERSION)
 MAX_ARTWORK_BYTES = 5 * 1024 * 1024
 SEASONS = {"spring", "summer", "fall", "winter"}
 APPEARANCE_VARIANTS = ("spring", "summer", "fall", "winter", "beach")
@@ -44,6 +47,18 @@ GIFT_IDS = {
     "starfruit": "268", "quartz": "80",
 }
 TASTES = ("love", "like", "dislike", "hate")
+ALL_GIFT_TASTES = (*TASTES, "neutral")
+DEFAULT_GIFT_REACTIONS = {
+    "love": "This is wonderful. Thank you!$h",
+    "like": "Thank you, I like this.$h",
+    "dislike": "Thank you, but this isn't really for me.",
+    "hate": "Oh... I'd rather not have this.",
+    "neutral": "Thank you for thinking of me.",
+}
+DEFAULT_ENGAGEMENT_DIALOGUE = (
+    "I'm looking forward to our life together, @.$l",
+    "A new beginning, together. That means so much to me.$h",
+)
 FACING = {"up": 0, "right": 1, "down": 2, "left": 3}
 IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 MAP_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}\Z")
@@ -60,6 +75,10 @@ class ExportValidationError(ValueError):
 
 def _text(value):
     return value.strip() if isinstance(value, str) else ""
+
+
+def _normalize_dialogue(value):
+    return _text(value).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#$b#")
 
 
 def _integer(value):
@@ -99,7 +118,7 @@ def _gift_id(value):
         return str(int(value))
     if re.fullmatch(r"\(O\)[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", value):
         return value[3:]
-    # Prefixes distinguish intentional advanced IDs from misspelled item names.
+
     if re.fullmatch(r"(?:id|tag):[A-Za-z_][A-Za-z0-9_.-]{0,99}", value):
         return value.split(":", 1)[1]
     raise ValueError(f'Unknown gift "{value}". Use an object ID, id:CustomItem, or tag:context_tag.')
@@ -124,7 +143,7 @@ def _artwork_size(path, kind, romanceable, add):
                 if getattr(image, "n_frames", 1) != 1:
                     raise ValueError("Use a static PNG sheet, not an animated PNG.")
                 image.verify()
-            # verify checks the container; load also checks the pixel data.
+
             with Image.open(artwork) as image:
                 image.load()
     except (OSError, ValueError, TypeError, UnidentifiedImageError,
@@ -177,9 +196,10 @@ def _appearance_sheets(appearances, add):
 
 def _invalid_portrait_labels(text, frame_count):
     """Yield bounded labels for numeric portrait selections outside the sheet."""
-    for number in re.findall(r"\$(\d+)(?=#|$)", text):
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#$b#")
+    for number in re.findall(r"\$(\d+)(?=#|\Z)", normalized):
         significant = number.lstrip("0") or "0"
-        # Bound conversion: a valid dialogue can exceed Python's integer limit.
+
         if len(significant) > len(str(frame_count - 1)) or int(significant) >= frame_count:
             yield number if len(number) <= 16 else number[:12] + "…"
 
@@ -190,7 +210,7 @@ def _validate_portrait_indices(dialogues, size, add, appearance=None):
     frame_count = size[0] // 64 * (size[1] // 64)
     for index, entry in enumerate(dialogues):
         if isinstance(entry, dict):
-            # Numeric commands at the end of a line are portrait selections.
+
             for label in _invalid_portrait_labels(_text(entry.get("text")), frame_count):
                 field = f"appearances.{appearance}.portrait" if appearance else f"dialogues.{index}"
                 detail = f"{appearance.title()} appearance, dialogue {index + 1}: " if appearance else ""
@@ -212,7 +232,7 @@ def _validate_story_portrait_indices(data, size, add, appearance=None):
         for beat_index, beat in enumerate(story["beats"]):
             if not isinstance(beat, dict) or beat.get("kind") not in ("dialogue", "choice") or _text(beat.get("actor")) not in own_actors:
                 continue
-            # The compiler converts authored newlines to game dialogue breaks.
+
             choices = beat.get("choices", []) if isinstance(beat.get("choices", []), list) else []
             texts = [_text(beat.get("text"))] + [_text(option.get("text")) for option in choices if isinstance(option, dict)]
             text = "#".join(texts).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#$b#")
@@ -238,6 +258,65 @@ def _validate_life_portrait_indices(data, size, add, appearance=None):
             _validate_portrait_indices([row], size, report, appearance)
 
 
+def _engagement_lines(data, add=None):
+    """Validate optional custom engagement dialogue and return two exported lines."""
+    lines = list(DEFAULT_ENGAGEMENT_DIALOGUE)
+    raw = data.get("engagement_dialogue")
+    if raw is None:
+        return lines
+    if isinstance(raw, list):
+        if len(raw) > 2:
+            if add:
+                add("error", "engagement_dialogue", "Provide at most two engagement dialogue lines.")
+            return lines
+        pairs = [(str(index), item) for index, item in enumerate(raw)]
+    elif isinstance(raw, Mapping):
+        unknown = [key for key in raw if key not in ("0", "1")]
+        if unknown:
+            if add:
+                add("error", "engagement_dialogue", "Use keys '0' and '1' for engagement dialogue.")
+            return lines
+        pairs = list(raw.items())
+    else:
+        if add:
+            add("error", "engagement_dialogue", "Engagement dialogue must be a list of up to two lines or an object with keys '0' and '1'.")
+        return lines
+    for slot, item in pairs:
+        field = f"engagement_dialogue.{slot}"
+        if not isinstance(item, str) or "\x00" in item:
+            if add:
+                add("error", field, "Engagement dialogue must be plain text.")
+            continue
+        if "{{" in item:
+            if add:
+                add("error", field, "Content Patcher {{tokens}} are not supported in engagement dialogue; use game dialogue commands instead.")
+            continue
+        normalized = _normalize_dialogue(item)
+        if normalized:
+            lines[int(slot)] = normalized
+    return lines
+
+
+def _validate_extra_portrait_indices(data, size, add, appearance=None):
+    if not size:
+        return
+    frame_count = size[0] // 64 * (size[1] // 64)
+    detail = f"{appearance.title()} appearance: " if appearance else ""
+    gifts = data.get("gifts", {})
+    reactions = gifts.get("reactions") if isinstance(gifts, Mapping) else None
+    if isinstance(reactions, Mapping):
+        for taste, line in reactions.items():
+            if taste in DEFAULT_GIFT_REACTIONS and isinstance(line, str):
+                for label in _invalid_portrait_labels(_text(line), frame_count):
+                    add("error", f"gifts.reactions.{taste}",
+                        f"{detail}Gift reaction portrait ${label} is outside your {frame_count}-frame portrait sheet.")
+    if data.get("romanceable") and data.get("engagement_dialogue") is not None:
+        for slot, line in enumerate(_engagement_lines(data)):
+            for label in _invalid_portrait_labels(line, frame_count):
+                add("error", f"engagement_dialogue.{slot}",
+                    f"{detail}Engagement dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.")
+
+
 def validate_character(data, portrait_path=None, sprite_path=None, *, appearances=None, world=None, project_root=None):
     """Return issues for default and optional appearance sheets without mutation."""
     issues = []
@@ -248,8 +327,8 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
     if not isinstance(data, dict):
         add("error", "project", "Character data must be an object.")
         return issues
-    # The complete character, including authoring notes, is preserved in
-    # project.json. Check that backup before accepting a project for export.
+
+
     try:
         json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError):
@@ -280,7 +359,7 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
         if birthday_season in SEASONS:
             shared_with = birthdays_on(birthday_season, birthday_day)
             if shared_with:
-                add("error", "day", f"{birthday_season.title()} {birthday_day} is reserved for {', '.join(shared_with)}'s birthday. Shared birthdays are not allowed. Choose an open day in Identity before exporting.")
+                add("error", "day", f"{birthday_season.title()} {birthday_day} is reserved for {', '.join(shared_with)}'s birthday. Shared birthdays are not allowed. Choose an open day in About them before exporting.")
     for field, choices in ENUMS.items():
         if _text(data.get(field, "adult" if field == "age" else "neutral")).lower() not in choices:
             if field == "age":
@@ -370,7 +449,7 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
         add("error", "gifts", "Gift tastes must be grouped into love, like, dislike, and hate.")
         gifts = {}
     gift_tastes = {}
-    for taste in TASTES:
+    for taste in ALL_GIFT_TASTES:
         values = gifts.get(taste, [])
         if not isinstance(values, list):
             add("error", f"gifts.{taste}", "Gift entries must be a list of names or IDs.")
@@ -384,25 +463,61 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
             if gift_id in gift_tastes and gift_tastes[gift_id] != taste:
                 add("error", f"gifts.{taste}", f"Gift {value} appears in more than one taste. Choose one preference.")
             gift_tastes[gift_id] = taste
+    if "reactions" in gifts and gifts["reactions"] is not None:
+        reactions = gifts["reactions"]
+        if not isinstance(reactions, Mapping):
+            add("error", "gifts.reactions", "Gift reactions must map love, like, dislike, hate, or neutral to dialogue text.")
+        else:
+            for taste, line in reactions.items():
+                field = f"gifts.reactions.{taste}"
+                if taste not in DEFAULT_GIFT_REACTIONS:
+                    add("error", field, "Use love, like, dislike, hate, or neutral for gift reactions.")
+                elif not isinstance(line, str) or "\x00" in line:
+                    add("error", field, "Gift reaction must be plain text.")
+                elif "/" in line:
+                    add("error", field, "Remove '/' from this gift reaction (Stardew uses '/' to separate gift tastes).")
+                elif "{{" in line:
+                    add("error", field, "Content Patcher {{tokens}} are not supported in gift reactions; use game dialogue commands instead.")
     if not gift_tastes:
         add("warning", "gifts", "No personal gift tastes are set; the game will use universal tastes.")
+    if data.get("engagement_dialogue") is not None:
+        _engagement_lines(data, add)
+
+    life = data.get("life", {})
+    if isinstance(life, dict):
+        for kind in ("dialogues", "spouse_dialogue"):
+            rows = life.get(kind, [])
+            if isinstance(rows, list):
+                for index, row in enumerate(rows):
+                    if isinstance(row, dict) and (isinstance(row.get("source"), Mapping) or "source_history" in row):
+                        filtered = {}
+                        if isinstance(row.get("source"), Mapping):
+                            filtered["source"] = row["source"]
+                        if "source_history" in row:
+                            filtered["source_history"] = row["source_history"]
+                        try:
+                            source_metadata(filtered)
+                        except ValueError as exc:
+                            add("error", f"life.{kind}.{index}.source", str(exc))
 
     portrait_size = _artwork_size(portrait_path, "portrait", romanceable, add)
     _artwork_size(sprite_path, "sprite", romanceable, add)
     _validate_portrait_indices(dialogues, portrait_size, add)
     _validate_story_portrait_indices(data, portrait_size, add)
     _validate_life_portrait_indices(data, portrait_size, add)
+    _validate_extra_portrait_indices(data, portrait_size, add)
     appearance_sheets = _appearance_sheets(appearances, add)
     for variant, sheets in appearance_sheets.items():
         def add_appearance(level, kind, message):
             add(level, f"appearances.{variant}.{kind}", f"{variant.title()} appearance: {message}")
 
         for kind, path in sheets.items():
-            size = _artwork_size(path, kind, romanceable, add_appearance)
+            size = _artwork_size(path, kind, romanceable and variant != "beach", add_appearance)
             if kind == "portrait":
                 _validate_portrait_indices(dialogues, size, add, variant)
                 _validate_story_portrait_indices(data, size, add, variant)
                 _validate_life_portrait_indices(data, size, add, variant)
+                _validate_extra_portrait_indices(data, size, add, variant)
     if "beach" in appearance_sheets:
         add("warning", "appearances.beach", "Beach artwork is exported as island attire. Island visits remain disabled; resort participation needs separate setup and in-game testing.")
     if romanceable:
@@ -443,7 +558,7 @@ def _story_test_guide(data, patches, mod_id, npc_id):
     by_id = {event["id"]: event for event in events}
     relationships = {entry["id"]: entry for entry in data.get("relationships", [])
                      if isinstance(entry, dict) and isinstance(entry.get("id"), str)}
-    # Present prerequisite scenes before their successors, independent of editor order.
+
     ordered = []
     pending = list(events)
     while pending:
@@ -451,7 +566,7 @@ def _story_test_guide(data, patches, mod_id, npc_id):
         available = [event for event in pending
                      if event.get("story", {}).get("previous_event_id") not in by_id
                      or event["story"]["previous_event_id"] in completed]
-        if not available:  # Validation prevents cycles; keep the guide total as a safeguard.
+        if not available:
             available = pending[:]
         ordered.extend(available)
         pending = [event for event in pending if event not in available]
@@ -559,7 +674,23 @@ def _asset_credits(document):
 
     def dialogue_notices(character, label):
         groups = {}
-        for row in character.get("dialogues", []):
+        rows = list(character.get("dialogues", []) if isinstance(character.get("dialogues", []), list) else [])
+        life = character.get("life")
+        if isinstance(life, dict):
+            for kind in ("dialogues", "spouse_dialogue"):
+                life_rows = life.get(kind)
+                if isinstance(life_rows, list):
+                    for row in life_rows:
+                        if not isinstance(row, dict):
+                            continue
+                        filtered = {}
+                        if isinstance(row.get("source"), Mapping):
+                            filtered["source"] = row["source"]
+                        if "source_history" in row:
+                            filtered["source_history"] = row["source_history"]
+                        if filtered:
+                            rows.append(filtered)
+        for row in rows:
             if not isinstance(row, dict):
                 continue
             metadata = source_metadata(row)
@@ -684,17 +815,20 @@ def build_mod_archive(
             appearance_backup[variant][kind] = filename
             changes.append({"Action": "Load", "Target": target, "FromFile": filename})
         npc.setdefault("Appearance", []).append(appearance)
-    reactions = ("This is wonderful. Thank you!$h", "Thank you, I like this.$h",
-                 "Thank you, but this isn't really for me.", "Oh... I'd rather not have this.", "Thank you for thinking of me.")
+    raw_reactions = data.get("gifts", {}).get("reactions")
+    custom_reactions = raw_reactions if isinstance(raw_reactions, Mapping) else {}
     tastes = []
-    for taste, reaction in zip((*TASTES, "neutral"), reactions):
-        values = data.get("gifts", {}).get(taste, []) if taste != "neutral" else []
+    for taste in ALL_GIFT_TASTES:
+        custom = _normalize_dialogue(custom_reactions.get(taste, "")) if isinstance(custom_reactions.get(taste), str) else ""
+        reaction = custom or DEFAULT_GIFT_REACTIONS[taste]
+        values = data.get("gifts", {}).get(taste, [])
         tastes.extend((reaction, " ".join(dict.fromkeys(_gift_id(value) for value in values))))
     changes.append({"Action": "EditData", "Target": "Data/NPCGiftTastes", "Entries": {npc_id: "/".join(tastes) + "/"}})
     if data.get("romanceable"):
+        eng0, eng1 = _engagement_lines(data)
         changes.append({"Action": "EditData", "Target": "Data/EngagementDialogue", "Entries": {
-            npc_id + "0": "I'm looking forward to our life together, @.$l",
-            npc_id + "1": "A new beginning, together. That means so much to me.$h",
+            npc_id + "0": eng0,
+            npc_id + "1": eng1,
         }})
     story_patches = compile_story(data, npc_id=npc_id)
     changes.extend(story_patches)
@@ -705,13 +839,15 @@ def build_mod_archive(
         if world_content["dependencies"]:
             manifest["Dependencies"] = world_content["dependencies"]
     route = "/".join(
-        f"{_time(stop['time'])} {stop['location'].strip()} {_integer(stop['x'])} {_integer(stop['y'])} {_facing(stop.get('facing', 'down'))}"
+        f"{_time(stop['time'])} bed"
+        if stop["location"].strip().casefold() == "bed"
+        else f"{_time(stop['time'])} {stop['location'].strip()} {_integer(stop['x'])} {_integer(stop['y'])} {_facing(stop.get('facing', 'down'))}"
         for stop in data["schedule"]
     )
     files = {
         "manifest.json": manifest,
         "content.json": {"Format": CONTENT_PATCHER_FORMAT, "Changes": changes},
-        "assets/dialogue.json": {entry["trigger"].strip(): entry["text"].strip() for entry in data["dialogues"]},
+        "assets/dialogue.json": {entry["trigger"].strip(): _normalize_dialogue(entry["text"]) for entry in data["dialogues"]},
         "assets/schedule.json": {"spring": route},
         "project.json": {"format": "meetcute-project", "version": 1, "character": original_data},
         "validation.json": issues,
@@ -729,19 +865,19 @@ def build_mod_archive(
         existing = next((entry for entry in dependencies if entry["UniqueID"].casefold() == "misscoriel.eventrepeater"), None)
         if existing:
             existing["IsRequired"] = True
-            digits = tuple(int(part) for part in re.findall(r"\d+", existing.get("MinimumVersion", ""))[:3])
-            if digits < (6, 5, 8):
-                existing["MinimumVersion"] = "6.5.8"
+            current = _parse_semver(existing.get("MinimumVersion", ""))
+            if current is None or _compare_semver(current, _EVENT_REPEATER_MIN_SEMVER) < 0:
+                existing["MinimumVersion"] = EVENT_REPEATER_MIN_VERSION
         else:
-            dependencies.append({"UniqueID": "misscoriel.eventrepeater", "MinimumVersion": "6.5.8", "IsRequired": True})
+            dependencies.append({"UniqueID": "misscoriel.eventrepeater", "MinimumVersion": EVENT_REPEATER_MIN_VERSION, "IsRequired": True})
     if appearance_backup:
         files["project.json"]["artwork"] = {
             "portrait": "assets/portraits.png", "sprite": "assets/sprites.png",
             "variants": appearance_backup,
         }
     if project_document is not None:
-        # Preserve the creator brief, catalog, playtest records, and extension
-        # metadata while making every included asset path portable in the ZIP.
+
+
         backup = copy.deepcopy(project_document)
         backup.update(files["project.json"])
         original_artwork = project_document.get("artwork", {})

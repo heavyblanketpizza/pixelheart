@@ -8,7 +8,7 @@ using xTile.Tiles;
 
 namespace MeetCute.Interiors;
 
-/// <summary>Copies verified static architectural tiles from the installed game.</summary>
+
 internal static class ArchitectureLibraryExporter
 {
     private sealed class Recipes
@@ -80,9 +80,9 @@ internal static class ArchitectureLibraryExporter
                     textures.Add(recipe.Texture, source);
                     graphics ??= texture.GraphicsDevice;
                 }
-                // Preflight the entire piece before adding anything to its atlas.
-                // Source map actions, warps, lighting and animation are deliberately
-                // not transplanted into another NPC's residence.
+
+
+
                 foreach (Cell cell in recipe.Cells)
                 {
                     var layer = map.GetLayer(cell.Layer);
@@ -101,9 +101,9 @@ internal static class ArchitectureLibraryExporter
                         || tile.TileSheet.SheetHeight != source.Texture.Height / 16
                         || cell.Tile < 0 || cell.Tile >= source.Pixels.Length / 256)
                         throw new InvalidDataException("The source architectural tilesheet has changed.");
-                    // Properties may alter collision or draw order independently of
-                    // the source layer. Only the explicitly discarded native text
-                    // actions are supported by these verified static recipes.
+
+
+
                     if (tile.Properties.Keys.Any(key => key != "Action")
                         || tile.TileSheet.TileIndexProperties[cell.Tile].Count != 0
                         || tile.TileSheet.Properties.Count != 0 || layer.Properties.Count != 0)

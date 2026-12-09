@@ -6,10 +6,13 @@ import time
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QPlainTextEdit, QTextEdit, QWidget
+from PySide6.QtWidgets import (
+    QAbstractSpinBox, QApplication, QDialog, QLineEdit, QPlainTextEdit, QTextEdit, QWidget,
+)
 from shiboken6 import isValid
 
 from meetcute_core.project_history import ProjectHistory
+from .dialogue_tools import TriggerPicker
 from .location_picker import MapSelector
 
 
@@ -39,9 +42,27 @@ class ProjectHistoryController(QObject):
         self._typing_timer = QTimer(self)
         self._typing_timer.setSingleShot(True)
         self._typing_timer.timeout.connect(self._finish_typing_event)
+        self._detached = False
+        self._focus_connection = None
         application = QApplication.instance()
-        application.installEventFilter(self)
-        application.focusChanged.connect(self._focus_changed)
+        if application is not None:
+            application.installEventFilter(self)
+            self._focus_connection = application.focusChanged.connect(self._focus_changed)
+
+    def detach(self):
+        """Remove application-level hooks and stop timers when the owning window closes."""
+        if self._detached:
+            return
+        self._detached = True
+        self._typing_timer.stop()
+        self._typing_editor = None
+        self._gesture_key = None
+        if self._focus_connection:
+            QObject.disconnect(self._focus_connection)
+        self._focus_connection = None
+        application = QApplication.instance()
+        if application is not None:
+            application.removeEventFilter(self)
 
     def install_actions(self, edit_menu):
         for name, standard, callback in (
@@ -146,10 +167,15 @@ class ProjectHistoryController(QObject):
     def redo(self):
         return self._restore("redo")
 
+    def _workspace_active(self):
+        check = getattr(self.window, "workspace_active", None)
+        return bool(check()) if callable(check) else True
+
     def sync(self):
+        active = self._workspace_active()
         if self.undo_action is not None:
-            self.undo_action.setEnabled(self._ready and self.history.can_undo)
-            self.redo_action.setEnabled(self._ready and self.history.can_redo)
+            self.undo_action.setEnabled(active and self._ready and self.history.can_undo)
+            self.redo_action.setEnabled(active and self._ready and self.history.can_redo)
         self._hide_local_controls()
         if self._ready:
             self.window.dirty = self.history.is_dirty or getattr(self.window, "_external_dirty", False)
@@ -178,7 +204,7 @@ class ProjectHistoryController(QObject):
     def _belongs_to_project(self, widget):
         if not isValid(self.window) or not isinstance(widget, QWidget) or not isValid(widget):
             return False
-        # Several editor pages keep their owner in an attribute named window.
+
         top = QWidget.window(widget)
         if top is self.window:
             return True
@@ -210,13 +236,21 @@ class ProjectHistoryController(QObject):
                 return True
             if isinstance(ancestor, MapSelector) and ancestor.combo.lineEdit() is editor:
                 return True
+            if isinstance(ancestor, TriggerPicker) and ancestor.gift.lineEdit() is editor:
+                return True
+            if isinstance(ancestor, QAbstractSpinBox) and ancestor.lineEdit() is editor:
+                if editor.isModified():
+                    clean = ancestor.cleanText() if hasattr(ancestor, "cleanText") else editor.text().strip()
+                    committed = ancestor.textFromValue(ancestor.value()) if hasattr(ancestor, "textFromValue") else ancestor.text()
+                    if clean != committed:
+                        return True
             if ancestor is self.window:
                 break
             ancestor = ancestor.parentWidget()
         return False
 
     def _routes_undo(self, widget):
-        if not self._belongs_to_project(widget):
+        if not self._workspace_active() or not self._belongs_to_project(widget):
             return False
         editor = self._text_editor(widget)
         return editor is None or not self._transient_text(editor)
@@ -247,12 +281,30 @@ class ProjectHistoryController(QObject):
             return "redo"
         return None
 
+    @staticmethod
+    def _find_standard_action(actions, name, standard):
+        bindings = set(QKeySequence.keyBindings(standard))
+        for action in actions:
+            if action.isSeparator():
+                continue
+            shortcut = action.shortcut()
+            if not shortcut.isEmpty() and shortcut in bindings:
+                return action
+            label = action.text().replace("&", "").split("\t")[0].strip().casefold()
+            if label == name:
+                return action
+        return None
+
     def _text_context_menu(self, editor, event):
         menu = editor.createStandardContextMenu()
-        # Editable Qt text controls put Undo and Redo first in their standard
-        # menu. Keep their other native editing and selection actions intact.
-        for native, direction, standard in zip(menu.actions()[:2], ("undo", "redo"),
-                                                (QKeySequence.StandardKey.Undo, QKeySequence.StandardKey.Redo)):
+        actions = menu.actions()
+        for direction, standard in (
+            ("undo", QKeySequence.StandardKey.Undo),
+            ("redo", QKeySequence.StandardKey.Redo),
+        ):
+            native = self._find_standard_action(actions, direction, standard)
+            if native is None:
+                continue
             shortcut = QKeySequence(standard).toString(QKeySequence.SequenceFormat.NativeText)
             action = QAction(direction.title() + "\t" + shortcut, menu)
             action.setEnabled(getattr(self.history, "can_" + direction))
@@ -297,7 +349,7 @@ class ProjectHistoryController(QObject):
                 self._begin_typing_event(editor)
         elif kind == QEvent.Type.ContextMenu:
             editor = self._text_editor(watched)
-            if editor is not None and not editor.isReadOnly() and not self._transient_text(editor):
+            if self._workspace_active() and editor is not None and not editor.isReadOnly() and not self._transient_text(editor):
                 self.close_group()
                 self._text_context_menu(editor, event)
                 event.accept()

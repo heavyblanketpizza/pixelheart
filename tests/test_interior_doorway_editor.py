@@ -119,8 +119,8 @@ class DoorwayEditorTests(QtTestCase):
         x, y = self.editor.draft.data["entry"]
         actual = canvas.grab().toImage()
         expected = canvas.image.toImage()
-        # Inspect the complete tile: an IN label or tinted debug square would
-        # alter these pixels even if its center happened to match the floor.
+
+
         for py in range(16):
             for px in range(16):
                 self.assertEqual(actual.pixelColor((x*16+px)*canvas.scale, (y*16+py)*canvas.scale),

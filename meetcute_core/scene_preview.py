@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from copy import deepcopy
+import hashlib
 import io
 from pathlib import Path
 import re
@@ -146,8 +147,8 @@ def _project_asset(document, project_file, kind, variant):
     if not project_file:
         return None, None
     root = project_path(project_file).parent.resolve()
-    # resolve_artwork validates artwork metadata in place. Isolate that small
-    # subtree rather than copying every scene and character for each image.
+
+
     local = {"artwork": deepcopy(document.get("artwork", {}))}
     canonical_project = root / project_path(project_file).name
     path = resolve_artwork(local, canonical_project, kind, variant=variant) if variant else None
@@ -319,7 +320,7 @@ def _read_map(root, path, maximum):
             if cached.get("error"):
                 raise ValueError(cached["error"])
             return cached["image"].copy(), cached["map_size"], (cache_id, current)
-    # Match the renderer's map-folder containment rule, even for a project map.
+
     map_root = path.parent.resolve()
     observed = {}
     try:
@@ -360,6 +361,21 @@ def load_scene_map(document, project_file, location, *, export_root=None, game_r
                 selected = place
                 break
         if selected is not None:
+            if not selected.get("map") and selected.get("interior") and project_file:
+                from .interiors import render_interior
+                project_root = project_path(project_file).parent
+                image = render_interior(selected["interior"], project_root).convert("RGBA")
+                size = (image.width // 16, image.height // 16)
+                image.thumbnail((max_map_size, max_map_size), Image.Resampling.NEAREST)
+                digest = hashlib.sha256(image.tobytes()).hexdigest()
+                result.update(
+                    image=image,
+                    path=None,
+                    map_size=size,
+                    source="Your Home design",
+                    cache_key=("interior", str(project_root.resolve()), size, max_map_size, digest),
+                )
+                return result
             if not project_file or not selected.get("map"):
                 raise ValueError("This project location has no supplied map to preview.")
             root = project_path(project_file).parent.resolve()

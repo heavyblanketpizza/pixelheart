@@ -11,7 +11,7 @@ using StardewValley.Objects;
 
 namespace MeetCute.Interiors;
 
-/// <summary>Exports installed item observations into MEETC#TE's own portable preview format.</summary>
+
 internal static class FurnitureLibraryExporter
 {
     private const int MaxItems = 10_000;
@@ -20,6 +20,7 @@ internal static class FurnitureLibraryExporter
     private const long MaxPngBytes = 16 * 1024 * 1024;
     private const long MaxTotalPngBytes = 128 * 1024 * 1024;
     private const int MaxJsonBytes = 8 * 1024 * 1024;
+    private const int MaxPreviousBackups = 4;
     internal sealed record Result(string Path, int Count, int WarningCount);
     private sealed record Sheet(string Path, int OriginalWidth, int Height);
     private sealed class CacheOwnership
@@ -30,33 +31,30 @@ internal static class FurnitureLibraryExporter
 
     internal static Result Export(IModHelper helper, bool automatic = false)
     {
-        // Manual exports are snapshots. The automatically prepared catalogue
-        // uses one managed cache, published only when the whole export succeeds.
+        string cacheRoot = Path.Combine(helper.DirectoryPath, "cache");
         string output = automatic
-            ? Path.Combine(helper.DirectoryPath, "cache", "library.pending")
+            ? Path.Combine(cacheRoot, "library.pending")
             : Path.Combine(helper.DirectoryPath, "exports", DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N"));
-        string previous = Path.Combine(helper.DirectoryPath, "cache", "library.previous");
+        string previous = Path.Combine(cacheRoot, "library.previous");
         if (automatic)
         {
-            // Fixed staging/previous names bound disk use even after a crash or
-            // a locked-file cleanup failure. Existing files are never removed
-            // to make room; the author can recover them before the next refresh.
-            if (Directory.Exists(output) || File.Exists(output) || Directory.Exists(previous) || File.Exists(previous))
-                throw new InvalidDataException("A previous library preparation is still in cache/library.pending or cache/library.previous. Its files were preserved; recover them before refreshing.");
+            CleanupPreviousCaches(cacheRoot);
+            if (Directory.Exists(output)) TryDeleteManagedCache(output, allowPartialDeletion: true);
+            if (Directory.Exists(output) || File.Exists(output))
+                throw new InvalidDataException("A previous library preparation is still in cache/library.pending. Its files were preserved; recover them before refreshing.");
+            previous = ChoosePreviousPath(cacheRoot);
             Directory.CreateDirectory(output);
         }
         try
         {
             Result result = ExportInto(helper, output);
             if (!automatic) return result;
-            string cache = Path.Combine(helper.DirectoryPath, "cache", "library");
+            string cache = Path.Combine(cacheRoot, "library");
             bool movedPrevious = false;
             try
             {
                 if (Directory.Exists(cache))
                 {
-                    // Refuse unexpected contents or linked caches. Never delete
-                    // a folder simply because a user gave it the expected name.
                     if (!IsUnchangedManagedCache(cache))
                         throw new InvalidDataException("The library cache contains changed or unrecognized files. They were kept intact; move them out of cache/library before refreshing the game library.");
                     Directory.Move(cache, previous);
@@ -66,25 +64,15 @@ internal static class FurnitureLibraryExporter
             }
             catch
             {
-                if (movedPrevious && !Directory.Exists(cache)) Directory.Move(previous, cache);
+                if (movedPrevious && !Directory.Exists(cache) && Directory.Exists(previous)) Directory.Move(previous, cache);
                 throw;
             }
             if (movedPrevious)
-            {
-                try
-                {
-                    // Verify once more after moving it. User-added or edited
-                    // artwork is preserved even inside this generated folder.
-                    if (IsUnchangedManagedCache(previous)) Directory.Delete(previous, recursive: true);
-                }
-                catch { /* A locked old cache must not invalidate the ready new library. */ }
-            }
+                TryDeleteManagedCache(previous, allowPartialDeletion: true);
             return result with { Path = cache };
         }
         catch
         {
-            // Only staging created by this invocation is removed. The existence
-            // check above is outside this try block, so old staging is preserved.
             if (automatic && Directory.Exists(output))
             {
                 try { Directory.Delete(output, recursive: true); }
@@ -118,11 +106,15 @@ internal static class FurnitureLibraryExporter
                 string qualified = id.StartsWith("(F)", StringComparison.Ordinal) ? id : "(F)" + id;
                 if (qualified.Length > 259 || qualified.Any(char.IsControl)) throw new InvalidDataException("Unsupported item identifier.");
                 string[] fields = encoded.Split('/');
-                if (fields.Length < 7 || !int.TryParse(fields[4], out int rotations) || (rotations != 1 && rotations != 2 && rotations != 4))
+                if (fields.Length < 6 || !int.TryParse(fields[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out int rotations) || (rotations != 1 && rotations != 2 && rotations != 4))
                     throw new InvalidDataException("Unsupported native furniture record or rotation count.");
-                if (!int.TryParse(fields[6], out int restriction) || restriction < -1 || restriction > 2)
-                    throw new InvalidDataException("Unsupported native placement restriction.");
-                string textureName = fields.Length > 9 && fields[9].Length > 0 ? fields[9].Replace('\\', '/') : "TileSheets/furniture";
+                int restriction = -1;
+                if (fields.Length > 6 && !string.IsNullOrWhiteSpace(fields[6]))
+                {
+                    if (!int.TryParse(fields[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out restriction) || restriction < -1 || restriction > 2)
+                        throw new InvalidDataException("Unsupported native placement restriction.");
+                }
+                string textureName = fields.Length > 9 && !string.IsNullOrWhiteSpace(fields[9]) ? fields[9].Replace('\\', '/') : "TileSheets/furniture";
                 if (!SafeAssetName(textureName)) throw new InvalidDataException("Unsupported texture asset name.");
                 Furniture furniture = ItemRegistry.Create<Furniture>(qualified);
                 if (furniture.QualifiedItemId != qualified) throw new InvalidDataException("The registry did not create the requested furniture.");
@@ -133,8 +125,8 @@ internal static class FurnitureLibraryExporter
                 var observed = new List<(Rectangle Source, bool Flipped, int[] Footprint, int[]? HeldOffset)>();
                 for (int rotation = 0; rotation < rotations; rotation++)
                 {
-                    // Only read the installed game's public state. No private-field probes,
-                    // hardcoded type-size tables, or reconstructed game rotation algorithm.
+
+
                     if (!TryReadPublic(furniture, "sourceRect", out Rectangle rect)
                         || !TryReadPublic(furniture, "flipped", out bool flipped))
                         throw new InvalidDataException("The installed furniture type does not expose supported public sprite/flip state.");
@@ -145,9 +137,9 @@ internal static class FurnitureLibraryExporter
                     if (bounds.Width < 64 || bounds.Height < 64 || bounds.Width > 128 * 64 || bounds.Height > 128 * 64
                         || bounds.Width % 64 != 0 || bounds.Height % 64 != 0)
                         throw new InvalidDataException("The resolved collision footprint is not a supported whole-tile rectangle.");
-                    // Native Furniture centers a 16px tabletop sprite on the collision
-                    // box, raised 20px (or 12px for its public low-display setting).
-                    // Custom subclasses may draw differently, so do not infer their anchor.
+
+
+
                     int[]? heldOffset = furniture.GetType() == typeof(Furniture) && furniture.IsTable()
                         ? new[] {
                             (bounds.Center.X - (int)furniture.TileLocation.X * 64 - 32) / 4,
@@ -173,9 +165,9 @@ internal static class FurnitureLibraryExporter
                 for (int rotation = 0; rotation < observed.Count; rotation++)
                 {
                     var state = observed[rotation];
-                    // The right half of the preview atlas is a mirror of the original.
-                    // Preview rectangles therefore remain correct without changing the
-                    // game's asset or relying on editor-specific flip behavior.
+
+
+
                     int x = state.Flipped ? sheet.OriginalWidth * 2 - state.Source.Right : state.Source.X;
                     frames.Add(new Dictionary<string, object>
                     {
@@ -191,7 +183,7 @@ internal static class FurnitureLibraryExporter
                     ["id"] = qualified,
                     ["name"] = CleanLabel(furniture.DisplayName, 256, id),
                     ["kind"] = CleanLabel(fields[1], 64, "other"),
-                    // TVs and mods' own classes draw themselves; MEETC#TE won't repaint those.
+
                     ["furniture_class"] = CleanLabel(furniture.GetType().FullName ?? "", 256, ""),
                     ["footprint"] = observed[0].Footprint,
                     ["rotation_footprints"] = footprints,
@@ -214,7 +206,7 @@ internal static class FurnitureLibraryExporter
             }
             catch (Exception ex)
             {
-                // One custom renderer or oversized texture must not lose the rest of a catalogue.
+
                 if (messages.Count < 1000) messages.Add($"{CleanLabel(id, 256, "unknown")}: skipped ({CleanLabel(ex.Message, 400, "unsupported item")}).");
             }
         }
@@ -249,8 +241,14 @@ internal static class FurnitureLibraryExporter
     {
         var ownership = new CacheOwnership();
         ownership.Files["library.json"] = HashFile(Path.Combine(root, "library.json"));
-        foreach (string texture in Directory.EnumerateFiles(Path.Combine(root, "textures")).Take(MaxSheets))
-            ownership.Files["textures/" + Path.GetFileName(texture)] = HashFile(texture);
+        int recorded = 0;
+        foreach (string texture in Directory.EnumerateFiles(Path.Combine(root, "textures")))
+        {
+            string name = Path.GetFileName(texture);
+            if (IsOsMetadataFile(name, File.GetAttributes(texture))) continue;
+            ownership.Files["textures/" + name] = HashFile(texture);
+            if (++recorded >= MaxSheets) break;
+        }
         File.WriteAllText(Path.Combine(root, ".meetcute-library-cache"), JsonConvert.SerializeObject(ownership));
     }
 
@@ -261,7 +259,90 @@ internal static class FurnitureLibraryExporter
         return Convert.ToHexString(hash.ComputeHash(stream));
     }
 
-    private static bool IsUnchangedManagedCache(string root)
+    private static bool IsPreviousCacheName(string name)
+        => name.Equals("library.previous", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("library.previous-", StringComparison.OrdinalIgnoreCase);
+
+    private static void CleanupPreviousCaches(string cacheRoot)
+    {
+        if (!Directory.Exists(cacheRoot)) return;
+        foreach (string entry in Directory.EnumerateFileSystemEntries(cacheRoot).Take(64))
+        {
+            if (IsPreviousCacheName(Path.GetFileName(entry)) && Directory.Exists(entry))
+                TryDeleteManagedCache(entry, allowPartialDeletion: true);
+        }
+    }
+
+    private static string ChoosePreviousPath(string cacheRoot)
+    {
+        string preferred = Path.Combine(cacheRoot, "library.previous");
+        if (!Directory.Exists(preferred) && !File.Exists(preferred)) return preferred;
+        int existing = Directory.Exists(cacheRoot)
+            ? Directory.EnumerateFileSystemEntries(cacheRoot).Count(entry => IsPreviousCacheName(Path.GetFileName(entry)))
+            : 0;
+        if (existing >= MaxPreviousBackups)
+            throw new InvalidDataException("Too many previous library backups remain in cache/. Remove old cache/library.previous* folders before refreshing.");
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            string candidate = Path.Combine(cacheRoot, "library.previous-" + Guid.NewGuid().ToString("N")[..8]);
+            if (!Directory.Exists(candidate) && !File.Exists(candidate)) return candidate;
+        }
+        throw new InvalidDataException("Could not allocate a backup path in cache/.");
+    }
+
+    private static bool TryDeleteManagedCache(string root, bool allowPartialDeletion)
+    {
+        if (!IsManagedCache(root, allowPartialDeletion)) return false;
+        try
+        {
+            string markerName = File.Exists(Path.Combine(root, ".meetcute-library-cache"))
+                ? ".meetcute-library-cache"
+                : ".pixelheart-library-cache";
+            string texturesDir = Path.Combine(root, "textures");
+            if (Directory.Exists(texturesDir))
+            {
+                foreach (string file in Directory.EnumerateFiles(texturesDir))
+                    DeleteFileClearingReadOnly(file);
+                ClearReadOnly(texturesDir);
+                Directory.Delete(texturesDir, recursive: false);
+            }
+            foreach (string file in Directory.EnumerateFiles(root))
+            {
+                if (Path.GetFileName(file) != markerName)
+                    DeleteFileClearingReadOnly(file);
+            }
+            string markerPath = Path.Combine(root, markerName);
+            if (File.Exists(markerPath)) DeleteFileClearingReadOnly(markerPath);
+            ClearReadOnly(root);
+            Directory.Delete(root, recursive: false);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static void ClearReadOnly(string path)
+    {
+        FileAttributes attributes = File.GetAttributes(path);
+        if ((attributes & FileAttributes.ReadOnly) != 0)
+            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+    }
+
+    private static void DeleteFileClearingReadOnly(string path)
+    {
+        ClearReadOnly(path);
+        File.Delete(path);
+    }
+
+    private static bool IsOsMetadataFile(string name, FileAttributes attributes)
+        => (attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0
+            && (name.Equals(".DS_Store", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("Thumbs.db", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("._", StringComparison.Ordinal));
+
+    private static bool IsUnchangedManagedCache(string root) => IsManagedCache(root, allowPartialDeletion: false);
+
+    private static bool IsManagedCache(string root, bool allowPartialDeletion)
     {
         try
         {
@@ -275,29 +356,38 @@ internal static class FurnitureLibraryExporter
                 || ownership.Files.Count < 1 || ownership.Files.Count > MaxSheets + 1
                 || !ownership.Files.ContainsKey("library.json")) return false;
             var actual = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string entry in Directory.EnumerateFileSystemEntries(root).Take(4))
+            int scannedRoot = 0;
+            foreach (string entry in Directory.EnumerateFileSystemEntries(root))
             {
+                if (++scannedRoot > 64) return false;
                 string name = Path.GetFileName(entry);
                 FileAttributes attributes = File.GetAttributes(entry);
                 if ((attributes & FileAttributes.ReparsePoint) != 0) return false;
+                if (IsOsMetadataFile(name, attributes)) continue;
                 if (name == "textures" && (attributes & FileAttributes.Directory) != 0)
                 {
-                    foreach (string texture in Directory.EnumerateFileSystemEntries(entry).Take(MaxSheets + 1))
+                    int scannedTextures = 0;
+                    foreach (string texture in Directory.EnumerateFileSystemEntries(entry))
                     {
+                        if (++scannedTextures > MaxSheets * 2 + 16) return false;
+                        string textureName = Path.GetFileName(texture);
                         FileAttributes textureAttributes = File.GetAttributes(texture);
                         if ((textureAttributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return false;
-                        actual.Add("textures/" + Path.GetFileName(texture));
+                        if (IsOsMetadataFile(textureName, textureAttributes)) continue;
+                        actual.Add("textures/" + textureName);
+                        if (actual.Count > MaxSheets + 1) return false;
                     }
                 }
                 else if (name == "library.json" && (attributes & FileAttributes.Directory) == 0) actual.Add(name);
                 else if (name != Path.GetFileName(marker)) return false;
             }
-            if (!actual.SetEquals(ownership.Files.Keys)) return false;
+            if (allowPartialDeletion ? !actual.IsSubsetOf(ownership.Files.Keys) : !actual.SetEquals(ownership.Files.Keys))
+                return false;
+            IEnumerable<string> filesToVerify = allowPartialDeletion ? actual : ownership.Files.Keys;
             long bytes = 0;
-            foreach ((string relative, string expectedHash) in ownership.Files)
+            foreach (string relative in filesToVerify)
             {
-                // The actual-set equality above only allows immediate generated
-                // files. No marker entry can reach a parent or nested folder.
+                string expectedHash = ownership.Files[relative];
                 string path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
                 long length = new FileInfo(path).Length;
                 if (length > (relative == "library.json" ? MaxJsonBytes : MaxPngBytes)) return false;
@@ -318,9 +408,9 @@ internal static class FurnitureLibraryExporter
         {
             try
             {
-                // Observe the installed registry's public enumeration and sprite
-                // data. No vanilla ID range, sheet offsets, or mod algorithms
-                // are reconstructed. Unsupported API versions fail visibly.
+
+
+
                 object metadata = ItemRegistry.GetMetadata(prefix + "0");
                 object? definition = metadata.GetType().GetMethod("GetTypeDefinition", BindingFlags.Public | BindingFlags.Instance,
                     null, Type.EmptyTypes, null)?.Invoke(metadata, null);
@@ -420,7 +510,7 @@ internal static class FurnitureLibraryExporter
         Type type = instance.GetType();
         object? raw = type.GetProperty(name, flags)?.GetValue(instance) ?? type.GetField(name, flags)?.GetValue(instance);
         if (raw is T direct) { value = direct; return true; }
-        // Netcode wrappers expose their live value through a public Value property.
+
         if (raw != null && raw.GetType().GetProperty("Value", flags)?.GetValue(raw) is T wrapped)
         { value = wrapped; return true; }
         value = default!;

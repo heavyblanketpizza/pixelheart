@@ -28,7 +28,9 @@ class RomanceUITests(QtTestCase):
         settings = QSettings(str(self.root / 'settings.ini'), QSettings.Format.IniFormat)
         self.enterContext(patch('meetcute.game_import.game_import_settings', return_value=settings))
         self.enterContext(patch('meetcute.interior_editor.game_import_settings', return_value=settings))
-        self.enterContext(patch('meetcute.story_page.EventsPage.update_scene_preview'))
+        self.preview_patch = patch('meetcute.story_page.EventsPage.update_scene_preview')
+        self.preview_patch.start()
+        self.addCleanup(self.preview_patch.stop)
         self.window = MainWindow(auto_download_icons=False)
         self.addCleanup(self.close_window)
         self.errors = self.enterContext(patch.object(self.window, 'show_error'))
@@ -215,6 +217,215 @@ class RomanceUITests(QtTestCase):
         self.assertEqual(self.page.selected_hearts, 6)
         self.assertEqual(self.page.character()['relationships'], baseline['character']['relationships'])
         self.assertEqual(self.page.character()['storyline'], baseline['character']['storyline'])
+
+    def test_non_romanceable_disables_10_and_14_heart_tiles_with_tooltip(self):
+        expected_tip = "Enable 'Open to romance' in About them to add dating and marriage scenes"
+        # When 10/14-heart scenes already exist (count > 0), tiles stay clickable so users can edit/remove them,
+        # while adding new scenes is blocked with a clear tooltip on both buttons.
+        self.window.identity.fields['romanceable'].setChecked(False)
+        self.page.refresh_context()
+        for hearts in (2, 4, 6, 8, 10, 14):
+            self.assertTrue(self.page.milestones.buttons[hearts].isEnabled())
+        self.page.milestones.buttons[10].click()
+        self.assertEqual(self.page.selected_hearts, 10)
+        self.assertFalse(self.page.add_scene_button.isEnabled())
+        self.assertFalse(self.page.create_scene_button.isEnabled())
+        self.assertIn("Open to romance", self.page.add_scene_button.toolTip())
+        self.assertEqual(self.page.create_scene_button.toolTip(), self.page.add_scene_button.toolTip())
+
+        # When 10/14-heart slots are empty (count == 0), tiles disable with tooltip and empty 10/14 resets to 2.
+        document = new_project()
+        document['character']['romanceable'] = True
+        self.window.load_document(document)
+        self.window.open_section('story')
+        self.page.milestones.buttons[10].click()
+        self.assertEqual(self.page.selected_hearts, 10)
+        self.window.identity.fields['romanceable'].setChecked(False)
+        self.assertEqual(self.page.selected_hearts, 2)
+        for hearts in (2, 4, 6, 8):
+            self.assertTrue(self.page.milestones.buttons[hearts].isEnabled())
+        for hearts in (10, 14):
+            btn = self.page.milestones.buttons[hearts]
+            self.assertFalse(btn.isEnabled())
+            self.assertEqual(btn.toolTip(), expected_tip)
+        self.window.identity.fields['romanceable'].setChecked(True)
+        self.page.refresh_context()
+        for hearts in (10, 14):
+            self.assertTrue(self.page.milestones.buttons[hearts].isEnabled())
+
+    def test_emotion_bar_hidden_and_disabled_on_choice_and_farmer_beats(self):
+        beats = self.page.events.beats
+        beats.load([
+            {'id': 'npc-line', 'kind': 'dialogue', 'actor': '$npc', 'text': 'Hello.'},
+            {'id': 'farmer-line', 'kind': 'dialogue', 'actor': 'farmer', 'text': 'You look around.'},
+            {'id': 'choice-end', 'kind': 'choice', 'actor': '$npc', 'text': 'Stay for tea?',
+             'choices': [{'id': 'c1', 'label': 'Yes', 'text': 'Lovely!$h', 'friendship': 25},
+                         {'id': 'c2', 'label': 'No', 'text': 'Next time.$s', 'friendship': 0}]},
+        ])
+        beats.list.setCurrentRow(0)
+        self.assertTrue(beats.emotion_bar.isEnabled())
+        self.assertTrue(beats.emotion_bar.isVisibleTo(beats))
+        beats.list.setCurrentRow(1)
+        self.assertFalse(beats.emotion_bar.isEnabled())
+        self.assertFalse(beats.emotion_bar.isVisibleTo(beats))
+        beats.list.setCurrentRow(2)
+        self.assertFalse(beats.emotion_bar.isEnabled())
+        self.assertFalse(beats.emotion_bar.isVisibleTo(beats))
+
+    def test_named_emotes_intuitive_move_music_presets_and_duplicate_beat(self):
+        events = self.page.events
+        beats = events.beats
+        # Named emote picker backed by exact integer IDs.
+        beats.add('emote')
+        emote_field = beats.fields['emote']
+        self.assertEqual(emote_field.value(), 20)
+        happy_idx = emote_field.findData(32)
+        self.assertGreaterEqual(happy_idx, 0)
+        self.assertIn('Happy', emote_field.itemText(happy_idx))
+        emote_field.setCurrentIndex(happy_idx)
+        self.assertEqual(beats.records[-1]['emote'], 32)
+        self.assertIn('Happy emote', beats.list.item(beats.current).text())
+        # Intuitive movement beat defaults valid (non-zero) and syncs with dx/dy.
+        beats.add('move')
+        self.assertEqual((beats.records[-1]['x'], beats.records[-1]['y']), (2, 0))
+        self.assertIn('Move Right 2 tiles', beats.list.item(beats.current).text())
+        beats.move_direction.setCurrentIndex(beats.move_direction.findData('left'))
+        beats.move_steps.setValue(3)
+        self.assertEqual((beats.records[-1]['x'], beats.records[-1]['y']), (-3, 0))
+        self.assertIn('Move Left 3 tiles', beats.list.item(beats.current).text())
+        # Duplicate beat creates a copy with fresh ID right after current beat.
+        count_before = len(beats.records)
+        orig_id = beats.records[beats.current]['id']
+        beats.duplicate()
+        self.assertEqual(len(beats.records), count_before + 1)
+        self.assertNotEqual(beats.records[beats.current]['id'], orig_id)
+        self.assertEqual((beats.records[beats.current]['x'], beats.records[beats.current]['y']), (-3, 0))
+        # Music mood presets + custom Stardew cue ID.
+        music = events.story_fields['music']
+        sweet_idx = music.findData('sweet')
+        self.assertGreaterEqual(sweet_idx, 0)
+        music.setCurrentIndex(sweet_idx)
+        self.assertEqual(events.records[events.current]['story']['music'], 'sweet')
+        music.setEditText('customTrack_99')
+        self.assertEqual(events.records[events.current]['story']['music'], 'customTrack_99')
+
+    def test_pending_effects_inline_clear_preview_choices_and_cast_names(self):
+        from PIL import Image, ImageDraw
+        from meetcute_core.story import new_planned_effect, new_beat
+        from meetcute.vanilla_story import VanillaStoryDialog
+
+        document = deepcopy(self.window.project_snapshot())
+        event = document['character']['events'][0]
+        choice = new_beat('choice')
+        choice['text'] = 'Walk by the river?'
+        choice['choices'][0].update(label='Lead the way', text='Wonderful!$h', friendship=50)
+        choice['choices'][1].update(label='Maybe later', text='Oh, okay...$s', friendship=-10)
+        event['story']['beats'] = [choice]
+        event['story']['planned_effects'] = [new_planned_effect('Adapted vanilla side effect')]
+        document['world']['characters'] = [
+            {'id': 'comp-1', 'character': {'name': 'Talia', 'internal_name': 'Talia'}},
+        ]
+        self.window.load_document(document)
+        # Also verify malformed companion entries never crash RomancePage.refresh_context.
+        self.window.document['world']['characters'].append({'id': '', 'character': {'name': 'Broken', 'internal_name': ''}})
+        self.window.open_section('story')
+        self.page.refresh_context()
+        events = self.page.events
+        # Supporting cast display names are preserved across milestone switches (and broken companion doesn't crash).
+        self.page.milestones.buttons[4].click()
+        self.page.milestones.buttons[2].click()
+        self.assertIn('Talia · your cast', events.actors.canvas.names.values())
+        # Pending effect blocks ready until inline Clear pending note is clicked.
+        self.assertFalse(events.mark_ready())
+        self.assertFalse(events.pending_effects_panel.isHidden())
+        events.acknowledge_effects_button.click()
+        self.assertTrue(events.pending_effects_panel.isHidden())
+        self.assertEqual(events.records[events.current]['story']['planned_effects'][0]['resolution'], 'omitted')
+        self.assertTrue(events.mark_ready())
+        # Choice preview renders DialogueBoxPreview and updates portrait from selected answer reaction ($h vs $s).
+        portrait = Image.new('RGBA', (128, 192), '#112233')
+        draw = ImageDraw.Draw(portrait)
+        draw.rectangle((64, 0, 127, 63), fill='#22aa44')    # $h (index 1)
+        draw.rectangle((0, 64, 63, 127), fill='#3344cc')    # $s (index 2)
+        events._scene_assets = {'portraits': {'$npc': portrait}}
+        events.rehearse()
+        self.assertFalse(events.rehearsal_box.isHidden())
+        self.assertEqual(events.rehearsal_portrait.pixmap().toImage().pixelColor(10, 10).name(), '#22aa44')
+        events.rehearsal_choice_buttons[1].click()
+        self.assertEqual(events.rehearsal_choice.currentIndex(), 1)
+        self.assertEqual(events.rehearsal_portrait.pixmap().toImage().pixelColor(10, 10).name(), '#3344cc')
+        # VanillaStoryDialog hides camera fit buttons alongside stage_panel.
+        dialog = VanillaStoryDialog(self.page.character(), self.page)
+        self.addCleanup(dialog.deleteLater)
+        self.assertTrue(dialog.stage_panel.isHidden())
+        self.assertTrue(dialog.fit_cast_button.parentWidget() is dialog.stage_panel)
+        self.assertTrue(dialog.fit_map_button.parentWidget() is dialog.stage_panel)
+        dialog.reject()
+
+    def test_dialogue_keystrokes_memoize_scene_preview(self):
+        events = self.page.events
+        calls = []
+        fake_result = {
+            'background': None, 'foreground': None, 'map_size': None,
+            'sprites': {}, 'portraits': {}, 'location_label': 'Pelican Town',
+            'source_note': 'Map preview unavailable', 'warnings': [], 'key': ('Town', 'female'),
+        }
+
+        def fake_resolve(*args, **kwargs):
+            calls.append((args, kwargs))
+            return fake_result
+
+        # Unpatch update_scene_preview and mock only the core resolver.
+        self.preview_patch.stop()
+        record = events.records[events.current]
+        character = self.page.character()
+        events._scene_input_signature = None
+        events._scene_assets = {}
+        with patch('meetcute_core.scene_preview.resolve_scene_preview', side_effect=fake_resolve):
+            events.update_scene_preview(record, character)
+            self.assertEqual(len(calls), 1)
+            # Editing dialogue text must not re-run resolve_scene_preview.
+            record['story']['beats'][0]['text'] = 'Hello!'
+            events.update_scene_preview(record, character)
+            record['story']['beats'][0]['text'] = 'Hello there, @!'
+            events.update_scene_preview(record, character)
+            self.assertEqual(len(calls), 1)
+            # Changing location DOES re-run resolve_scene_preview.
+            record['location'] = 'Saloon'
+            events.update_scene_preview(record, character)
+            self.assertEqual(len(calls), 2)
+
+    def test_romance_open_event_bool_full_load_reset_examples_menu_and_draft_ready_milestones(self):
+        # open_event returns True when found, False when absent.
+        first_id = self.page.events.records[0]['id']
+        self.assertTrue(self.page.open_event(first_id))
+        self.assertFalse(self.page.open_event('missing-event-id'))
+
+        # Browse vanilla examples remains discoverable in both scene header and record menu when scenes exist.
+        self.assertEqual(self.page.header_examples_button.text(), 'Browse vanilla examples…')
+        self.assertIn('Browse vanilla examples…', [a.text() for a in self.page.events.record_menu.actions()])
+
+        # Milestones distinguish draft vs ready cleanly and paint without bleeding at narrow width / Easy Read.
+        self.assertEqual(self.page.milestones.buttons[2].status, '1 draft')
+        self.page.milestones.buttons[2].click()
+        self.page.events.beats.fields['text'].setPlainText('Ready line, @.$h')
+        self.assertTrue(self.page.events.mark_ready())
+        self.assertEqual(self.page.milestones.buttons[2].status, '1 ready')
+        self.page.add_scene_button.click()
+        self.assertEqual(self.page.milestones.buttons[2].status, '1 ready · 1 draft')
+        with patch('meetcute.skin.easy_read_enabled', return_value=True):
+            for btn in self.page.milestones.buttons.values():
+                btn.resize(80, 76)
+                self.assertFalse(btn.grab().isNull())
+
+        # Full project load resets _last_parts and selected_hearts back to 2.
+        self.page.milestones.buttons[8].click()
+        self.assertEqual(self.page.selected_hearts, 8)
+        self.assertTrue(self.page._last_parts)
+        fresh = new_project()
+        self.window.load_document(fresh)
+        self.assertEqual(self.page.selected_hearts, 2)
+        self.assertEqual(self.page._last_parts, {})
 
 
 if __name__ == '__main__':

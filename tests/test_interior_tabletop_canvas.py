@@ -84,8 +84,8 @@ class InteriorTabletopCanvasTests(QtTestCase):
         self.assertTrue(self.canvas.preview_valid, self.canvas.preview_message)
         self.assertEqual(self.draft.snapshot(), before)
 
-        # Native 2×2 tables center a one-tile decoration at (8, -4) pixels.
-        # Check the actual painted canvas, not just the ghost's bookkeeping.
+
+
         scale = self.canvas.scale
         color = self.canvas.grab().toImage().pixelColor((8 * 16 + 16) * scale,
                                                        (9 * 16 + 4) * scale)

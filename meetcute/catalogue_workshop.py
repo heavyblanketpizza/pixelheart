@@ -6,7 +6,7 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QLineEdit, QListWidget,
     QListWidgetItem, QSplitter, QFileDialog, QCheckBox, QSizePolicy, QMessageBox,
-    QStyledItemDelegate,
+    QStyledItemDelegate, QScrollArea, QFrame,
 )
 
 from meetcute_core.catalogue_development import (
@@ -20,7 +20,7 @@ from .widgets import label, button
 class _CatalogueRowDelegate(QStyledItemDelegate):
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
-        # The row widget draws the name; retain model text for keyboard search.
+
         option.text = ""
 
 
@@ -44,7 +44,8 @@ class CatalogueWorkshop(QWidget):
         heading.addWidget(button("Open development pack…", self.open_dialog, "quiet"))
         heading.addWidget(button("Reload", self.reload, "quiet"))
         root.addLayout(heading)
-        self.notice = label("Open a local development pack to compare furniture and preview a farmer in the room.", "hint", True)
+        self.notice = label("", "notice", True)
+        self.notice.hide()
         root.addWidget(self.notice)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -65,7 +66,8 @@ class CatalogueWorkshop(QWidget):
         self.pieces.setItemDelegate(_CatalogueRowDelegate(self.pieces))
         self.pieces.setAccessibleName("Catalogue pieces")
         self.pieces.setIconSize(QSize(40, 40))
-        self.pieces.setMinimumWidth(300)
+        self.pieces.setMinimumWidth(240)
+        self.pieces.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.pieces.currentRowChanged.connect(self.select_item)
         browse.addWidget(self.pieces, 1)
         self.count = label("", "hint")
@@ -74,40 +76,54 @@ class CatalogueWorkshop(QWidget):
         right = QWidget()
         detail = QVBoxLayout(right)
         detail.setContentsMargins(8, 0, 0, 0)
+        header_row = QHBoxLayout()
+        header_row.setSpacing(8)
         self.title = label("Choose a piece", "profileName", True)
-        detail.addWidget(self.title)
+        header_row.addWidget(self.title, 1)
+        self.delete_button = button("Delete piece", self.delete_current_item, "danger")
+        self.delete_button.setAccessibleName("Delete selected piece from catalogue")
+        self.delete_button.setEnabled(False)
+        header_row.addWidget(self.delete_button, 0, Qt.AlignmentFlag.AlignTop)
+        detail.addLayout(header_row)
         self.description = label("", "muted", True)
         detail.addWidget(self.description)
-        toolbar = QHBoxLayout()
+        toolbar_top = QHBoxLayout()
+        toolbar_top.setSpacing(6)
         self.background = QComboBox()
         self.background.setAccessibleName("Preview background")
+        self.background.setMinimumContentsLength(12)
+        self.background.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.background.addItem("Studio background", "studio")
         self.background.currentIndexChanged.connect(self.update_background)
-        toolbar.addWidget(self.background)
+        toolbar_top.addWidget(self.background, 2)
         self.time_of_day = QComboBox()
         self.time_of_day.setAccessibleName("Preview time of day")
         self.time_of_day.addItem("Day", "day")
         self.time_of_day.addItem("Night", "night")
         self.time_of_day.currentIndexChanged.connect(self.update_environment)
-        toolbar.addWidget(self.time_of_day)
+        toolbar_top.addWidget(self.time_of_day, 1)
         self.scale = QComboBox()
         self.scale.setAccessibleName("Preview pixel scale")
         for value in (1, 2, 3):
             self.scale.addItem(f"{value}× pixels", value)
         self.scale.setCurrentIndex(1)
         self.scale.currentIndexChanged.connect(self.update_scale)
-        toolbar.addWidget(self.scale)
+        toolbar_top.addWidget(self.scale, 0)
+        detail.addLayout(toolbar_top)
+
+        toolbar_bottom = QHBoxLayout()
+        toolbar_bottom.setSpacing(10)
         self.farmer = QCheckBox("Show farmer")
         self.farmer.setChecked(True)
         self.farmer.toggled.connect(self.update_interaction)
-        toolbar.addWidget(self.farmer)
+        toolbar_bottom.addWidget(self.farmer)
         self.power = QCheckBox("Lights / fire on")
         self.power.setAccessibleName("Turn furniture lights and fireplaces on")
         self.power.setToolTip("Show the selected furniture's light and fire effects in both previews.")
         self.power.toggled.connect(self.update_environment)
-        toolbar.addWidget(self.power)
-        toolbar.addStretch()
-        detail.addLayout(toolbar)
+        toolbar_bottom.addWidget(self.power)
+        toolbar_bottom.addStretch()
+        detail.addLayout(toolbar_bottom)
         previews = QHBoxLayout()
         previews.setSpacing(12)
         self.canvases, self.view_controls, self.names, self.dimensions, self.states = [], [], [], [], []
@@ -150,12 +166,27 @@ class CatalogueWorkshop(QWidget):
         playback.addStretch()
         detail.addLayout(playback)
         detail.addWidget(label("Click either preview to replay the farmer’s interaction. Lighting and fire stay active while switched on.", "hint", True))
-        splitter.addWidget(right)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setWidget(right)
+        splitter.addWidget(right_scroll)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([320, 740])
+        splitter.setSizes([256, 740])
         root.addWidget(splitter, 1)
         self.update_interaction()
+
+    def _set_notice(self, text: str = "", *, tone: str = ""):
+        self.notice.setText(text)
+        if self.notice.property("tone") != tone:
+            self.notice.setProperty("tone", tone)
+            style = self.notice.style()
+            if style is not None:
+                style.unpolish(self.notice)
+                style.polish(self.notice)
+        self.notice.setVisible(bool(text))
 
     def has_packs(self, project_file=None):
         """Whether any furniture catalogue packs exist where this workshop looks."""
@@ -180,7 +211,7 @@ class CatalogueWorkshop(QWidget):
         if known and current not in self._paths:
             self.load_pack(known[0][0])
         elif not known:
-            self.notice.setText("No development packs found in this project. Open a pack.json to begin.")
+            self._set_notice("No development packs found in this project. Open a pack.json to begin.")
 
     def _choose_pack(self, index):
         if 0 <= index < len(self._paths):
@@ -201,7 +232,7 @@ class CatalogueWorkshop(QWidget):
         try:
             candidate = load_development_pack(path)
         except (CataloguePackError, OSError) as exc:
-            self.notice.setText(str(exc))
+            self._set_notice(str(exc), tone="error")
             if self.pack and self.pack.path in self._paths:
                 self.packs.blockSignals(True)
                 self.packs.setCurrentIndex(self._paths.index(self.pack.path))
@@ -242,8 +273,12 @@ class CatalogueWorkshop(QWidget):
             self.background.setCurrentIndex(max(0, self.background.findData(previous_background)))
         self._loading = False
         self.farmer.setEnabled(self.actor is not None)
-        self.notice.setText(f"{candidate.data['title']} · {len(candidate.data['items'])} pieces · Local development pack")
+        self._set_notice("")
         self.filter_items(fallback_row=fallback_row)
+
+    def delete_current_item(self):
+        if self.current_item:
+            self.delete_item(self.current_item["id"])
 
     def delete_item(self, item_id):
         if not self.pack:
@@ -263,11 +298,11 @@ class CatalogueWorkshop(QWidget):
         try:
             candidate = delete_development_item(self.pack.path, item_id)
         except (CataloguePackError, OSError) as exc:
-            self.notice.setText(f"Could not delete “{item['name']}”: {exc}")
+            self._set_notice(f"Could not delete “{item['name']}”: {exc}", tone="error")
             return
         self._display_pack(candidate, preserve_controls=True, fallback_row=self.pieces.currentRow())
-        self.notice.setText(f"Deleted “{item['name']}” from {candidate.data['title']} · "
-                            f"{len(candidate.data['items'])} pieces")
+        self._set_notice(f"Deleted “{item['name']}” from {candidate.data['title']} · "
+                         f"{len(candidate.data['items'])} pieces")
 
     def filter_items(self, *_, fallback_row=0):
         if self._loading or not self.pack:
@@ -286,7 +321,7 @@ class CatalogueWorkshop(QWidget):
             row.setData(Qt.ItemDataRole.AccessibleTextRole, item["name"])
             pixmap = QPixmap(str(local_asset(self.pack.root, item["collection"]["views"][0]["image"])))
             row.setToolTip(item.get("description", ""))
-            row.setSizeHint(QSize(280, 72))
+            row.setSizeHint(QSize(220, 56))
             if item["id"] == identity:
                 selected = self.pieces.count()
             self.pieces.addItem(row)
@@ -304,10 +339,6 @@ class CatalogueWorkshop(QWidget):
             name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             layout.addWidget(name, 1)
-            delete = button("Delete", lambda checked=False, identity=item["id"]: self.delete_item(identity), "danger")
-            delete.setAccessibleName(f"Delete {item['name']} from catalogue")
-            delete.setToolTip(f"Delete {item['name']} from this local catalogue")
-            layout.addWidget(delete)
             self.pieces.setItemWidget(row, content)
         self.pieces.blockSignals(False)
         self.count.setText(f"{self.pieces.count()} of {len(self.pack.data['items'])} pieces")
@@ -315,6 +346,9 @@ class CatalogueWorkshop(QWidget):
         if not self.pieces.count():
             self.stop()
             self.current_item = None
+            self.delete_button.setEnabled(False)
+            self.delete_button.setAccessibleName("Delete selected piece from catalogue")
+            self.delete_button.setToolTip("")
             empty = not self.pack.data["items"]
             self.title.setText("Catalogue is empty" if empty else "No matching pieces")
             self.description.setText("Open another development pack to browse furniture." if empty
@@ -341,32 +375,51 @@ class CatalogueWorkshop(QWidget):
         self.stop()
         self.current_item = item = self.pieces.item(index).data(Qt.ItemDataRole.UserRole)
         self.title.setText(item["name"])
+        self.delete_button.setEnabled(True)
+        self.delete_button.setAccessibleName(f"Delete {item['name']} from catalogue")
+        self.delete_button.setToolTip(f"Delete {item['name']} from this local catalogue")
         self.description.setText(item.get("description", ""))
-        self.match.setText(item.get("match", "") + " · " + item.get("note", ""))
-        is_surface=item["collection"]["kind"] in ("wall","floor")
+        self.match.setText(" · ".join(part for part in (item.get("match", "").strip(), item.get("note", "").strip()) if part))
+        is_surface = item["collection"]["kind"] in ("wall", "floor")
         self.farmer.setEnabled(self.actor is not None and not is_surface)
         self.power.setEnabled(not is_surface)
         self.time_of_day.setEnabled(not is_surface)
         self._loading = True
-        background = self._room_image()
+        mode = "studio" if self.background.currentData() == "studio" else "room"
+        background = self._room_image() if mode == "room" else None
         for side_index, key in enumerate(("collection", "vanilla")):
             side, control, canvas = item.get(key), self.view_controls[side_index], self.canvases[side_index]
             self.preview_panels[side_index].setVisible(side is not None)
             if side is None:
                 control.clear()
+                self.names[side_index].clear()
+                self.dimensions[side_index].clear()
+                self.states[side_index].clear()
                 canvas.set_scene({}, self.pack.root)
+                canvas.set_background(mode)
                 continue
             self.names[side_index].setText(side["name"])
             control.clear()
             for view in side["views"]:
                 control.addItem(view["label"])
-            canvas.set_scene(side, self.pack.root, None if side["kind"] in ("wall", "floor") else self.actor, background)
             default = item.get("vanilla_default_rotation", 0) if key == "vanilla" else 0
-            control.setCurrentIndex(next((n for n, v in enumerate(side["views"]) if v["rotation"] == default), 0))
+            default_index = next((n for n, v in enumerate(side["views"]) if v["rotation"] == default), 0)
+            control.setCurrentIndex(default_index)
+            canvas.set_scene(
+                side,
+                self.pack.root,
+                None if side["kind"] in ("wall", "floor") else self.actor,
+                background,
+                view_index=default_index,
+            )
+            canvas.set_background(mode)
+            view = side["views"][default_index]
+            self.update_state(side_index, "idle")
+            self.dimensions[side_index].setText(
+                f"{view['width']} × {view['height']} px · {view['footprint'][0]} × {view['footprint'][1]} tiles"
+            )
         self._loading = False
-        for index, control in enumerate(self.view_controls):
-            self.change_view(index, control.currentIndex())
-        self.update_background()
+        self._sync_wall_height()
         self.update_scale()
         self.update_interaction()
         self.update_environment()
@@ -404,15 +457,11 @@ class CatalogueWorkshop(QWidget):
     def update_background(self, *_):
         if self._loading:
             return
-        for index, canvas in enumerate(self.canvases):
-            if self.current_item and self.pack:
-                definition = self.current_item.get(("collection", "vanilla")[index])
-                if definition is None:
-                    continue
-                canvas.set_scene(definition, self.pack.root,
-                                 None if definition["kind"] in ("wall", "floor") else self.actor, self._room_image())
-                canvas.set_view(self.view_controls[index].currentIndex())
-            canvas.set_background("studio" if self.background.currentData() == "studio" else "room")
+        mode = "studio" if self.background.currentData() == "studio" else "room"
+        room = self._room_image() if mode == "room" else None
+        for canvas in self.canvases:
+            canvas.set_room_image(room)
+            canvas.set_background(mode)
         self._sync_wall_height()
         self.update_environment()
 

@@ -109,7 +109,7 @@ class InteriorCutawayWallTests(unittest.TestCase):
             self.assertEqual(self.value(data, layers, "Back", 5, y), data["style"][style]+1)
         with render_interior(data, self.root) as image:
             self.assertEqual(image.getpixel((5*16+8, 10*16+8)), self.OUTSIDE)
-            # The upper room's trim leaves the underlying floor visible.
+
             self.assertEqual(image.getpixel((5*16+8, 9*16+3)), self.FLOOR)
             for x in (9, 10):
                 for y in range(10, 15):

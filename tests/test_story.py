@@ -230,18 +230,19 @@ class StoryTests(unittest.TestCase):
             event["story"]["actors"].append(new_actor("Robin"))
         self.assertEqual(self.errors(story_issues(self.character)), [])
 
-    def test_dialogue_command_injection_is_blocked_but_literal_slashes_are_quoted(self):
+    def test_dialogue_command_injection_and_slashes_are_blocked(self):
         event = self.ready_event()
         for text in ('Hello"/end', "Hello\\", "{{ModId}}", "Hello\x1b", "#$action AddMoney 999", "$q 1 question", "$f Ada 250",
                      "%fork", "%revealtaste:Lewis:(O)258", "%revealtasteLewis258", "Take this [74]", "[(O)198 (O)202]",
-                     "$1 secretMailFlag#First-time text", "$1\tsecretMailFlag#First-time text", "$1letter#Text"):
+                     "$1 secretMailFlag#First-time text", "$1\tsecretMailFlag#First-time text", "$1letter#Text",
+                     "A/B or /end?"):
             with self.subTest(text=text):
                 event["story"]["beats"][0]["text"] = text
                 with self.assertRaises(StoryValidationError):
                     compile_story(self.character)
-        event["story"]["beats"][0]["text"] = "A/B or /end?\n“Neither,” she says.$h"
+        event["story"]["beats"][0]["text"] = "Tea or coffee?\n“Neither,” she says.$h"
         script = next(iter(compile_story(self.character)[0]["Entries"].values()))
-        self.assertIn('"A/B or /end?#$b#“Neither,” she says.$h"', script)
+        self.assertIn('"Tea or coffee?#$b#“Neither,” she says.$h"', script)
         self.assertTrue(script.endswith('"/end'))
 
     def test_portrait_and_safe_replacement_tags_remain_supported(self):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from datetime import datetime, timezone
 import sys
 from pathlib import Path
 
@@ -23,13 +24,17 @@ from .tools import ToolContext, ToolError, run_tool, tool_specs
 
 
 SERVER_NAME = "meetcute-designer"
-SERVER_VERSION = "0.1.0"   # MEETC#TE's own version; this package must not import ``meetcute`` to read it.
+SERVER_VERSION = "0.1.0"
 CLOSE_WARNING = ("Close this character in MEETC#TE while another agent edits it: the app saves automatically "
                  "a moment after each edit and would overwrite the changes made here.")
 UNEXPECTED = "The tool failed unexpectedly ({kind}). Nothing was changed."
-INSTRUCTIONS = """These tools design the text side of one Stardew Valley villager in a MEETC#TE project: who they are, what they say, their gifts, their daily routine and their heart events. Every call edits that character's file directly and is saved at once. There is no undo here, so read first and write deliberately.
+INSTRUCTIONS = """These tools design the text side of one Stardew Valley villager in a MEETC#TE project: reading and checking progress (read_character, check_character), who they are (set_identity, set_storyline_brief), what they say (write_dialogue), their gifts and custom reactions (search_items, set_gifts), their daily routine (list_places, plan_routine), their heart events with rich scene beats (write_heart_event), and their daily life beyond the first meeting (write_married_life, write_conditional_lines, plan_conditional_routine). Every mutating call edits that character's file directly and is saved at once. There is no undo here, so read first and write deliberately.
 
-Start with read_character. Confirm item ids with search_items and place ids with list_places before using them. Write like a villager, not a form: short, specific lines with a distinct voice. Dialogue syntax: end a sentence with $h (happy), $s (sad), $l (love), $a (angry) or $u (unique) to change their portrait, or nothing for neutral; #$b# starts a new box; @ is the farmer's name. Use nothing else. A character needs an Introduction line and one line per weekday to have a voice, gifts need at least one loved item, and heart events sit at 2, 4, 6, 8, 10 and 14 hearts, 14 only when they can be romanced. These tools are the whole set: anything without one here, such as portraits, sprites, homes and exports, is made by the creator in the app."""
+Start with read_character (or read_character with section='full' to inspect full lines and event scripts) and check_character to see progress, open birthdays and export blockers. Confirm item ids with search_items and place ids with list_places before using them. Write like a villager, not a form: short, specific lines with a distinct voice. Dialogue syntax: end a sentence with $h (happy), $s (sad), $l (love), $a (angry) or $u (unique) to change their portrait, or nothing for neutral; #$b# starts a new box; @ is the farmer's name. Use nothing else.
+
+A character needs an Introduction line and one line per weekday to have a voice, gifts need at least one loved item (unlisted items inherit Stardew's universal tastes unless listed in neutral), and heart events sit at 2, 4, 6, 8, 10 and 14 hearts, 14 only when they can be romanced. Heart events support rich beat kinds (dialogue, emote, pause, friendship, and a closing 2-option choice) plus optional relationship, music, season, weather and time prerequisites; the creator stages positions and marks events ready in the app. Entries can also be deleted via remove mode (mode='remove' on write_dialogue, or remove=true on write_heart_event, write_married_life, write_conditional_lines and plan_conditional_routine).
+
+Conditional lines get a short name for Conversations → Story reactions (later rules win); married-life lines need romance open and cover morning, rainy morning, evening and rainy evening. A conditional routine replaces the whole day while its conditions hold, so give it a full day of stops with the same times and place ids as plan_routine; a married routine ends with the game's return to the farmhouse automatically, and the creator places every stop on the map afterwards. Any conditional line, married-life line or conditional routine that waits on an unfinished heart event stays a draft until the creator marks that event ready in the app. These tools are the whole set: anything without one here, such as portraits, sprites, homes and exports, is made by the creator in the app."""
 
 
 def open_project(path) -> tuple[Path, dict]:
@@ -56,10 +61,12 @@ def call_tool(file, name: str, arguments: dict | None, client_label: str) -> typ
         document = load_project(file)
         outcome = run_tool(name, document, {} if arguments is None else arguments, ToolContext(client_label))
         if outcome.receipt is not None:
+            if isinstance(outcome.document.get("character"), dict):
+                outcome.document["character"]["updated_at"] = datetime.now(timezone.utc).isoformat()
             save_project(outcome.document, file)
     except (ToolError, ProjectError) as exc:
         return text_result(str(exc), is_error=True)
-    except Exception as exc:  # a tool bug must not take the server down with it
+    except Exception as exc:
         return text_result(UNEXPECTED.format(kind=type(exc).__name__), is_error=True)
     return text_result(outcome.message)
 
@@ -74,8 +81,21 @@ def client_label(ctx) -> str:
 
 def build_server(file: Path) -> Server:
     async def on_list_tools(ctx, params):
-        return types.ListToolsResult(tools=[types.Tool(name=spec.name, description=spec.description, input_schema=spec.input_schema)
-                                            for spec in tool_specs()])
+        tools = [
+            types.Tool(
+                name=spec.name,
+                description=spec.description,
+                input_schema=spec.input_schema,
+                annotations=types.ToolAnnotations(
+                    read_only_hint=spec.read_only,
+                    destructive_hint=not spec.read_only,
+                    idempotent_hint=spec.read_only,
+                    open_world_hint=False,
+                ),
+            )
+            for spec in tool_specs()
+        ]
+        return types.ListToolsResult(tools=tools)
 
     async def on_call_tool(ctx, params):
         return call_tool(file, params.name, params.arguments, client_label(ctx))

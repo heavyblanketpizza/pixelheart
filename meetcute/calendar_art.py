@@ -5,7 +5,7 @@ Keep coordinates integral so the artwork stays crisp at desktop display scales.
 """
 
 from PySide6.QtCore import QRect
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPainter
 
 
 _GLYPHS = {
@@ -128,3 +128,98 @@ def draw_paper_frame(painter, rect, ink, fill):
     painter.fillRect(rect.left() + 2, rect.bottom() - 1, rect.width() - 4, 2, QColor(ink))
     painter.fillRect(rect.left(), rect.top() + 2, 2, rect.height() - 4, QColor(ink))
     painter.fillRect(rect.right() - 1, rect.top() + 2, 2, rect.height() - 4, QColor(ink))
+
+
+def draw_wood_calendar_frame(
+    painter,
+    rect,
+    *,
+    outer="#5c3018",
+    mid="#d79340",
+    lip="#fae6b8",
+    fill="#fffcf5",
+    px=2,
+):
+    """Pierre's General Store wooden calendar frame on an integer pixel grid."""
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    if w < 12 * px or h < 12 * px:
+        painter.fillRect(rect, QColor(fill))
+        return rect
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+
+    walnut = QColor(outer)
+    honey = QColor(mid)
+    honey_sun = QColor("#e5a854")
+    honey_shade = QColor("#b87528")
+    honey_grain = QColor("#c88231")
+    butter = QColor(lip)
+    seam = QColor("#7c431f")
+    nail = QColor("#6d381a")
+    paper = QColor(fill)
+
+    painter.fillRect(x + px, y, w - 2 * px, h, walnut)
+    painter.fillRect(x, y + px, w, h - 2 * px, walnut)
+
+    painter.fillRect(x + 2 * px, y + px, w - 4 * px, h - 2 * px, honey)
+    painter.fillRect(x + px, y + 2 * px, w - 2 * px, h - 4 * px, honey)
+
+    painter.fillRect(x + 2 * px, y + px, w - 4 * px, px, honey_sun)
+    painter.fillRect(x + px, y + 2 * px, px, h - 4 * px, honey_sun)
+    painter.fillRect(x + 2 * px, y + h - 2 * px, w - 4 * px, px, honey_shade)
+    painter.fillRect(x + w - 2 * px, y + 2 * px, px, h - 4 * px, honey_shade)
+
+    for gx in range(x + 6 * px, x + w - 8 * px, 16 * px):
+        painter.fillRect(gx, y + 2 * px, min(5 * px, x + w - 4 * px - gx), px, honey_grain)
+        if gx + 5 * px < x + w - 4 * px:
+            painter.fillRect(gx + 5 * px, y + h - 3 * px, min(6 * px, x + w - 4 * px - (gx + 5 * px)), px, honey_grain)
+
+    painter.fillRect(x + 3 * px, y + 3 * px, w - 6 * px, px, butter)
+    painter.fillRect(x + 3 * px, y + 3 * px, px, h - 6 * px, butter)
+    painter.fillRect(x + 3 * px, y + h - 4 * px, w - 6 * px, px, honey_shade)
+    painter.fillRect(x + w - 4 * px, y + 3 * px, px, h - 6 * px, honey_shade)
+
+    painter.fillRect(x + 4 * px, y + 4 * px, w - 8 * px, h - 8 * px, seam)
+
+    inner = QRect(x + 5 * px, y + 5 * px, w - 10 * px, h - 10 * px)
+    painter.fillRect(inner, paper)
+    painter.fillRect(inner.x(), inner.y(), inner.width(), px, QColor("#efe4cd"))
+
+    for rx, ry in (
+        (x + 2 * px, y + 2 * px),
+        (x + w - 3 * px, y + 2 * px),
+        (x + 2 * px, y + h - 3 * px),
+        (x + w - 3 * px, y + h - 3 * px),
+    ):
+        painter.fillRect(rx, ry, px, px, nail)
+    painter.fillRect(x + 3 * px, y + 3 * px, px, px, butter)
+
+    painter.restore()
+    return inner
+
+
+def draw_day_hover_highlight(painter, rect, *, border, sheen, corner=None):
+    """Crisp tactile border and sunlit top lip for hovered open calendar tiles."""
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    if w < 8 or h < 8:
+        return
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    border_c = QColor(border)
+    sheen_c = QColor(sheen)
+    painter.fillRect(x + 1, y, w - 2, 1, border_c)
+    painter.fillRect(x + 1, y + h - 1, w - 2, 1, border_c)
+    painter.fillRect(x, y + 1, 1, h - 2, border_c)
+    painter.fillRect(x + w - 1, y + 1, 1, h - 2, border_c)
+    painter.fillRect(x + 2, y + 1, w - 4, 2, sheen_c)
+    if corner:
+        corner_c = QColor(corner)
+        for cx, cy in (
+            (x + 1, y + 1),
+            (x + w - 2, y + 1),
+            (x + 1, y + h - 2),
+            (x + w - 2, y + h - 2),
+        ):
+            painter.fillRect(cx, cy, 1, 1, corner_c)
+    painter.restore()

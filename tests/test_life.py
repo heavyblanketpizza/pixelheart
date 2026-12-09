@@ -86,7 +86,7 @@ class LifeTests(unittest.TestCase):
         row["stops"].append({"time": "2200", "location": "bed", "x": 0, "y": 0, "facing": "down"})
         patch = compile_life(self.character)["patches"][0]
         self.assertEqual(len(patch["Entries"]), 112)
-        self.assertTrue(patch["Entries"]["marriage_winter_28"].endswith("2200 bed 0 0 2"))
+        self.assertTrue(patch["Entries"]["marriage_winter_28"].endswith("2200 bed"))
         self.assertNotIn("marriage_Mon", patch["Entries"])
         self.assertEqual(patch["When"]["DayOfWeek"], "Monday")
 

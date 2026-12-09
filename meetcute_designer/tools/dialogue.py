@@ -4,8 +4,7 @@ from __future__ import annotations
 import re
 
 from meetcute_core.dialogue_keys import DAYS, HEARTS, SEASONS, build_trigger
-from meetcute_core.dialogue_templates import (apply_dialogue_examples, dialogue_conflicts,
-                                                dialogue_has_advanced_commands, overwrite_dialogue_examples)
+from meetcute_core.dialogue_templates import apply_dialogue_examples, dialogue_conflicts, overwrite_dialogue_examples
 from meetcute_core.provenance import validate_source
 
 from ..catalog import item_names
@@ -15,7 +14,9 @@ from .routine import known_places
 
 
 TEXT_RULE = ("Use only $h $s $l $a $u feelings (nothing for neutral), #$b# for a new box and @ for the farmer's name; "
-             "no other $ or # commands and no {{ tokens.")
+             "no other $ or # commands, no % commands and no {{ tokens.")
+_EXPRESSION = re.compile(r"\$(?:[hslau]\b|\d+(?=\s*(?:$|[#$])))")
+_ADVANCED_MARKER = re.compile(r"[$#^|{}\[\]]|%(?:[A-Za-z]|%)")
 _UNKNOWN_CODE = re.compile(r"\$n\b")
 ATTRIBUTION = "Written by an AI model from the creator's own description in MEETC#TE. Review before sharing."
 OCCASIONS = ("introduction", "weekday", "date", "place", "gift", "birthday_gift")
@@ -45,16 +46,19 @@ WHEN_SCHEMA = {
 }
 SPEC = ToolSpec(
     "write_dialogue",
-    "Write everyday dialogue lines, each for a plain-language occasion. Write a whole set at once "
+    "Write, replace or remove everyday dialogue lines, each for a plain-language occasion. Write a whole set at once "
     "(the introduction and all seven weekdays, for example). " + TEXT_RULE + " "
-    "Mode fill keeps lines the creator already wrote; replace overwrites them.",
+    "Mode fill keeps lines the creator already wrote; replace overwrites them; remove deletes the matching triggers.",
     {
         "type": "object",
         "properties": {
             "lines": {"type": "array", "description": "1 to 60 lines.",
-                      "items": {"type": "object", "properties": {"when": WHEN_SCHEMA, "text": {"type": "string"}},
+                      "items": {"type": "object",
+                                "properties": {"when": WHEN_SCHEMA,
+                                               "text": {"type": ["string", "null"],
+                                                        "description": "What they say; may be null when mode is remove."}},
                                 "required": ["when", "text"], "additionalProperties": False}},
-            "mode": {"type": "string", "enum": ["fill", "replace"]},
+            "mode": {"type": "string", "enum": ["fill", "replace", "remove"]},
         },
         "required": ["lines", "mode"],
         "additionalProperties": False,
@@ -95,11 +99,18 @@ def occasion_key(when: dict, places: dict, item_ids=None) -> str:
         raise ToolError(str(exc)) from None
 
 
+def _has_advanced_commands(text: str) -> bool:
+    """Match ``dialogue_pages.py``: allow literal '%' (like '100%'), reject '%command' and '%%'."""
+    remaining = _EXPRESSION.sub("", text)
+    remaining = remaining.replace("#$b#", "").replace("#$e#", "")
+    return _ADVANCED_MARKER.search(remaining) is not None
+
+
 def check_text(text, index) -> None:
     """The everyday-dialogue text rules, as a ToolError naming the line."""
     if not isinstance(text, str) or not text.strip():
         raise ToolError(f"Line {index}: write some text.")
-    if "{{" in text or dialogue_has_advanced_commands(text) or _UNKNOWN_CODE.search(text):
+    if "{{" in text or _has_advanced_commands(text) or _UNKNOWN_CODE.search(text):
         raise ToolError(f"Line {index}: {TEXT_RULE}")
 
 
@@ -115,10 +126,26 @@ def write_dialogue(document, input, context):
     lines, mode = input.get("lines"), input.get("mode")
     if not isinstance(lines, list) or not 1 <= len(lines) <= 60:
         raise ToolError("Give between 1 and 60 lines.")
-    if mode not in ("fill", "replace"):
-        raise ToolError("Choose mode fill or replace.")
+    if mode not in ("fill", "replace", "remove"):
+        raise ToolError("Choose mode fill, replace or remove.")
     places = known_places(document)
     item_ids = set(item_names(document))
+    character = document["character"]
+    records = character.get("dialogues", [])
+    if mode == "remove":
+        targets = set()
+        for index, line in enumerate(lines, start=1):
+            if not isinstance(line, dict):
+                raise ToolError(f"Line {index} must be an object with when.")
+            targets.add(occasion_key(line.get("when"), places, item_ids))
+        remaining = [row for row in records if not (isinstance(row, dict) and str(row.get("trigger", "")).strip() in targets)]
+        removed = len(records) - len(remaining)
+        if removed == 0:
+            raise ToolError("None of those dialogue occasions exist on this character.")
+        character["dialogues"] = remaining
+        detail = f"{removed} line{'' if removed == 1 else 's'} removed"
+        receipt = {"section": "dialogue", "title": "Updated Conversations", "detail": detail}
+        return ToolOutcome(document, receipt, f"Done. {detail}.")
     source = provenance_source(context.model_label)
     examples = []
     for index, line in enumerate(lines, start=1):
@@ -127,8 +154,6 @@ def write_dialogue(document, input, context):
         text = line.get("text")
         check_text(text, index)
         examples.append({"trigger": occasion_key(line.get("when"), places, item_ids), "text": text, "source": source})
-    character = document["character"]
-    records = character.get("dialogues", [])
     try:
         if mode == "fill":
             conflicts = dialogue_conflicts(records, examples)

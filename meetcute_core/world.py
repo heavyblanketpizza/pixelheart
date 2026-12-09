@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import errno
 import hashlib
 import io
 import json
@@ -479,6 +480,14 @@ def _character_references(character):
                         yield f"life.routines.{index}.stops.{number}.location", "map", stop.get("location")
 
 
+_RESERVED_DIALOGUE_PREFIXES = frozenset({
+    "spring", "summer", "fall", "winter",
+    "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+    "introduction", "acceptgift", "acceptbirthdaygift",
+    "breakup", "divorced", "engaged", "rainy", "indoor", "outdoor",
+})
+
+
 def world_character(character, world, primary=None):
     """Resolve authored map/cast aliases in a copy while preserving original notes."""
     world = normalize_world(world)
@@ -492,6 +501,25 @@ def world_character(character, world, primary=None):
     if primary is not character:
         actors[primary.get("internal_name")] = exported_npc_id(primary)
     result["home_map"] = maps.get(result.get("home_map"), result.get("home_map"))
+    place_maps = {
+        item["internal_name"]: exported_location_id(item, primary)
+        for item in world["locations"]
+        if not item.get("spouse_room")
+        and item.get("internal_name")
+        and item["internal_name"].casefold() not in _RESERVED_DIALOGUE_PREFIXES
+    }
+    place_prefixes = sorted(place_maps.items(), key=lambda pair: len(pair[0]), reverse=True)
+    for entry in result.get("dialogues", []) if isinstance(result.get("dialogues", []), list) else []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("trigger"), str):
+            continue
+        trigger = entry["trigger"].strip()
+        if trigger in place_maps:
+            entry["trigger"] = place_maps[trigger]
+            continue
+        for name, target in place_prefixes:
+            if trigger.startswith(name + "_"):
+                entry["trigger"] = target + trigger[len(name):]
+                break
     for stop in result.get("schedule", []):
         if isinstance(stop, dict):
             stop["location"] = maps.get(stop.get("location"), stop.get("location"))
@@ -588,9 +616,11 @@ def world_issues(world, character, project_root=None):
         names.add(internal.casefold())
         if internal.casefold() in vanilla_names:
             add("error", prefix + ".internal_name", "Use a new place ID instead of an existing vanilla map name.")
-        # Existing projects predate explicit entrance confirmation. Keep their
-        # saved connections working; new GUI drafts opt in with confirmed=False.
-        # Report this even when missing map artwork also blocks export.
+        elif internal.casefold() in _RESERVED_DIALOGUE_PREFIXES:
+            add("error", prefix + ".internal_name", "Use a place ID that doesn't collide with a Stardew season or dialogue trigger name.")
+
+
+
         if not location["spouse_room"] and not location["entrance"].get("confirmed", True):
             add("error", prefix + ".entrance", "Choose the entrance in Home & places and select “Use this entrance” before exporting this place.")
         try:
@@ -669,7 +699,7 @@ def world_issues(world, character, project_root=None):
                 if (int(authored["home_x"]), int(authored["home_y"])) not in reachable_tiles(home["interior"]):
                     add("error", prefix + "home_x", "The resident's home position must have an unobstructed route from the interior entry.")
             except (KeyError, ValueError, TypeError):
-                pass  # The character validator reports malformed coordinates.
+                pass
     if world.get("spouse_patio") is not None:
         from .spouse_patio import patio_issues
         taken = [location["internal_name"] for location in world["locations"]]
@@ -781,15 +811,32 @@ def compile_world(world, character, project_root):
                          [location["interior"]["entry"], [location["exit_x"], location["exit_y"]]])
             if "doorway" in location["interior"]:
                 protected.append(location["interior"]["doorway"])
+            def _tile_coord(value):
+                if type(value) is int:
+                    return value
+                if isinstance(value, str) and re.fullmatch(r"-?\d{1,6}", value.strip()):
+                    return int(value.strip())
+                return None
+
+            location_ids = (location["internal_name"], identity)
             for authored in ([] if location["spouse_room"] else [character, *(c["character"] for c in world["characters"])]):
-                if authored.get("home_map") == location["internal_name"]:
-                    protected.append([int(authored["home_x"]), int(authored["home_y"])])
-                stops = list(authored.get("schedule", []))
-                for routine in authored.get("life", {}).get("routines", []):
-                    stops.extend(routine.get("stops", []))
+                if authored.get("home_map") in location_ids:
+                    hx, hy = _tile_coord(authored.get("home_x")), _tile_coord(authored.get("home_y"))
+                    if hx is not None and hy is not None:
+                        protected.append([hx, hy])
+                schedule = authored.get("schedule", [])
+                stops = [stop for stop in schedule if isinstance(stop, dict)] if isinstance(schedule, list) else []
+                life = authored.get("life", {})
+                routines = life.get("routines", []) if isinstance(life, dict) else []
+                if isinstance(routines, list):
+                    for routine in routines:
+                        if isinstance(routine, dict) and routine.get("enabled") is True and isinstance(routine.get("stops", []), list):
+                            stops.extend(stop for stop in routine["stops"] if isinstance(stop, dict))
                 for stop in stops:
-                    if stop.get("location") == location["internal_name"]:
-                        protected.append([int(stop["x"]), int(stop["y"])])
+                    if stop.get("location") in location_ids:
+                        sx, sy = _tile_coord(stop.get("x")), _tile_coord(stop.get("y"))
+                        if sx is not None and sy is not None:
+                            protected.append([sx, sy])
             compiled["runtime"]["protected_tiles"] = protected
             prepared_interiors[location["id"]] = compiled
             painted_furniture.update(compiled["painted_furniture"])
@@ -809,7 +856,7 @@ def compile_world(world, character, project_root):
                            for patch in copy.deepcopy(compiled["patches"])
                            if patch["Target"] == compiled["map_asset"] and patch["Action"] == "EditMap")
             backup_world["locations"][index]["map"] = None
-            # Keep authoring references portable inside the editable project backup.
+
             from .interiors import interior_asset_references
             for reference in interior_asset_references(location["interior"]):
                 files[reference] = _read_asset(asset_path(reference, project_root))
@@ -847,7 +894,7 @@ def compile_world(world, character, project_root):
                      **({"MinimumVersion": item["minimum_version"]} if item.get("minimum_version") else {})}
                     for item in world["dependencies"]]
     if painted_furniture:
-        # Painted pieces are the pack's own furniture items; one entry each, however many rooms use them.
+
         entries = {}
         for key, piece in sorted(painted_furniture.items()):
             name = key.rsplit("_", 1)[1]
@@ -893,6 +940,48 @@ def compile_world(world, character, project_root):
             "Structural room changes are not enabled in multiplayer. Preview animations do not add custom game item behavior.\n").encode("utf-8")
     return {"patches": patches, "files": files, "npc_fields": npc_fields,
             "dependencies": dependencies, "repeat_events": repeat_events, "story_guides": story_guides, "world": backup_world}
+
+
+def _move_directory(source, target):
+    try:
+        os.replace(source, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.move(str(source), str(target))
+
+
+def _backup_candidates(mods):
+    """Yield safe backup directories outside Mods, avoiding macOS .app bundles."""
+    from .library import default_library_root
+    in_app_bundle = any(part.endswith(".app") for part in mods.resolve().parts)
+    if not in_app_bundle:
+        yield mods.parent / "MEETC#TE backups", True
+    yield default_library_root() / "Mod backups", False
+    yield Path(tempfile.gettempdir()) / "MEETC#TE backups", False
+
+
+def _move_to_backup(destination, mods, folder):
+    last_error = None
+    for backups, check_symlink_strict in _backup_candidates(mods):
+        if backups.is_symlink():
+            if check_symlink_strict:
+                raise WorldError("The backup folder cannot be a symlink.")
+            continue
+        try:
+            if backups.resolve().is_relative_to(mods.resolve()):
+                continue
+        except OSError:
+            pass
+        try:
+            backups.mkdir(parents=True, exist_ok=True)
+            candidate = backups / (folder + "-" + uuid.uuid4().hex[:12])
+            _move_directory(destination, candidate)
+            return candidate
+        except OSError as exc:
+            last_error = exc
+            continue
+    raise last_error or OSError("Could not create a backup folder.")
 
 
 def install_archive(payload, mods_directory, expected_mod_id):
@@ -953,18 +1042,13 @@ def install_archive(payload, mods_directory, expected_mod_id):
                     target.write_bytes(archive.read(item))
             (stage / ".meetcute-install.json").write_text(json.dumps({"mod_id": expected_mod_id, "version": 1}) + "\n")
             if destination.exists():
-                backups = mods.parent / "MEETC#TE backups"
-                if backups.is_symlink():
-                    raise WorldError("The backup folder cannot be a symlink.")
-                backups.mkdir(exist_ok=True)
-                backup = backups / (folder + "-" + uuid.uuid4().hex[:12])
-                os.replace(destination, backup)
+                backup = _move_to_backup(destination, mods, folder)
             try:
                 os.replace(stage, destination)
                 stage = None
             except OSError:
                 if backup is not None and not destination.exists():
-                    os.replace(backup, destination)
+                    _move_directory(backup, destination)
                     backup = None
                 raise
         return {"installed_path": destination, "backup_path": backup, "mod_id": expected_mod_id}

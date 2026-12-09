@@ -1,7 +1,7 @@
 .venv/
 __pycache__/
 *.py[cod]
-# Custom NPC projects, artwork, maps and exports stay local at any depth.
+
 [Pp][Rr][Oo][Jj][Ee][Cc][Tt][Ss]/
 [Aa][Rr][Tt][Ww][Oo][Rr][Kk]/
 [Aa][Rr][Tt][Ww][Oo][Rr][Kk][Ss]/
@@ -14,7 +14,7 @@ Pixelheart backups/
 .meetcute-stage-*/
 .pixelheart-stage-*/
 
-# User-selected save/export paths are private too; allow only bundled catalogs.
+
 *.[jJ][sS][oO][nN]
 *.[jJ][sS][oO][nN]5
 *.[jJ][sS][oO][nN][lL]
@@ -28,7 +28,7 @@ Pixelheart backups/
 !/meetcute_core/data/wiki_item_images.json
 !/runtime/MeetCute.Interiors/ArchitectureRecipes.json
 
-# Custom portraits, sprites, tilesheets and editable artwork are user data.
+
 *.[pP][nN][gG]
 *.[jJ][pP][gG]
 *.[jJ][pP][eE][gG]
@@ -44,14 +44,14 @@ Pixelheart backups/
 *.[kK][rR][aA]
 *.[oO][rR][aA]
 *.[xX][cC][fF]
-# Approved public artwork: the README banner and application UI icons only.
+
 !/docs/assets/meetcute-banner.png
 !/meetcute/resources/checkmark.svg
 !/meetcute/resources/chevron.svg
 !/meetcute/resources/chevron-up.svg
 
 .wiki-artwork/
-# Runtime item image caches belong outside the checkout.
+
 **/wiki-items/
 .env
 .env.*
@@ -75,13 +75,13 @@ secrets/
 .pytest_cache/
 .coverage
 
-# Markdown stays local except the READMEs.
+
 *.[mM][dD]
 *.[mM][aA][rR][kK][dD][oO][wW][nN]
 !/README.md
 !/meetcute_core/data/README.md
 
-# Internal agent workspaces and prompt material stay local, in any file format.
+
 .codex/
 .agents/
 .claude/
@@ -92,6 +92,6 @@ secrets/
 /docs/superpowers/
 docs/internal/
 *[Pp][Rr][Oo][Mm][Pp][Tt]*
-# The desktop designer imports this module at runtime.
+
 !/meetcute_designer/prompts.py
 /claude-notes/

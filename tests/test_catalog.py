@@ -115,7 +115,7 @@ class CatalogTests(unittest.TestCase):
             "458": self.object("Bouquet"),
             "460": self.object("Mermaid's Pendant"),
             "809": self.object("Movie Ticket"),
-            # The Type field isn't the per-instance questItem flag.
+
             "791": self.object("Golden Coconut", Type="Quest"),
             "Book_Horse": self.object("Horse Book", Category=-102),
         }))

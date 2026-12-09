@@ -8,7 +8,7 @@ using StardewValley.Objects;
 
 namespace MeetCute.Interiors;
 
-/// <summary>Consumes MEETC#TE's own versioned data contract; no other editor's format or code.</summary>
+
 public sealed class ModEntry : Mod
 {
     internal const string AssetName = "Pixelheart.Interiors/Designs";
@@ -52,9 +52,9 @@ public sealed class ModEntry : Mod
 
     private void PrepareLibrary()
     {
-        // Wait until every SaveLoaded subscriber has run so installed mods can
-        // finish their save-dependent content updates. Work runs at most once
-        // per launch, never once per warp, day, or update tick.
+
+
+
         if (!libraryQueued || libraryAttempted || !Context.IsWorldReady) return;
         libraryQueued = false;
         libraryAttempted = true;
@@ -75,7 +75,22 @@ public sealed class ModEntry : Mod
             designs = null;
     }
 
-    private Dictionary<string, DesignData> GetDesigns() => designs ??= Helper.GameContent.Load<Dictionary<string, DesignData>>(AssetName);
+    private Dictionary<string, DesignData> GetDesigns() => designs ??= Helper.GameContent.Load<Dictionary<string, DesignData>>(AssetName) ?? new Dictionary<string, DesignData>();
+
+    private bool TryGetDesigns(out Dictionary<string, DesignData> loaded)
+    {
+        try
+        {
+            loaded = GetDesigns();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Monitor.Log($"Could not load interior definitions: {ex.Message}", LogLevel.Error);
+            loaded = new();
+            return false;
+        }
+    }
 
     private static IEnumerable<GameLocation> AllLocations()
     {
@@ -143,53 +158,84 @@ public sealed class ModEntry : Mod
 
     private void InitializeFurniture(string id, DesignData design, GameLocation location, Point origin)
     {
-        var pending = new List<(PlacementData Placement, Furniture Item)>();
         HashSet<string> enabled = EnabledRooms(id, design, location);
         foreach (PlacementData placement in design.Furniture)
         {
-            if (location.modData.ContainsKey(PlacementKey(id, placement.Id))) continue;
-            // Recover a native placement which completed before its callback threw.
-            if (location.furniture.Any(item => item.modData.TryGetValue("Pixelheart.Interiors/Placement", out string value) && value == id + "/" + placement.Id))
+            string placementKey = PlacementKey(id, placement.Id);
+            if (location.modData.ContainsKey(placementKey)) continue;
+
+            string placementTag = id + "/" + placement.Id;
+            if (location.furniture.Any(item => item.modData.TryGetValue("Pixelheart.Interiors/Placement", out string value) && value == placementTag))
             {
-                location.modData[PlacementKey(id, placement.Id)] = "1";
+                location.modData[placementKey] = "1";
                 continue;
             }
             if (design.Rooms.Any(room => room.Optional && !enabled.Contains(room.Id) && RoomPlacementRect(room).Contains(placement.X, placement.Y))) continue;
-            if (!ItemRegistry.Exists(placement.ItemId))
-                throw new InvalidOperationException($"Furniture '{placement.ItemId}' is not supplied by the installed mods.");
-            Furniture item = ItemRegistry.Create<Furniture>(placement.ItemId);
-            if (item.QualifiedItemId != placement.ItemId)
-                throw new InvalidOperationException($"Furniture '{placement.ItemId}' is not supplied by the installed mods.");
-            item.SetPlacement(origin.X + placement.X, origin.Y + placement.Y, 0);
-            for (int turn = 0; turn < placement.Rotation; turn++) item.rotate();
-            foreach ((string key, string value) in placement.ModData) item.modData[key] = value;
-            if (placement.HeldItem != null) PrepareHeldItem(item, placement.HeldItem, location);
-            pending.Add((placement, item));
-        }
-        // Resolve every pending item before mutation. A missing furniture mod never substitutes an error item.
-        foreach ((PlacementData placement, Furniture item) in pending)
-        {
+
+            Furniture item;
+            try
+            {
+                if (!ItemRegistry.Exists(placement.ItemId))
+                    throw new InvalidOperationException($"Furniture '{placement.ItemId}' is not supplied by the installed mods.");
+                item = ItemRegistry.Create<Furniture>(placement.ItemId);
+                if (item.QualifiedItemId != placement.ItemId)
+                    throw new InvalidOperationException($"Furniture '{placement.ItemId}' is not supplied by the installed mods.");
+                item.SetPlacement(origin.X + placement.X, origin.Y + placement.Y, 0);
+                for (int turn = 0; turn < placement.Rotation; turn++) item.rotate();
+                foreach ((string key, string value) in placement.ModData) item.modData[key] = value;
+            }
+            catch (Exception ex)
+            {
+                Warn($"item/{id}/{placement.Id}/{location.Name}", $"Skipped furniture '{placement.ItemId}' ({placement.Id}) in {location.Name}: {ex.Message}");
+                continue;
+            }
+
             Point tile = new(origin.X + placement.X, origin.Y + placement.Y);
-            if (!CanPlace(item, location, tile, out string reason))
+            try
             {
-                Warn($"placement/{id}/{placement.Id}/{location.Name}", $"Deferred {placement.ItemId} in {location.Name}: {reason} Move the obstruction and use meetcute_interiors_retry.");
+                if (!CanPlace(item, location, tile, out string reason))
+                {
+                    Warn($"placement/{id}/{placement.Id}/{location.Name}", $"Deferred {placement.ItemId} in {location.Name}: {reason} Move the obstruction and use meetcute_interiors_retry.");
+                    continue;
+                }
+                item.modData["Pixelheart.Interiors/Placement"] = placementTag;
+                if (!PlaceNative(item, location, tile, out reason))
+                {
+                    Warn($"native-placement/{id}/{placement.Id}/{location.Name}", $"Deferred {placement.ItemId} in {location.Name}: {reason}");
+                    continue;
+                }
+            }
+            catch (Exception ex)
+            {
+                Warn($"place-error/{id}/{placement.Id}/{location.Name}", $"Skipped furniture '{placement.ItemId}' ({placement.Id}) in {location.Name}: {ex.Message}");
                 continue;
             }
-            item.modData["Pixelheart.Interiors/Placement"] = id + "/" + placement.Id;
-            if (!PlaceNative(item, location, tile, out reason))
+
+            location.modData[placementKey] = "1";
+
+            if (placement.HeldItem != null)
             {
-                Warn($"native-placement/{id}/{placement.Id}/{location.Name}", $"Deferred {placement.ItemId} in {location.Name}: {reason}");
-                continue;
+                Furniture placedTable = location.furniture.Contains(item)
+                    ? item
+                    : location.furniture.FirstOrDefault(candidate =>
+                        candidate.modData.TryGetValue("Pixelheart.Interiors/Placement", out string value)
+                        && value == placementTag) ?? item;
+                try
+                {
+                    ApplyHeldItem(placedTable, placement.HeldItem, location);
+                }
+                catch (Exception ex)
+                {
+                    Warn($"held-item/{id}/{placement.Id}/{location.Name}", $"Skipped tabletop decoration '{placement.HeldItem.ItemId}' on {placement.ItemId} ({placement.Id}) in {location.Name}: {ex.Message}");
+                }
             }
-            // This remains after the player picks up or moves the item, so later loads cannot duplicate it.
-            location.modData[PlacementKey(id, placement.Id)] = "1";
         }
     }
 
-    private static void PrepareHeldItem(Furniture table, HeldItemData data, GameLocation location)
+    private static void ApplyHeldItem(Furniture table, HeldItemData data, GameLocation location)
     {
-        // Prepare the complete table before world mutation. Its normal placement marker
-        // covers both items: taking the decoration later must never refill the table.
+
+
         if (table.furniture_type.Value is not (Furniture.table or Furniture.longTable) || table.heldObject.Value != null)
             throw new InvalidOperationException("An initial held decoration requires an empty table.");
         if (!ItemRegistry.Exists(data.ItemId))
@@ -199,9 +245,9 @@ public sealed class ModEntry : Mod
             || decoration.getTilesWide() != 1 || decoration.getTilesHigh() != 1 || decoration.heldObject.Value != null)
             throw new InvalidOperationException($"Tabletop item '{data.ItemId}' must be a one-tile decoration.");
         foreach ((string key, string value) in data.ModData) decoration.modData[key] = value;
-        table.Location = location;
-        // This callback copies the item and applies native tabletop placement behavior.
-        // A null farmer is intentional: supplying a farmer consumes their active item.
+        table.Location ??= location;
+
+
         if (!table.performObjectDropInAction(decoration, true, null, false)
             || !table.performObjectDropInAction(decoration, false, null, false))
             throw new InvalidOperationException($"The game rejected tabletop decoration '{data.ItemId}'.");
@@ -209,8 +255,8 @@ public sealed class ModEntry : Mod
 
     private static bool PlaceNative(Furniture item, GameLocation location, Point tile, out string reason)
     {
-        // Invoke the public native placement callback so item subclasses and installed mods
-        // retain their placement behavior (including lights). Never insert items directly.
+
+
         MethodInfo? method = item.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .Where(candidate => candidate.Name == "placementAction" && candidate.ReturnType == typeof(bool))
             .FirstOrDefault(candidate =>
@@ -247,8 +293,8 @@ public sealed class ModEntry : Mod
         var back = location.Map?.GetLayer("Back");
         if (back == null || tile.X < 0 || tile.Y < 0 || tile.X >= back.LayerWidth || tile.Y >= back.LayerHeight)
         { reason = "The placement is outside the live map."; return false; }
-        // Ask the installed game's public placement rule; optional arguments vary between game releases.
-        // No fallback bypasses validation when that API is unavailable.
+
+
         MethodInfo? method = item.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .Where(candidate => candidate.Name == "canBePlacedHere" && candidate.ReturnType == typeof(bool))
             .FirstOrDefault(candidate =>
@@ -288,7 +334,7 @@ public sealed class ModEntry : Mod
         VariantData? variant = CurrentVariant(id, design, location);
         if (variant == null) return;
         if (location.mapPath.Value == variant.MapAsset) return;
-        // Load before changing the saved path, so a missing map cannot strand a resident.
+
         var nextMap = Helper.GameContent.Load<xTile.Map>(variant.MapAsset);
         var floorLayer = nextMap.GetLayer("Back");
         if (floorLayer == null || floorLayer.LayerWidth != design.Width || floorLayer.LayerHeight != design.Height)
@@ -328,8 +374,8 @@ public sealed class ModEntry : Mod
             ApplySavedVariant(id, design, location);
             return $"Could not change the room: {ex.Message}";
         }
-        // Once a room opens, never close it again because a furniture dependency is missing.
-        // Earlier placements may already exist there, and are saved independently.
+
+
         try { InitializeFurniture(id, design, location, Point.Zero); }
         catch (Exception ex) { Warn($"room-furniture/{id}/{roomId}", $"Room changed, but its initial furniture is deferred: {ex.Message}"); }
         return $"{room.Name}: {(enabled ? "added" : "removed")}.";
@@ -337,7 +383,7 @@ public sealed class ModEntry : Mod
 
     private static bool IsOccupied(DesignData design, GameLocation location, RoomData room)
     {
-        // Include the upper wall and the surrounding structural tiles, not only walkable floor.
+
         Rectangle tiles = Rectangle.Intersect(new Rectangle(room.X - 1, room.Y - 3, room.Width + 2, room.Height + 4), new Rectangle(0, 0, design.Width, design.Height));
         Rectangle pixels = new(tiles.X * 64, tiles.Y * 64, tiles.Width * 64, tiles.Height * 64);
         if (design.Entry.Length == 2 && tiles.Contains(design.Entry[0], design.Entry[1])) return true;
@@ -353,13 +399,13 @@ public sealed class ModEntry : Mod
 
     private void OnButtonPressed(object? sender, ButtonPressedEventArgs e)
     {
-        if (e.Button != SButton.F8 || !Context.IsPlayerFree) return;
-        var match = GetDesigns().FirstOrDefault(pair => string.IsNullOrEmpty(pair.Value.SpouseNpc) && pair.Value.Location == Game1.currentLocation.Name);
+        if (e.Button != SButton.F8 || !Context.IsPlayerFree || Game1.currentLocation is not { } location) return;
+        if (!TryGetDesigns(out var loaded)) return;
+        var match = loaded.FirstOrDefault(pair => pair.Value != null && string.IsNullOrEmpty(pair.Value.SpouseNpc) && pair.Value.Location == location.Name);
         if (match.Value == null || !Validate(match.Key, match.Value, out _)) return;
         RoomData[] rooms = match.Value.Rooms.Where(room => room.Optional && !RoomConnections.IsStairway(room)).ToArray();
         if (rooms.Length == 0) return;
         Helper.Input.Suppress(e.Button);
-        GameLocation location = Game1.currentLocation;
         HashSet<string> active = EnabledRooms(match.Key, match.Value, location);
         var answers = rooms.Select((room, index) => new Response(index.ToString(), $"{(active.Contains(room.Id) ? "Remove" : "Add")} {room.Name}")).ToList();
         answers.Add(new Response("cancel", "Cancel"));
@@ -372,10 +418,12 @@ public sealed class ModEntry : Mod
 
     private void ListRooms(string command, string[] args)
     {
-        if (!Context.IsWorldReady) { Monitor.Log("Load a save first.", LogLevel.Info); return; }
-        foreach ((string id, DesignData design) in GetDesigns().Where(pair => pair.Value.Location == Game1.currentLocation.Name))
+        if (!Context.IsWorldReady || Game1.currentLocation is not { } location)
+        { Monitor.Log("Load a save first.", LogLevel.Info); return; }
+        if (!TryGetDesigns(out var loaded)) return;
+        foreach ((string id, DesignData design) in loaded.Where(pair => pair.Value != null && pair.Value.Location == location.Name && Validate(pair.Key, pair.Value, out _)))
         {
-            HashSet<string> active = EnabledRooms(id, design, Game1.currentLocation);
+            HashSet<string> active = EnabledRooms(id, design, location);
             foreach (RoomData room in design.Rooms.Where(room => !RoomConnections.IsStairway(room)))
                 Monitor.Log($"{design.Location} {room.Id}: {room.Name} ({(active.Contains(room.Id) ? "on" : "off")}, {(room.Optional ? "optional" : "required")})", LogLevel.Info);
         }
@@ -385,7 +433,8 @@ public sealed class ModEntry : Mod
     {
         if (!Context.IsWorldReady || args.Length != 3 || (args[2] != "on" && args[2] != "off"))
         { Monitor.Log("Load a save, then: meetcute_room <location> <roomId> <on|off>", LogLevel.Info); return; }
-        var match = GetDesigns().FirstOrDefault(pair => pair.Value.Location == args[0] && string.IsNullOrEmpty(pair.Value.SpouseNpc));
+        if (!TryGetDesigns(out var loaded)) return;
+        var match = loaded.FirstOrDefault(pair => pair.Value != null && pair.Value.Location == args[0] && string.IsNullOrEmpty(pair.Value.SpouseNpc));
         GameLocation? location = AllLocations().FirstOrDefault(candidate => candidate.Name == args[0]);
         if (match.Value == null || location == null || !Validate(match.Key, match.Value, out _))
         { Monitor.Log("No valid authored residence matches that location.", LogLevel.Warn); return; }

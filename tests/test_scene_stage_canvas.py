@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from meetcute.skin import COLORS
 from meetcute.stage_canvas import StageCanvas
 from tests.qt_support import QtTestCase
 
@@ -98,8 +99,8 @@ class SceneStageCanvasTests(QtTestCase):
         self.assertTrue(self.canvas.sprite_frame(self.actors[1]).isNull())
         self.assertEqual(self.canvas.actors, before)
         rendered = self.canvas.grab().toImage()
-        self.assertEqual(rendered.pixelColor(10, 120).name(), "#262d2a")
-        self.assertEqual(rendered.pixelColor(620, 330).name(), "#262d2a")
+        self.assertEqual(rendered.pixelColor(10, 120).name(), COLORS["canvas_bg"])
+        self.assertEqual(rendered.pixelColor(620, 330).name(), COLORS["canvas_bg"])
         self.assertEqual(self.canvas.actor_at(self.canvas.marker_rect(0).center()), 0)
         self.assertIn("named position markers", self.canvas.accessibleDescription())
 
@@ -296,7 +297,7 @@ class SceneStageCanvasTests(QtTestCase):
         foreground = background.copy()
         foreground.fill(Qt.GlobalColor.transparent)
         painter = QPainter(foreground)
-        # A supplied upper tile covers the NPC's head, not its standing tile.
+
         painter.fillRect(10 * 16, 9 * 16, 16, 16, QColor("#765432"))
         painter.end()
         self.canvas.set_scene_preview(background, (20, 20), {"$npc": sheet()}, foreground=foreground)
@@ -337,3 +338,387 @@ class SceneStageCanvasTests(QtTestCase):
             self.assertEqual(self.canvas.actor_at(self.canvas.marker_rect(index).center()), index)
             actor = self.actors[index]
             self.assertEqual(self.canvas.actor_at(self.canvas.tile_point(actor["x"], actor["y"])), index)
+
+    def test_map_clamping_edge_drag_keyerror_guard_and_camera_guide(self):
+        background = QImage(128, 96, QImage.Format.Format_ARGB32_Premultiplied)
+        background.fill(QColor("#335577"))
+        self.canvas.set_scene_preview(background, (8, 6), {"$npc": sheet(), "farmer": sheet()}, "Small room")
+        self.canvas.load([dict(id="npc", name="$npc", x=2, y=2, facing=2)], {"$npc": "Rowan"}, fit=True)
+        self.canvas.fit_map()
+        # Moving past map bounds clamps inside (0..7, 0..5).
+        self.canvas.move_selected(20, 14)
+        self.assertEqual((self.canvas.actors[0]["x"], self.canvas.actors[0]["y"]), (7, 5))
+        # Clicking in the void margin outside map_size clamps instead of placing in void.
+        outside = self.canvas.tile_point(12, 9)
+        if self.canvas.scene_rect().contains(outside):
+            self.assertEqual(self.canvas.tile_at(outside), (7, 5))
+        # Edge drag with _drag_offset pushing anchor past scene_rect() continues moving cleanly.
+        self.canvas.move_selected(3, 3)
+        body = self.canvas.actor_rect(0)
+        head = QPointF(body.center().x(), body.top() + 2).toPoint()
+        QTest.mousePress(self.canvas, Qt.MouseButton.LeftButton, pos=head)
+        bottom_edge = QPointF(self.canvas.tile_point(6, 5).x(), self.canvas.scene_rect().bottom() - 2)
+        move = QMouseEvent(QEvent.Type.MouseMove, bottom_edge, bottom_edge, Qt.MouseButton.NoButton,
+                           Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(self.canvas, move)
+        QTest.mouseRelease(self.canvas, Qt.MouseButton.LeftButton, pos=bottom_edge.toPoint())
+        self.assertGreater(self.canvas.actors[0]["y"], 3)
+        self.assertLessEqual(self.canvas.actors[0]["y"], 5)
+        # Missing x/y keys on an actor never raise KeyError on arrow key press.
+        self.canvas.load([dict(id="bare", name="$npc", facing=2)], {"$npc": "Rowan"})
+        QTest.keyClick(self.canvas, Qt.Key.Key_Right)
+        self.assertEqual((self.canvas.actors[0]["x"], self.canvas.actors[0]["y"]), (1, 0))
+        # Camera viewport guide copies cleanly and paints without error.
+        self.canvas.set_camera_guide_visible(True)
+        self.canvas.grab()
+        other = StageCanvas()
+        try:
+            other.copy_preview_from(self.canvas)
+            self.assertTrue(other.camera_guide_visible)
+        finally:
+            other.deleteLater()
+
+    def test_route_map_panel_stale_title_bed_and_route_polish(self):
+        from PIL import Image
+        from meetcute.route_map import RouteMapPanel
+
+        panel = RouteMapPanel()
+        self.addCleanup(panel.deleteLater)
+        panel.resize(700, 420)
+        panel.show()
+
+        def source(location):
+            size = (120, 110) if location == "Town" else (12, 10)
+            label_text = "Pelican Town" if location == "Town" else "Stardrop Saloon"
+            return lambda: {
+                "image": Image.new("RGBA", (size[0] * 16, size[1] * 16), (90, 130, 90, 255)),
+                "foreground": None, "map_size": size, "label": label_text, "note": "Game map",
+            }
+
+        panel.set_map_source(source)
+        stops = [
+            {"time": "600", "location": "Town", "x": 32, "y": 62, "facing": "right"},
+            {"time": "900", "location": "Town", "x": 32, "y": 62, "facing": "left"},
+            {"time": "1200", "location": "Saloon", "x": 4, "y": 5, "facing": "up"},
+            {"time": "1800", "location": "Town", "x": 40, "y": 64, "facing": "down"},
+            {"time": "2200", "location": "bed", "x": 0, "y": 0, "facing": "down"},
+        ]
+        panel.show_route(stops, 0)
+        self.wait_until(lambda: not panel.loading)
+        self.assertEqual(panel.place_label.text(), "Pelican Town")
+        # Large map (120x110) auto-zooms to stops at readable scale instead of shrinking to ~3px.
+        self.assertGreaterEqual(panel.canvas.geometry_grid()[2], 10.0)
+        # Only consecutive rows (0 -> 1) form a leg, NOT non-consecutive (1 -> 3 via Saloon).
+        self.assertEqual(panel.canvas.consecutive_legs(), [(0, 1)])
+        # Stacked stops at (32, 62) have non-overlapping badges.
+        badges = panel.canvas.badge_rects()
+        self.assertFalse(badges[0].intersects(badges[1]))
+        # Active facing button is checked.
+        self.assertTrue(panel.facing_buttons["right"].isChecked())
+        self.assertFalse(panel.facing_buttons["left"].isChecked())
+        # Clearing selection clears _location, background, note, and resets title; reselecting Town restores title!
+        panel.show_route([], None)
+        self.assertEqual(panel.place_label.text(), "Choose a stop")
+        self.assertTrue(panel.canvas.background.isNull())
+        self.assertEqual(panel.note.text(), "")
+        panel.show_route(stops, 0)
+        self.wait_until(lambda: not panel.loading)
+        self.assertEqual(panel.place_label.text(), "Pelican Town")
+        # Bed location shows friendly note instead of missing-map error.
+        panel.show_route(stops, 4)
+        self.assertFalse(panel.loading)
+        self.assertEqual(panel.place_label.text(), "Bed")
+        self.assertEqual(panel.note.text(), "Returns to their farmhouse bed at night.")
+        # Zoom and fit controls work cleanly.
+        panel.show_route(stops, 0)
+        self.wait_until(lambda: not panel.loading)
+        zoom_before = panel.canvas.zoom_factor
+        panel.zoom_in_button.click()
+        self.assertGreater(panel.canvas.zoom_factor, zoom_before)
+        panel.zoom_out_button.click()
+        self.assertAlmostEqual(panel.canvas.zoom_factor, zoom_before, places=2)
+        panel.canvas.grab()
+
+    def test_pickers_typed_match_custom_preservation_and_clock_snapping(self):
+        from meetcute.actor_picker import ActorSelector
+        from meetcute.location_picker import MapSelector
+        from meetcute.schedule_time import EventTime
+
+        selector = MapSelector("Town")
+        self.addCleanup(selector.deleteLater)
+        selector.show()
+        self.app.processEvents()
+        # Typed case-insensitive match commits on Return and editingFinished.
+        selector.combo.lineEdit().selectAll()
+        QTest.keyClicks(selector.combo.lineEdit(), "saloon")
+        QTest.keyClick(selector.combo.lineEdit(), Qt.Key.Key_Return)
+        self.app.processEvents()
+        self.assertEqual(selector.value(), "Saloon")
+        selector.combo.lineEdit().selectAll()
+        QTest.keyClicks(selector.combo.lineEdit(), "pelican town")
+        selector.combo.lineEdit().editingFinished.emit()
+        self.app.processEvents()
+        self.assertEqual(selector.value(), "Town")
+        # Selecting Custom / mod location updates value to the custom input cleanly.
+        selector.combo.setCurrentIndex(selector.custom_index)
+        self.assertEqual(selector.value(), "")
+        selector.custom.setText("Author.Mod_Hut")
+        self.assertEqual(selector.value(), "Author.Mod_Hut")
+        # ActorSelector with cast_only=True guards index < 0 safely and points tooltip at the Cast tab.
+        actor = ActorSelector(cast_only=True)
+        self.addCleanup(actor.deleteLater)
+        self.assertEqual(actor.custom_index, -1)
+        self.assertIn("the Cast tab", actor.combo.toolTip())
+        self.assertNotIn("Set the stage", actor.combo.toolTip())
+        actor.combo.setCurrentIndex(-1)
+        self.assertTrue(actor.custom.isHidden())
+        # EventTime snaps loaded non-10-minute values cleanly.
+        clock = EventTime()
+        self.addCleanup(clock.deleteLater)
+        for initial, steps, expected in ((615, 1, 620), (615, -1, 610), (655, 1, 700), (655, -1, 650)):
+            clock.setValue(initial)
+            clock.stepBy(steps)
+            self.assertEqual(clock.value(), expected)
+
+    def test_zoomed_out_grid_snaps_to_world_stride_multiples_across_pan(self):
+        self.canvas.set_grid_visible(True)
+        self.canvas.set_camera_guide_visible(True)
+        self.canvas.set_zoom(0.25)
+        left, _top, scale, ox, _oy = self.canvas.geometry_grid()
+        stride = max(1, int(-(-(10 / scale) // 1)))
+        self.assertGreater(stride, 1)
+        # Render before and after panning by 1 tile; grid lines stay locked to stride multiples in world space.
+        probe_y = int(self.canvas.scene_rect().bottom() - 8)
+        bg = QColor(COLORS["canvas_bg"]).rgb()
+
+        def grid_world_columns():
+            img = self.canvas.grab().toImage()
+            l_now, _t_now, s_now, ox_now, _oy_now = self.canvas.geometry_grid()
+            cols = set()
+            for px in range(int(ox_now) + 2, img.width() - 2):
+                if img.pixel(px, probe_y) != bg:
+                    world_x = (px - ox_now) / s_now + l_now
+                    cols.add(round(world_x))
+            return cols
+
+        cols_before = grid_world_columns()
+        self.assertTrue(cols_before)
+        self.assertTrue(all(col % stride == 0 for col in cols_before), f"Unsnapped columns: {cols_before}, stride={stride}")
+        self.canvas.pan_by(QPointF(scale, 0))
+        cols_after = grid_world_columns()
+        self.assertTrue(cols_after)
+        self.assertTrue(all(col % stride == 0 for col in cols_after), f"Unsnapped after pan: {cols_after}, stride={stride}")
+
+    def test_unfocused_empty_tile_click_focuses_without_teleporting_actor_and_clears_space_pan(self):
+        from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QWidget
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        layout = QHBoxLayout(host)
+        edit = QLineEdit()
+        canvas = StageCanvas()
+        canvas.load(self.actors, {"$npc": "Rowan", "farmer": "Farmer"}, fit=True)
+        layout.addWidget(edit)
+        layout.addWidget(canvas)
+        host.resize(900, 420)
+        host.show()
+        edit.setFocus()
+        self.app.processEvents()
+        self.assertFalse(canvas.hasFocus())
+        moved = []
+        canvas.actorMoved.connect(lambda *args: moved.append(args))
+        empty_tile = canvas.tile_point(4, 4).toPoint()
+        self.assertIsNone(canvas.actor_at(QPointF(empty_tile)))
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=empty_tile)
+        self.app.processEvents()
+        self.assertTrue(canvas.hasFocus())
+        self.assertEqual(moved, [])
+        self.assertEqual((canvas.actors[0]["x"], canvas.actors[0]["y"]), (10, 10))
+        # Second click while already focused DOES move the selected actor.
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=empty_tile)
+        self.app.processEvents()
+        self.assertEqual((canvas.actors[0]["x"], canvas.actors[0]["y"]), (4, 4))
+        # Space pan clears cleanly on WindowDeactivate.
+        QTest.keyPress(canvas, Qt.Key.Key_Space)
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=empty_tile)
+        self.assertTrue(canvas.panning)
+        QApplication.sendEvent(canvas, QEvent(QEvent.Type.WindowDeactivate))
+        self.assertFalse(canvas.panning)
+        self.assertFalse(canvas._space_pressed)
+        host.close()
+
+    def test_empty_cast_renders_centered_empty_state_panel_and_default_staging_badges_never_overlap(self):
+        self.canvas.load([], {}, fit=True)
+        panel = self.canvas.empty_state_rect()
+        self.assertFalse(panel.isEmpty())
+        self.assertTrue(self.canvas.scene_rect().contains(panel))
+        self.assertAlmostEqual(panel.center().x(), self.canvas.scene_rect().center().x(), delta=1.0)
+        self.canvas.grab()
+        # Default initial staging: NPC at (32, 62) facing down, Farmer at (32, 64) facing up.
+        default_cast = [
+            dict(id="npc", name="$npc", x=32, y=62, facing=2),
+            dict(id="farmer", name="farmer", x=32, y=64, facing=0),
+        ]
+        self.canvas.load(default_cast, {"$npc": "Clara", "farmer": "Farmer"}, fit=True)
+        for zoom in (0.35, 0.6, 1.0):
+            self.canvas.set_zoom(zoom)
+            first = self.canvas.marker_rect(0)
+            second = self.canvas.marker_rect(1)
+            self.assertFalse(first.intersects(second), f"Badges overlapped at zoom={zoom}: {first} vs {second}")
+            self.assertEqual(self.canvas.actor_at(first.center()), 0)
+            self.assertEqual(self.canvas.actor_at(second.center()), 1)
+        self.canvas.grab()
+
+    def test_cast_editor_row_resize_default_villager_columns_remove_and_preview_toolbar_hiding(self):
+        from meetcute.story_page import CastEditor
+        editor = CastEditor()
+        self.addCleanup(editor.deleteLater)
+        editor.resize(620, 480)
+        editor.show()
+        self.app.processEvents()
+        self.assertEqual(editor.table.columnWidth(1), 68)
+        self.assertEqual(editor.table.columnWidth(2), 68)
+        self.assertEqual(editor.table.columnWidth(3), 88)
+        self.assertFalse(editor.remove_button.isEnabled())
+        editor.load([dict(id="a", name="$npc", x=32, y=62, facing=2),
+                     dict(id="b", name="farmer", x=32, y=64, facing=0)])
+        self.assertFalse(editor.remove_button.isEnabled())
+        editor.add()
+        self.assertEqual(editor.records[-1]["name"], "Abigail")
+        self.assertTrue(editor.remove_button.isEnabled())
+        editor.add()
+        self.assertEqual(editor.records[-1]["name"], "Alex")
+        picker = editor.table.cellWidget(2, 0)
+        picker.combo.setCurrentIndex(picker.custom_index)
+        self.assertEqual(editor.table.rowHeight(2), 88)
+        picker.combo.setCurrentIndex(picker.combo.findData("Abigail"))
+        self.assertEqual(editor.table.rowHeight(2), 38)
+        # Hiding preview hides farmer, expand_button, and view_button and keeps them hidden on resize.
+        editor.toggle_preview()
+        self.assertTrue(editor.preview_panel.isHidden())
+        self.assertTrue(editor.farmer.isHidden())
+        self.assertTrue(editor.expand_button.isHidden())
+        self.assertTrue(editor.view_button.isHidden())
+        editor.resize(400, 480)
+        self.app.processEvents()
+        self.assertTrue(editor.farmer.isHidden())
+        self.assertTrue(editor.expand_button.isHidden())
+        self.assertTrue(editor.view_button.isHidden())
+        editor.resize(620, 480)
+        self.app.processEvents()
+        self.assertTrue(editor.farmer.isHidden())
+        self.assertTrue(editor.expand_button.isHidden())
+        self.assertTrue(editor.view_button.isHidden())
+        editor.toggle_preview()
+        self.assertFalse(editor.farmer.isHidden())
+        self.assertFalse(editor.view_button.isHidden())
+
+    def test_beats_editor_alignment_move_init_splitter_preservation_and_events_rehearsal_polish(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from meetcute.app import MainWindow
+        from meetcute.theme import apply_theme
+        from meetcute_core.projects import new_project
+        from meetcute_core.story import new_beat, new_event
+
+        apply_theme(self.app, content_root=None)
+        with patch("meetcute.story_page.EventsPage.update_scene_preview"):
+            window = MainWindow(auto_download_icons=False, preload_story=False)
+            self.addCleanup(window.deleteLater)
+            document = new_project()
+            event = new_event(document["character"], "first_meeting")
+            event["story"]["actors"].append({"id": "abi", "name": "Abigail", "x": 34, "y": 62, "facing": 3})
+            choice = new_beat("choice")
+            choice["text"] = "Walk together?"
+            choice["choices"][0].update(label="Yes!", text="First box.#$b#Second box.", friendship=40)
+            choice["choices"][1].update(label="Later", text="Box A.#$b#Box B.", friendship=-10)
+            event["story"]["beats"] = [
+                {"id": "b1", "kind": "dialogue", "actor": "$npc", "text": "Line one.#$b#Line two.", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
+                {"id": "b2", "kind": "dialogue", "actor": "farmer", "text": "You hear the river.", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
+                {"id": "b3", "kind": "move", "actor": "$npc", "text": "", "x": 2, "y": 0, "facing": 1, "duration": 500, "amount": 25, "emote": 20},
+                choice,
+                {"id": "b5", "kind": "dialogue", "actor": "Abigail", "text": "Hi!", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
+            ]
+            document["character"]["events"] = [event]
+            window.load_document(document)
+            window.resize(1360, 820)
+            window.show()
+            window.open_section("story")
+            self.app.processEvents()
+            self.app.processEvents()
+
+            events = window.events
+            beats = events.beats
+            # 1. Character label aligns cleanly with ActorSelector combobox (no huge vertical gap).
+            actor_widget = beats.fields["actor"]
+            actor_label = beats.form.labelForField(actor_widget)
+            self.assertLessEqual(abs(actor_widget.combo.mapTo(beats.details, QPoint(0, 0)).y() - actor_label.y()), 6)
+            # 2. Wide window allows scene_inspector to grow up to 520px and compact beat list ceiling >= 150px.
+            self.assertEqual(events.scene_inspector.maximumWidth(), 520)
+            self.assertGreaterEqual(beats.list.maximumHeight(), 150)
+            # 3. User splitter drag is preserved across subsequent resizes.
+            beats.split.setSizes([155, 220])
+            beats.split.splitterMoved.emit(155, 1)
+            before_sizes = beats.split.sizes()
+            beats.resize(beats.width(), beats.height() + 20)
+            self.app.processEvents()
+            self.assertEqual(beats.split.sizes()[0], before_sizes[0])
+            # 4. _refresh_beat_portraits does NOT fall back to $npc portrait for another villager.
+            npc_portrait = Image.new("RGBA", (128, 192), "#229955")
+            events._scene_assets = {"portraits": {"$npc": npc_portrait}}
+            beats.list.setCurrentRow(1)
+            beats.list.setCurrentRow(0)
+            self.assertFalse(beats.emotion_bar.buttons["neutral"].icon().isNull())
+            beats.list.setCurrentRow(4)  # Abigail has no portrait in _scene_assets
+            self.assertTrue(beats.emotion_bar.buttons["neutral"].icon().isNull())
+            # 5. focus_field("...beats.0.kind") focuses inspector type_button instead of hidden kind combo.
+            beats.list.setCurrentRow(0)
+            self.assertTrue(beats.fields["kind"].isHidden())
+            events.focus_field("events.0.story.beats.0.kind")
+            self.assertTrue(beats.type_button.hasFocus())
+            # 6. Switching kind to "move" initializes x=2, y=0, facing=1 and syncs direction/steps.
+            beats.fields["kind"].setCurrentIndex(beats.fields["kind"].findData("move"))
+            self.assertEqual((beats.records[0]["x"], beats.records[0]["y"], beats.records[0]["facing"]), (2, 0, 1))
+            self.assertEqual(beats.move_direction.currentData(), "right")
+            self.assertEqual(beats.move_steps.value(), 2)
+            # Restore beat 0 to dialogue for rehearsal assertions.
+            beats.fields["kind"].setCurrentIndex(beats.fields["kind"].findData("dialogue"))
+            # 7. update_preview defers update_playtest_status and rehearse while on Scene tab.
+            events.phases.setCurrentIndex(events.SCENE)
+            with patch.object(events, "update_playtest_status", wraps=events.update_playtest_status) as playtest, \
+                    patch.object(events, "rehearse", wraps=events.rehearse) as rehearse_fn:
+                events.update_preview(refresh_scene=False)
+                playtest.assert_not_called()
+                rehearse_fn.assert_not_called()
+                events.phases.setCurrentIndex(events.REHEARSE)
+                self.assertGreaterEqual(playtest.call_count, 1)
+                self.assertGreaterEqual(rehearse_fn.call_count, 1)
+            # 8. Rehearse layout: choice panel above rehearsal_box, page resets, farmer hides portrait bay,
+            #    no duplicate dialogue text below box, natural move phrasing.
+            rehearsal_layout = events.rehearsal_choice_panel.parentWidget().layout()
+            self.assertLess(rehearsal_layout.indexOf(events.rehearsal_choice_panel),
+                            rehearsal_layout.indexOf(events.rehearsal_box))
+            events.restart_rehearsal()
+            self.assertTrue(events.rehearsal_box.portrait_visible)
+            self.assertTrue(events.rehearsal_text.isHidden())
+            events.rehearsal_box.show_page(1)
+            self.assertEqual(events.rehearsal_box.page, 1)
+            events.restart_rehearsal()
+            self.assertEqual(events.rehearsal_box.page, 0)
+            events.rehearsal_box.show_page(1)
+            events.step_rehearsal(1)  # farmer narration
+            self.assertEqual(events.rehearsal_box.page, 0)
+            self.assertFalse(events.rehearsal_box.portrait_visible)
+            events.rehearsal_box.canvas.grab()
+            events.step_rehearsal(1)  # move beat
+            self.assertFalse(events.rehearsal_text.isHidden())
+            self.assertIn("moves 2 tiles right", events.rehearsal_text.text())
+            events.step_rehearsal(1)  # choice beat
+            self.assertFalse(events.rehearsal_choice_panel.isHidden())
+            self.assertTrue(events.rehearsal_text.isHidden())
+            self.assertNotIn("First box.", events.choice_result.text())
+            events.rehearsal_box.show_page(1)
+            self.assertEqual(events.rehearsal_box.page, 1)
+            events.rehearsal_choice_buttons[1].click()
+            self.assertEqual(events.rehearsal_box.page, 0)
+            window.dirty = False
+            window.close()

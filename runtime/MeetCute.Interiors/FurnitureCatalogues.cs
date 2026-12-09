@@ -6,7 +6,7 @@ using StardewValley.Objects;
 
 namespace MeetCute.Interiors;
 
-/// <summary>Connects ordinary, save-compatible furniture to a native data shop.</summary>
+
 internal sealed class FurnitureCatalogues
 {
     internal const string AssetName = "Pixelheart.Interiors/FurnitureCatalogues";

@@ -73,8 +73,8 @@ def _validate_url(url):
 
 @lru_cache(maxsize=4)
 def _read_sources(path, modified_ns=None, size=None):
-    # Modification metadata forms the cache key; app updates and tests can
-    # replace a source list without leaving stale URLs in this process.
+
+
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("version") != 1 or not isinstance(data.get("items"), dict):
@@ -251,7 +251,7 @@ def _load_item(item_id, source, cache_root, cancelled):
         _validate_png(payload)
         _check_cancelled(cancelled)
         directory = _cache_directory(cache_root, create=True)
-        # Recheck after network I/O before replacing any cache entry.
+
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise WikiItemError("A cached icon must be a regular file, not a link.")
         temporary = None

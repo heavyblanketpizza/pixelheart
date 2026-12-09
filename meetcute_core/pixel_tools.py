@@ -53,7 +53,7 @@ class PixelTools:
         self.recent = [color] + [recent for recent in self.recent if recent != color]
         del self.recent[MAX_RECENT_COLORS:]
 
-    # Pointer events --------------------------------------------------------
+
 
     def press(self, x, y, *, secondary=False, shift=False, alt=False):
         self.cancel()
@@ -115,7 +115,7 @@ class PixelTools:
         if stroke is not None and stroke["tool"] not in ("picker", "select") and self.document.editing:
             self.document.cancel_edit()
 
-    # Painting ----------------------------------------------------------------
+
 
     def _finish(self, point):
         stroke, self._stroke = self._stroke, None
@@ -194,7 +194,7 @@ class PixelTools:
         else:
             self.primary = color
 
-    # Selection ---------------------------------------------------------------
+
 
     def _inside_selection(self, x, y):
         box = self.document.selection

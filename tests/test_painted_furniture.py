@@ -42,8 +42,8 @@ def game_sheet():
     original = Image.new("RGBA", (WIDTH, 64))
     original.paste(NEIGHBOR, (0, 16, 16, 48))
     original.paste(CHAIR, (16, 16, 64, 48))
-    original.putpixel((33, 17), (1, 2, 3, 255))  # marks rotation 1's top-left corner
-    original.paste((200, 200, 200, 255), (0, 0, 64, 16))  # other furniture above
+    original.putpixel((33, 17), (1, 2, 3, 255))
+    original.paste((200, 200, 200, 255), (0, 0, 64, 16))
     original.paste(LAMP_OFF, (0, 48, 16, 64))
     original.paste(LAMP_ON, (16, 48, 32, 64))
     return original
@@ -58,7 +58,7 @@ def chair(**changes):
             {"rotation": 0, "rect": [16, 16, 16, 32], "duration_ms": 100},
             {"rotation": 1, "rect": [32, 16, 16, 32], "duration_ms": 100},
             {"rotation": 2, "rect": [48, 16, 16, 32], "duration_ms": 100},
-            # Facing left: the game flips rotation 1's sprite, found in the mirror half.
+
             {"rotation": 3, "rect": [2 * WIDTH - 32 - 16, 16, 16, 32], "duration_ms": 100},
         ],
     }
@@ -112,7 +112,7 @@ class PaintedFurnitureTests(unittest.TestCase):
             "night_on": [{"rotation": 0, "rect": [32, 48, 16, 16]}]}), self.root)
         self.assertEqual(canvas.size, (48, 16))
         self.assertEqual(canvas.getpixel((0, 0)), LAMP_OFF)
-        self.assertEqual(canvas.getpixel((16, 0))[3], 0)  # the lit frame at 16 is not this piece's
+        self.assertEqual(canvas.getpixel((16, 0))[3], 0)
         chair_canvas = painting_canvas(chair(), self.root)
         self.assertEqual(chair_canvas.size, (48, 32))
         self.assertEqual(chair_canvas.getpixel((0, 0)), CHAIR)
@@ -121,7 +121,7 @@ class PaintedFurnitureTests(unittest.TestCase):
         painted = build_painted(chair(), self.painted_canvas(), self.root)
         self.assertTrue(painted["id"].startswith(LOCAL_PREFIX))
         self.assertEqual(painted["name"], "Painted Oak Chair")
-        # Original index: row 1 of a 4-tile-wide sheet, column 1 → 5; one row cut → 1.
+
         self.assertEqual(painted["sprite_index"], 1)
         self.assertEqual(painted["painted_from"]["sprite_index"], 5)
         self.assertEqual(painted["painted_from"]["row_offset"], 1)
@@ -130,7 +130,7 @@ class PaintedFurnitureTests(unittest.TestCase):
             self.assertEqual(texture.size, (WIDTH, 32))
             self.assertEqual(texture.getpixel((16, 0)), (10, 120, 250, 255))
             self.assertEqual(texture.getpixel((17, 0)), CHAIR)
-            self.assertEqual(texture.getpixel((0, 0))[3], 0)  # the neighbor is gone
+            self.assertEqual(texture.getpixel((0, 0))[3], 0)
         self.assertEqual([frame["rect"] for frame in painted["frames"]],
                          [[16, 0, 16, 32], [32, 0, 16, 32], [48, 0, 16, 32], [80, 0, 16, 32]])
 
@@ -138,7 +138,7 @@ class PaintedFurnitureTests(unittest.TestCase):
         painted = build_painted(chair(), self.painted_canvas(at=(16, 0)), self.root)
         atlas = self.image(painted["preview_asset"])
         self.assertEqual(atlas.size, (WIDTH * 2, 32))
-        # Canvas (16, 0) is sheet column 32: rotation 1's corner, and the right edge of rotation 3.
+
         self.assertEqual(atlas.getpixel((32, 0)), (10, 120, 250, 255))
         self.assertEqual(atlas.getpixel((2 * WIDTH - 1 - 32, 0)), (10, 120, 250, 255))
 
@@ -161,7 +161,7 @@ class PaintedFurnitureTests(unittest.TestCase):
 
     def test_seat_front_masks_painted_pixels(self):
         front = Image.new("RGBA", (WIDTH, 64))
-        front.paste((0, 0, 0, 255), (16, 40, 32, 48))  # the chair's front edge
+        front.paste((0, 0, 0, 255), (16, 40, 32, 48))
         painted = build_painted(chair(), self.painted_canvas(at=(0, 30)), self.root, front_sheet=front)
         with Image.open(io.BytesIO(painted_front_png(painted, self.root))) as image:
             layer = image.convert("RGBA")
@@ -208,7 +208,7 @@ class PaintedFurnitureTests(unittest.TestCase):
         self.assertIsNone(paintable(chair(furniture_class="StardewValley.Objects.Furniture"), self.root))
         self.assertIsNone(paintable(chair(kind="dresser", furniture_class="StardewValley.Objects.StorageFurniture"), self.root))
         self.assertIn("draws itself", paintable(chair(furniture_class="StardewValley.Objects.TV"), self.root))
-        # A mod's own furniture class, on an ID and kind that look ordinary.
+
         self.assertIn("draws itself", paintable(chair(id="(F)Glow.Screen", kind="decor",
                                                       furniture_class="GlowMod.AnimatedScreen"), self.root))
 
@@ -240,7 +240,7 @@ class PaintedFurnitureTests(unittest.TestCase):
         self.assertEqual((front.size, price), ((WIDTH, 64), 350))
         painted = build_painted(chair(), self.painted_canvas(), self.root, front_sheet=front, price=price)
         again, repainted_price = game_extras(content, painted)
-        self.assertEqual(again.size, (WIDTH, 48))  # cut by the painted piece's row offset
+        self.assertEqual(again.size, (WIDTH, 48))
         self.assertIsNone(repainted_price)
         self.assertEqual(game_extras(None, chair()), (None, None))
         self.assertEqual(game_extras(content, lamp()), (None, None))

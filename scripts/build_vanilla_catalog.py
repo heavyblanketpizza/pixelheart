@@ -19,18 +19,18 @@ NAMES_SHA256 = "8b3068d79e60afa5e452b7f2c59e2b57d4e01b7bd9c35dae75d876d8ac0eaf05
 GAME_VERSION = "1.6.15"
 SOURCE_OBJECT_COUNT = 807
 
-# These use dedicated NPC interactions before ordinary gift-taste processing.
+
 SPECIAL_INTERACTION_IDS = frozenset({"71", "277", "458", "460", "809"})
-# Curated vanilla quest hand-ins; not a blanket Type: Quest exclusion. Mods may
-# repurpose these IDs, so this filter does not apply to local game imports.
+
+
 VANILLA_QUEST_HANDIN_IDS = frozenset({
     "191", "788", "789", "790", "864", "865", "866", "867", "868", "869", "870",
     "875", "876",
 })
-# CanBeGivenAsGift defaults to true even for internal object definitions that
-# never become normal inventory gifts. Keep this reviewed, ID-based list in the
-# vanilla builder only: imported mods can repurpose the same IDs. See the
-# catalog provenance for the evidence behind each exclusion.
+
+
+
+
 VANILLA_NON_GIFT_REASONS = {
     "30": "Unobtainable Lumber object",
     "73": "Golden Walnut currency, rather than an inventory gift",
@@ -57,7 +57,7 @@ VANILLA_NON_GIFT_REASONS = {
     "SeedSpot": "World seed spot, rather than an inventory gift",
 }
 
-# Friendly filter labels. Numbers retain the exact game's category values.
+
 CATEGORY_NAMES = {
     -2: "Gems",
     -4: "Fish",

@@ -26,6 +26,7 @@ import warnings
 
 from PIL import Image, UnidentifiedImageError
 
+from .installation import loads_smapi_json
 from .interior_runtime import INTERIORS_MOD_ID
 
 
@@ -588,9 +589,9 @@ def read_native_catalog(path):
                 "rotations": int(fields[4]),
                 "placement": {-1: "default", 0: "indoors", 1: "outdoors", 2: "both"}[restriction],
                 "sprite_index": int(fields[8]) if len(fields) > 8 and fields[8] else None,
-                # Native asset names can contain repeated separators (including
-                # vanilla records). Keep leading roots/traversal visible to the
-                # path validator while normalizing those internal separators.
+
+
+
                 "texture": re.sub(r"[\\\\/]+", "/", fields[9]) if len(fields) > 9 and fields[9] else "TileSheets/furniture",
             })
             if definition["id"] in seen:
@@ -652,7 +653,7 @@ def _store_texture(payload, project_dir):
     temporary = None
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        # Recheck after creating directories, including a pre-existing symlink.
+
         destination = _contained(project_dir, reference)
         if destination.is_symlink():
             raise FurnitureValidationError("A texture destination cannot be a symlink.")
@@ -808,16 +809,16 @@ def import_furniture_library(path, project_dir):
         spouse_context = validate_spouse_context(data["spouse_context"])
         for key, reference in spouse_context.items():
             payload, size, target = prepare_texture(reference)
-            # This preview contract is 9 × 11 native 16-pixel tiles, with a
-            # 6 × 9 authored insert at (2, 1), independent of room map exports.
+
+
             if size != (144, 176):
                 raise FurnitureValidationError("Spouse room context PNGs must be exactly 144 × 176 pixels.")
             with Image.open(io.BytesIO(payload)) as image:
                 if image.mode != "RGBA":
                     raise FurnitureValidationError("Spouse room context PNGs must use RGBA transparency.")
             spouse_context[key] = target
-    # Copy only the immutable bytes that were validated. A source file changed
-    # after preflight cannot replace those bytes or their recorded dimensions.
+
+
     for payload, _size, _target in textures.values():
         _store_texture(payload, project_dir)
     result = {"definitions": definitions, "surfaces": surfaces, "architecture": architecture, "warnings": messages}
@@ -861,7 +862,7 @@ def import_catalog_textures(definitions, texture_dir, project_dir):
                 source = _contained(texture_dir, texture + ".png")
                 if len(imported) >= MAX_IMPORT_TEXTURES:
                     raise FurnitureValidationError(f"Import at most {MAX_IMPORT_TEXTURES} unique PNG textures at a time.")
-                # Bound the complete import, not just each individual image.
+
                 payload = _read_regular(source, MAX_TEXTURE_BYTES, "PNG texture")
                 if total_bytes + len(payload) > MAX_IMPORT_BYTES:
                     raise FurnitureValidationError("The combined PNG textures exceed the 128 MB import limit.")
@@ -974,8 +975,8 @@ def _preview_atlas(path):
             _preview_cache_bytes -= decoded_bytes
         _, image = _read_texture(path)
         decoded_bytes = image.width * image.height * 4
-        # Images exceeding the cache budget still have the normal PNG bounds,
-        # but are released after this crop instead of displacing the cache.
+
+
         if decoded_bytes > MAX_PREVIEW_CACHE_BYTES or MAX_PREVIEW_CACHE_ENTRIES < 1:
             try:
                 yield image
@@ -998,7 +999,7 @@ def preview_frame(definition, project_dir, rotation=0, elapsed_ms=0, *, time_of_
     if not definition["preview_asset"]:
         raise FurnitureValidationError("Attach a local PNG atlas to preview this furniture.")
     frame = frame_at(definition, rotation, elapsed_ms, time_of_day=time_of_day, lights_on=lights_on)
-    # Containment and current file metadata are checked even on cache hits.
+
     with _preview_atlas(_contained(project_dir, definition["preview_asset"])) as image:
         _check_frames(definition, image)
         x, y, width, height = frame["rect"]
@@ -1031,8 +1032,8 @@ def _discovery_children(directory):
 def _discovery_file(root, relative):
     try:
         path = _contained(root, relative)
-        # A regular file inside the known folder is enough for discovery.
-        # Full schema and PNG validation occurs transactionally on import.
+
+
         if path.is_symlink() or not path.is_file():
             return None
         details = path.stat()
@@ -1064,6 +1065,28 @@ def _libraries_in_companion(root):
         pass
 
 
+_INTERIORS_MOD_IDS = frozenset({INTERIORS_MOD_ID.casefold(), "pixelheart.interiors", "meetcute.interiors"})
+
+
+def _is_companion_folder(folder):
+    """Return ``(has_manifest, is_companion)`` without following symlinks."""
+    try:
+        manifest_path = _contained(folder, "manifest.json")
+    except FurnitureValidationError:
+        return False, False
+    if manifest_path.is_symlink():
+        return True, False
+    if not manifest_path.exists():
+        return False, False
+    try:
+        payload = _read_regular(manifest_path, 64 * 1024, "mod manifest")
+        manifest = loads_smapi_json(payload.decode("utf-8-sig"))
+    except (FurnitureValidationError, OSError, UnicodeError, ValueError, RecursionError):
+        return True, False
+    identity = manifest.get("UniqueID") if isinstance(manifest, dict) else None
+    return True, isinstance(identity, str) and identity.strip().casefold() in _INTERIORS_MOD_IDS
+
+
 def _libraries_at_selected_path(selected):
     try:
         root = Path(selected).expanduser().resolve(strict=True)
@@ -1074,7 +1097,7 @@ def _libraries_at_selected_path(selected):
             return
         if not root.is_dir():
             return
-        # A remembered Content Patcher export folder is a known sibling of Mods.
+
         if root.name == "patch export":
             root = root.parent
         yield from _libraries_in_companion(root)
@@ -1089,20 +1112,24 @@ def _libraries_at_selected_path(selected):
                 mods_roots.append(_contained(root, relative))
             except FurnitureValidationError:
                 continue
+        scanned = 0
+        max_folders = MAX_DISCOVERY_ENTRIES * 4
         for mods_root in mods_roots:
-            # Identify a renamed companion by its own manifest. Only immediate
-            # mod folders are inspected; no game saves, projects or user files.
             for folder in _discovery_children(mods_root):
-                try:
-                    manifest_path = _contained(folder, "manifest.json")
-                    if manifest_path.is_symlink():
-                        continue
-                    payload = _read_regular(manifest_path, 64 * 1024, "mod manifest")
-                    manifest = json.loads(payload.decode("utf-8-sig"))
-                    if isinstance(manifest, dict) and manifest.get("UniqueID") == INTERIORS_MOD_ID:
-                        yield from _libraries_in_companion(folder)
-                except (FurnitureValidationError, OSError, UnicodeError, ValueError, RecursionError):
-                    continue
+                scanned += 1
+                if scanned > max_folders:
+                    return
+                has_manifest, is_companion = _is_companion_folder(folder)
+                if is_companion:
+                    yield from _libraries_in_companion(folder)
+                elif not has_manifest:
+                    for nested in _discovery_children(folder):
+                        scanned += 1
+                        if scanned > max_folders:
+                            return
+                        _, nested_companion = _is_companion_folder(nested)
+                        if nested_companion:
+                            yield from _libraries_in_companion(nested)
     except (OSError, ValueError, RuntimeError, TypeError):
         return
 

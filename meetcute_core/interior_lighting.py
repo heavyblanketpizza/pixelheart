@@ -9,7 +9,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageOps
 from .interior_furniture import _preview_atlas, _contained, FurnitureValidationError
 
 
-# Viewing conditions are editor controls, separate from exported game state.
+
 AMBIENT = {"day": (255, 255, 255), "evening": (174, 153, 181), "night": (83, 96, 139)}
 
 
@@ -38,14 +38,14 @@ def apply_preview_lighting(image, data, root, *, time_of_day="day", lights_on=Tr
     for x, y in cells:
         draw.rectangle((x * 16, y * 16, x * 16 + 15, y * 16 + 15), fill=255)
     rgb = image.convert("RGB")
-    # Light restores the underlying artwork, rather than painting an opaque
-    # halo over it. A small shared ceiling allows daylight glints without
-    # letting overlapping lights repeatedly bleach the scene.
+
+
+
     with Image.new("RGB", image.size, (10, 10, 10)) as glint:
         light_ceiling = ImageChops.screen(rgb, glint)
     if time_of_day != "day":
-        # Include structural trim in ambient shading, leaving canvas margins
-        # unchanged so the preview blends into its surrounding viewport.
+
+
         ambient_mask = mask.copy()
         if data.get("room_frame") and data["kind"] == "residence":
             frame_draw = ImageDraw.Draw(ambient_mask)
@@ -68,7 +68,7 @@ def apply_preview_lighting(image, data, root, *, time_of_day="day", lights_on=Tr
                 continue
             if light["when"] == "day" and is_dark or light["when"] == "night" and not is_dark:
                 continue
-            # Daylight through windows remains when artificial lights are off.
+
             if not lights_on and not (definition["kind"] == "window" and light["when"] == "day"):
                 continue
             strength = light["intensity"]
@@ -95,8 +95,8 @@ def apply_preview_lighting(image, data, root, *, time_of_day="day", lights_on=Tr
                             raise FurnitureValidationError("A light mask extends beyond its PNG atlas.")
                         crop = atlas.crop((x, y, x + width, y + height))
                     if light.get("blend") == "overlay":
-                        # Observed sunlight/glow artwork is a translucent
-                        # colored sprite, separate from radial illumination.
+
+
                         local = crop.resize((bounds[2] - bounds[0], bounds[3] - bounds[1]),
                                             Image.Resampling.BILINEAR, box=source_box)
                         crop.close()
@@ -115,8 +115,8 @@ def apply_preview_lighting(image, data, root, *, time_of_day="day", lights_on=Tr
                         continue
                     alpha = crop.getchannel("A")
                     if light.get("mask_channel") == "alpha":
-                        # Some game masks are black RGB; all of their light
-                        # shape is carried by alpha, not luminance.
+
+
                         shape = alpha
                     else:
                         luminance = ImageOps.grayscale(crop)
@@ -125,11 +125,11 @@ def apply_preview_lighting(image, data, root, *, time_of_day="day", lights_on=Tr
                         luminance.close()
                     crop.close()
                 else:
-                    # Bound reusable source-mask memory independently of the
-                    # scene zoom or a large supplied radius.
+
+
                     shape = Image.frombytes("L", source_size, _radial_bytes(source_size[0]))
-                # Resize only the visible fraction, never a 4096px halo for a
-                # small room (or one entirely beyond the canvas).
+
+
                 local = shape.resize((bounds[2] - bounds[0], bounds[3] - bounds[1]),
                                      Image.Resampling.BILINEAR, box=source_box)
                 shape.close()
@@ -151,7 +151,7 @@ def apply_preview_lighting(image, data, root, *, time_of_day="day", lights_on=Tr
                 for temporary in (level, tint, black, emission, region, ceiling, headroom, contribution, lit):
                     temporary.close()
             except (OSError, FurnitureValidationError):
-                # Missing preview art must not make a saved room unreadable.
+
                 continue
     result = rgb.convert("RGBA")
     with image.getchannel("A") as alpha:

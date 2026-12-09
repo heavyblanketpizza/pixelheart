@@ -59,8 +59,8 @@ class InteriorRoomFrameTests(QtTestCase):
                   "bottom_join_left": (230, 230, 80, 255)}
         with Image.new("RGBA", (len(roles) * 16, 16)) as image:
             for index, role in enumerate(roles):
-                # A clear upper half catches compositing errors: the bottom
-                # trim must leave the floor underneath visible.
+
+
                 image.paste(colors[role], (index * 16, 8, index * 16 + 16, 16))
             image.save(directory / "frame.png")
         return {"preview_asset": "frame.png",
@@ -163,7 +163,7 @@ class InteriorRoomFrameTests(QtTestCase):
     def test_spouse_insert_has_no_front_frame_even_when_frame_metadata_exists(self):
         data = self.design("spouse", framed=False)
         residence = self.design()
-        # An otherwise valid embedded frame must never enclose a spouse insert.
+
         data["atlas"] = residence["atlas"]
         data["room_frame"] = residence["room_frame"]
         data = normalize_interior(data)

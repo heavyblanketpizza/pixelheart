@@ -45,9 +45,9 @@ SNAPSHOT_WARNING = (
     "changing mods or game conditions. Code mods, tags from other assets, and "
     "special item behavior can change giftability; verify selected gifts in-game."
 )
-# These objects are handled as courtship/movie actions, not ordinary gifts.
-# Ring objects construct equipment subclasses; litter entries represent world
-# debris. This is an ordinary-gift catalog filter, not CanBeGivenAsGift parity.
+
+
+
 SPECIAL_USE_IDS = {"277", "458", "460", "809"}
 
 

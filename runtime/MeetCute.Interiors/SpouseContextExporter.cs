@@ -8,7 +8,7 @@ using xTile.Tiles;
 
 namespace MeetCute.Interiors;
 
-/// <summary>Exports preview-only farmhouse framing from the installed game.</summary>
+
 internal static class SpouseContextExporter
 {
     private const int Width = 144;
@@ -39,9 +39,9 @@ internal static class SpouseContextExporter
                     for (int x = 0; x < Source.Width; x++)
                     {
                         bool inside = Insert.Contains(x, y);
-                        // The farmhouse owns the lower Front trim. Preserve it
-                        // above the authored insert, without copying any of the
-                        // source room's furniture, floor, wallpaper or actions.
+
+
+
                         bool lowerTrim = inside && name == "Front" && y == Insert.Bottom - 1;
                         if (inside && !lowerTrim) continue;
                         Tile? sourceTile = layer.Tiles[Source.X + x, Source.Y + y];
@@ -96,8 +96,8 @@ internal static class SpouseContextExporter
             long metadataBytes = Encoding.UTF8.GetByteCount(JsonConvert.SerializeObject(context)) + 32;
             if (jsonBytes + metadataBytes > 8 * 1024 * 1024 - 128 * 1024)
                 throw new InvalidDataException("The library reached its context metadata limit.");
-            // Encode both layers before publishing either file, so a missing
-            // source, unsupported map or size limit only omits this context.
+
+
             byte[] backgroundPng = Encode(graphics, background);
             byte[] foregroundPng = Encode(graphics, foreground);
             long pngBytes = backgroundPng.LongLength + foregroundPng.LongLength;
@@ -120,7 +120,7 @@ internal static class SpouseContextExporter
             foreach (string path in created)
             {
                 try { File.Delete(path); }
-                catch { /* Preserve a locked generated file without aborting the library. */ }
+                catch {   }
             }
             if (warnings.Count < 1000)
             {
@@ -133,7 +133,7 @@ internal static class SpouseContextExporter
 
     private static Color Composite(Color source, Color destination)
     {
-        // XNB texture colors use the game's premultiplied AlphaBlend convention.
+
         int inverse = 255 - source.A;
         return new Color(Math.Min(255, source.R + (destination.R * inverse + 127) / 255),
             Math.Min(255, source.G + (destination.G * inverse + 127) / 255),
@@ -143,9 +143,9 @@ internal static class SpouseContextExporter
 
     private static byte[] Encode(GraphicsDevice graphics, Color[] pixels)
     {
-        // MonoGame's SaveAsPng writes GetColorData directly. PNG/PIL expects
-        // straight RGBA, so undo premultiplication after all source-over draws.
-        // See MonoGame.Framework/Platform/Graphics/Texture2D.StbSharp.cs.
+
+
+
         var straight = new Color[pixels.Length];
         for (int index = 0; index < pixels.Length; index++)
         {

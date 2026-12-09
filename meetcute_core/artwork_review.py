@@ -110,7 +110,7 @@ def load_review_sheet(
                 "Missing frames are not generated."
             )
         with decoded.convert("RGBA") as rgba:
-            # A new image has no source metadata (including EXIF or text chunks).
+
             with Image.frombytes("RGBA", rgba.size, rgba.tobytes()) as clean:
                 with clean.getchannel("A") as alpha:
                     blanks = []
@@ -144,7 +144,7 @@ def frame_title(kind: str, index: int) -> str:
 
 
 def _json_script(value: object) -> str:
-    # JSON is script data, not HTML. Escaping '<' also neutralizes '</script>'.
+
     return (json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
             .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
@@ -275,7 +275,7 @@ def render_artwork_review_html(
         "TITLE": escape(str(title)), "APPEARANCE": escape(str(appearance)),
         "TABS": "".join(tabs), "PANELS": "".join(panels), "DATA": _json_script(payload),
     }
-    # Substitute once; user labels resembling a template token stay literal.
+
     return re.sub(r"__(TITLE|APPEARANCE|TABS|PANELS|DATA)__",
                   lambda match: replacements[match.group(1)], _HTML)
 

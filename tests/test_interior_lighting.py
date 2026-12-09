@@ -33,13 +33,13 @@ class InteriorLightingTests(unittest.TestCase):
         with Image.new("RGBA", (64, 32)) as image:
             image.paste((200, 60, 30, 255), (0, 0, 16, 16))
             image.paste((40, 90, 180, 255), (16, 0, 32, 16))
-            # Opaque black must emit no light; transparent white must not emit.
+
             image.paste((255, 255, 255, 255), (32, 0, 40, 16))
             image.paste((0, 0, 0, 255), (40, 0, 48, 16))
             image.paste((255, 255, 255, 0), (48, 0, 56, 16))
             image.paste((128, 128, 128, 255), (56, 0, 64, 16))
             image.paste((255, 255, 255, 255), (32, 16, 48, 32))
-            # Native game masks can store shape only in alpha, with black RGB.
+
             image.paste((0, 0, 0, 255), (48, 16, 56, 32))
             image.paste((0, 0, 0, 0), (56, 16, 64, 32))
             image.paste((200, 100, 50, 128), (0, 16, 8, 32))
@@ -266,7 +266,7 @@ class InteriorLightingTests(unittest.TestCase):
                                          intensity=.5, blend="overlay", when="day")])
         with self.input_image(data) as image:
             with apply_preview_lighting(image, data, self.root, lights_on=False) as result:
-                # RGB tint produces (200, 50, 0); source alpha128 × .5 gives64.
+
                 self.assertEqual(result.getpixel((99, 38)), (146, 108, 96, 97))
                 self.assertEqual(result.getpixel((108, 38)), image.getpixel((108, 38)))
             with apply_preview_lighting(image, data, self.root, time_of_day="night") as night:

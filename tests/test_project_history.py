@@ -190,7 +190,7 @@ class ProjectHistoryTests(unittest.TestCase):
         history.record(project(name="River"), merge_key="name")
         history.record(project(name="River", room_name="Studio"))
         history.undo()
-        history.close_group()  # Persistence failed; mark_saved must not be called.
+        history.close_group()
         self.assertEqual(history.undo_count, 1)
         self.assertEqual(history.redo_count, 1)
         self.assertTrue(history.is_dirty)

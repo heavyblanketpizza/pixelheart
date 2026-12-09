@@ -40,7 +40,7 @@ class CalendarIconTests(QtTestCase):
             for x, y, w, h in SOURCE_RECTS.values():
                 for dy in range(h):
                     for dx in range(w):
-                        # Global coordinates keep overlapping source regions consistent.
+
                         px, py = x + dx, y + dy
                         image.setPixelColor(px, py, QColor(px % 256, py % 256, (px + py) % 256,
                                                           0 if (px + py) % 7 == 0 else 255))
@@ -282,7 +282,7 @@ class CalendarIconTests(QtTestCase):
         original_paint = calendar.icons.paint
 
         def record_paint(painter, kind, bounds):
-            # Do not retain the event's QPainter in mock call arguments.
+
             painted_kinds.add(kind)
             return original_paint(painter, kind, bounds)
 

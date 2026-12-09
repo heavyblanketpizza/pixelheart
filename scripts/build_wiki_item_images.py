@@ -32,9 +32,9 @@ PINNED_TABLE_URL = f"{API_URL}?" + urlencode({
 USER_AGENT = "MeetCute/0.1 (item image metadata generator; no artwork redistribution)"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
-# Naming aliases verified against each item's wiki page and the imageinfo API.
-# Preserves and targeted bait are base representations; instance colors and
-# fish/fruit overlays are not inferred from a base object ID.
+
+
+
 FILE_OVERRIDES = {
     "DriedFruit": "Dried Fruit.png",
     "DriedMushrooms": "Dried Mushrooms.png",

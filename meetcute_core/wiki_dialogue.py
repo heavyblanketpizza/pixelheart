@@ -44,8 +44,8 @@ def _example(trigger, title, when, lesson):
     return {"trigger": trigger, "title": title, "when": when, "lesson": lesson}
 
 
-# Source text must never be added here. These are original explanations of keys
-# and commands documented at DOCUMENTATION_URL.
+
+
 DIALOGUE_TEMPLATES = {
     "abigail": {
         "name": "Abigail",

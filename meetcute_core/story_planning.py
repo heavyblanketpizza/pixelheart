@@ -407,7 +407,7 @@ def apply_story_starter(character, preview, chapter_ids=None):
             event["hearts"] = chapter["hearts"]
             if len(chapter["event_ids"]) == 1:
                 event["name"] = chapter["name"]
-            # All starter output is a draft, even if a caller changed its stage.
+
             event["story"].update(stage="outline", arc_ids=list(chapter["arc_ids"]),
                                    relationship=chapter["phase"] if chapter["phase"] in ("dating", "married") else "any")
             result["events"].append(event)

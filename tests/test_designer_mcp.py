@@ -67,7 +67,7 @@ class ServerProcess:
                 raise AssertionError(f"the server closed stdout before answering {method}; stderr:\n{self.stderr}")
             message = json.loads(line)
             if message.get("id") != self.next_id:
-                continue   # notifications and requests from the server are not what we are waiting for
+                continue
             if "error" in message:
                 raise AssertionError(f"{method} failed: {message['error']}")
             return message["result"]
@@ -103,7 +103,7 @@ class ServerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="meetcute-mcp-"))
         self.addCleanup(shutil.rmtree, self.root, True)
-        self.project = save_project(new_project(), self.root / "Mira")   # a folder stands for its character.json
+        self.project = save_project(new_project(), self.root / "Mira")
         self.server = ServerProcess(self.project)
         self.addCleanup(self.server.close)
         self.initialized = self.server.start()
@@ -111,18 +111,30 @@ class ServerTests(unittest.TestCase):
     def test_introduces_itself_and_lists_every_designer_tool_with_its_schema(self):
         self.assertEqual(self.initialized["serverInfo"]["name"], "meetcute-designer")
         self.assertIn("tools", self.initialized["capabilities"])
+        instructions = self.initialized.get("instructions", "")
+        for name in ("check_character", "write_married_life", "write_conditional_lines", "plan_conditional_routine"):
+            self.assertIn(name, instructions)
+        for detail in ("emote", "pause", "friendship", "choice", "remove", "farmhouse", "draft"):
+            self.assertIn(detail, instructions.lower())
         listed = {tool["name"]: tool for tool in self.server.request("tools/list")["tools"]}
         self.assertEqual(list(listed), [spec.name for spec in tool_specs()])
         for spec in tool_specs():
             self.assertEqual(listed[spec.name]["description"], spec.description)
             self.assertEqual(listed[spec.name]["inputSchema"], spec.input_schema)
+            ann = listed[spec.name]["annotations"]
+            self.assertIs(ann["readOnlyHint"], spec.read_only)
+            self.assertIs(ann["destructiveHint"], not spec.read_only)
 
     def test_set_identity_saves_the_project(self):
+        before_doc = load_project(self.project)
+        before_doc["character"]["updated_at"] = "2020-01-01T00:00:00+00:00"
+        save_project(before_doc, self.project)
         is_error, text = self.server.call("set_identity", {**NULL_IDENTITY, "name": "Mira"})
         self.assertFalse(is_error, text)
         self.assertTrue(text.startswith("Done. Set name"), text)
         character = load_project(self.project)["character"]
         self.assertEqual((character["name"], character["internal_name"]), ("Mira", "NewCharacter"))
+        self.assertNotEqual(character["updated_at"], "2020-01-01T00:00:00+00:00")
 
     def test_an_invalid_line_is_reported_and_never_written(self):
         line = {"when": INTRODUCTION, "text": "Quest time $q 1#yes"}

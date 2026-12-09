@@ -79,7 +79,7 @@ def write_ora(document):
         }
         if layer.reference:
             attributes[_attribute("reference")] = "true"
-        # OpenRaster lists the top layer first.
+
         stack.insert(0, ET.Element("layer", attributes))
     merged = document.flatten()
     thumbnail = merged.copy()

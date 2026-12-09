@@ -103,8 +103,8 @@ def _composite_at(target, image, x, y):
         return None
     region = target.crop(box)
     source = image.crop((box[0] - x, box[1] - y, box[2] - x, box[3] - y))
-    # Over a transparent pixel the result is the source pixel exactly, so a
-    # lifted selection dropped back in place is byte-for-byte unchanged.
+
+
     empty = region.getchannel("A").point(lambda value: 255 if value == 0 else 0)
     blended = region.copy()
     blended.alpha_composite(source)
@@ -158,7 +158,7 @@ class PixelDocument:
         pixels = image.convert("RGBA") if image.mode != "RGBA" else image.copy()
         return cls(pixels.width, pixels.height, [Layer("layer-1", name, pixels)], frame=frame)
 
-    # State ---------------------------------------------------------------
+
 
     @property
     def layers(self):
@@ -195,6 +195,8 @@ class PixelDocument:
 
     @property
     def undo_label(self):
+        if self._edit is not None:
+            return self._edit["label"]
         return self._undo[-1].label if self._undo else None
 
     @property
@@ -236,7 +238,7 @@ class PixelDocument:
             raise PixelError("Choose a layer in this sheet.")
         return index
 
-    # Frames --------------------------------------------------------------
+
 
     @property
     def frame_columns(self):
@@ -259,7 +261,7 @@ class PixelDocument:
             return None
         return y // height * self.frame_columns + x // width
 
-    # Rendering -----------------------------------------------------------
+
 
     def composite(self, box=None, *, include_reference=True):
         """Visible layers, bottom first; references included unless excluded."""
@@ -284,7 +286,7 @@ class PixelDocument:
         colors = self.flatten().getcolors(maxcolors=self.width * self.height) or []
         return [(color, count) for count, color in sorted(colors, key=lambda item: (-item[0], item[1])) if color[3]]
 
-    # History -------------------------------------------------------------
+
 
     def _push(self, step):
         self._undo.append(step)
@@ -344,7 +346,7 @@ class PixelDocument:
         if self._edit is not None:
             self.commit_edit()
 
-    # Pixel edits ---------------------------------------------------------
+
 
     def _check_paintable(self, layer):
         if not layer.visible:
@@ -485,7 +487,7 @@ class PixelDocument:
         self.commit_edit()
         return matched
 
-    # Selection and floating pixels --------------------------------------
+
 
     def set_selection(self, box):
         if box is None:
@@ -502,6 +504,11 @@ class PixelDocument:
         self._settle()
         self.selection = None
 
+    def _clamp_float(self, image, x, y):
+        min_x, max_x = 1 - image.width, self.width - 1
+        min_y, max_y = 1 - image.height, self.height - 1
+        return max(min_x, min(x, max_x)), max(min_y, min(y, max_y))
+
     def _start_float(self, label, pixels, x, y, origin):
         layer = self.active_layer
         self._check_paintable(layer)
@@ -509,6 +516,7 @@ class PixelDocument:
         if origin is not None:
             layer.image.paste(CLEAR, origin)
             self._touch(origin)
+        x, y = self._clamp_float(pixels, x, y)
         self._float = {"image": pixels, "x": x, "y": y, "base": layer.image.copy(), "layer": layer.id,
                        "origin": origin, "drawn": None}
         self._render_float()
@@ -537,6 +545,8 @@ class PixelDocument:
     def paste(self, image, x, y):
         """Float an image over the active layer until it is dropped."""
         pixels = image.convert("RGBA") if image.mode != "RGBA" else image.copy()
+        if pixels.width < 1 or pixels.height < 1:
+            raise PixelError("The pasted image is empty.")
         if pixels.width * pixels.height > MAX_CANVAS_PIXELS:
             raise PixelError("The pasted image is too large for the painter.")
         self._start_float("Paste", pixels, x, y, None)
@@ -544,8 +554,10 @@ class PixelDocument:
     def move_floating(self, dx, dy):
         if self._float is None or (dx == 0 and dy == 0):
             return
-        self._float["x"] += dx
-        self._float["y"] += dy
+        new_x, new_y = self._clamp_float(self._float["image"], self._float["x"] + dx, self._float["y"] + dy)
+        if new_x == self._float["x"] and new_y == self._float["y"]:
+            return
+        self._float["x"], self._float["y"] = new_x, new_y
         self._render_float()
 
     def flip_floating(self, *, horizontal=True):
@@ -594,7 +606,7 @@ class PixelDocument:
         box = self.selection
         return self._region_edit("Delete", box, False, lambda image, region: image.paste(CLEAR, region))
 
-    # Layers ----------------------------------------------------------------
+
 
     def _change(self, label, layers, *, active=None, height=None, merge_key=None):
         self._settle()

@@ -8,8 +8,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from meetcute_designer.anthropic_provider import AnthropicProvider, anthropic_error, anthropic_reply, anthropic_request
-from meetcute_designer.providers import (LocalServerProvider, ProviderError, StreamCancelled, Text, ToolCall, ToolResult,
-                                           Turn, local_error, local_reply, local_request_body)
+from meetcute_designer.providers import (STREAM_RESET, LocalServerProvider, ProviderError, StreamCancelled, StreamRefused,
+                                           Text, ToolCall, ToolResult, Turn, _ThinkStreamFilter, local_error, local_reply,
+                                           local_request_body)
 from meetcute_designer.tools import tool_specs
 
 
@@ -137,10 +138,10 @@ class LocalProviderTests(unittest.TestCase):
         self.assertEqual((reply.content, reply.stop), ([Text("Hi there")], "done"))
 
     def test_reasoning_leaked_before_a_bare_closing_tag_is_dropped(self):
-        # mlx_lm.server's reasoning parser misses the block when the model skips the opening tag.
+
         reply = local_reply(answer("The user wants a greeting.\n</think>\n\nHi there"), "m")
         self.assertEqual(reply.content, [Text("Hi there")])
-        self.assertEqual(reply.raw["message"]["content"], "Hi there")   # the replayed message loses the reasoning too
+        self.assertEqual(reply.raw["message"]["content"], "Hi there")
         self.assertEqual(local_reply(answer("Wait.\n</think>\nNo, a greeting.\n</think>\nHi there"), "m").content, [Text("Hi there")])
 
     def test_a_streamed_leak_is_dropped_once_the_words_have_settled(self):
@@ -157,6 +158,63 @@ class LocalProviderTests(unittest.TestCase):
         reply = local_reply(answer("<think>\nThe user wants a greeting.\n</think>\n\nHi there"), "m")
         self.assertEqual(reply.content, [Text("Hi there")])
         self.assertEqual(reply.raw["message"]["content"], "Hi there")
+
+    def test_unclosed_think_on_truncated_length_reply_is_stripped(self):
+        payload = {"choices": [{"finish_reason": "length", "message": {"content": "<think>\nLong chain of thought cut off"}}]}
+        reply = local_reply(payload, "m")
+        self.assertEqual(reply.stop, "length")
+        self.assertEqual(reply.content, [])
+        self.assertEqual(reply.raw["message"]["content"], "")
+
+    def test_streaming_filters_think_blocks_across_chunks(self):
+        stream = FakeStream([
+            chunk({"content": "<thi"}),
+            chunk({"content": "nk>\nSecret reasoning about NPC.\n</thi"}),
+            chunk({"content": "nk>\n\nHello "}),
+            chunk({"content": "world!"}),
+            chunk({}, finish_reason="stop"),
+            "data: [DONE]\n",
+        ])
+        heard = []
+        with patch("meetcute_designer.providers.urlopen", return_value=stream):
+            reply = self.provider.complete(system="S", tools=[], turns=self.turns[:1], on_text=heard.append)
+        streamed = "".join(heard)
+        self.assertNotIn("Secret reasoning", streamed)
+        self.assertNotIn("<think>", streamed)
+        self.assertNotIn("</think>", streamed)
+        self.assertEqual(streamed, "Hello world!")
+        self.assertEqual(reply.content, [Text("Hello world!")])
+
+    def test_omitted_tool_call_id_and_dict_arguments_match_in_raw_replay(self):
+        payload = {"choices": [{"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [
+            {"type": "function", "function": {"name": "read_character", "arguments": {"section": "full"}}}
+        ]}}]}
+        reply = local_reply(payload, "m")
+        self.assertEqual(reply.content, [ToolCall("call_0", "read_character", {"section": "full"})])
+        raw_call = reply.raw["message"]["tool_calls"][0]
+        self.assertEqual(raw_call["id"], "call_0")
+        self.assertEqual(raw_call["function"]["arguments"], '{"section": "full"}')
+        turns = self.turns[:1] + [Turn("assistant", reply.content, raw=reply.raw), Turn("user", [ToolResult("call_0", "ok")])]
+        replayed = local_request_body("m", "S", [], turns)["messages"]
+        self.assertEqual(replayed[2]["tool_calls"][0]["id"], replayed[3]["tool_call_id"])
+
+    def test_rate_limit_http_200_error_body_and_check_timeout_wording(self):
+        exc = http_error(429, b'{"error": {"message": "Slow down"}}')
+        error = local_error(exc, "http://localhost:8080/v1", "qwen2.5:7b")
+        exc.close()
+        self.assertEqual((error.kind, error.message), ("rate_limit", "Slow down"))
+
+        with patch("meetcute_designer.providers.urlopen", return_value=FakeResponse({"error": {"message": "Context exceeded"}})):
+            with self.assertRaises(ProviderError) as caught:
+                self.provider.complete(system="S", tools=[], turns=self.turns[:1])
+        self.assertEqual(caught.exception.kind, "server")
+        self.assertIn("Context exceeded", caught.exception.message)
+
+        with patch("meetcute_designer.providers.urlopen", side_effect=TimeoutError()):
+            with self.assertRaises(ProviderError) as timeout_err:
+                self.provider.check()
+        self.assertIn("10 seconds", timeout_err.exception.message)
+        self.assertNotIn("5 minutes", timeout_err.exception.message)
 
     def test_words_without_a_think_tag_are_left_alone(self):
         reply = local_reply(answer("\nHi there.\n\nI think the gifts are set."), "m")
@@ -210,11 +268,70 @@ class LocalProviderTests(unittest.TestCase):
     def test_check_lists_models(self):
         with patch("meetcute_designer.providers.urlopen", return_value=FakeResponse({"data": [{"id": "qwen2.5:7b"}, {"id": "llama3"}]})) as opened:
             self.assertEqual(self.provider.check(), "Connected · 2 models available")
-        self.assertEqual(opened.call_args.kwargs["timeout"], 10.0)   # a check must not hang for five minutes
+        self.assertEqual(opened.call_args.kwargs["timeout"], 10.0)
         with patch("meetcute_designer.providers.urlopen", return_value=FakeResponse({"data": [{"id": "/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf"}]})):
             self.assertEqual(self.provider.check(),
                              "Connected · serving /models/Qwen2.5-7B-Instruct-Q4_K_M.gguf · the model field doesn't match it, "
                              "which llama-server ignores but mlx_lm.server needs.")
+
+    def test_bare_think_close_resets_think_stream_filter_cleanly(self):
+        tf = _ThinkStreamFilter()
+        self.assertEqual(tf.feed("Thought\n</think>\n\nHello"), "Hello")
+        self.assertTrue(tf.consume_reset())
+        self.assertFalse(tf.consume_reset())
+
+        stream = FakeStream([
+            chunk({"content": "Leaked thought"}),
+            chunk({"content": " still thinking</thi"}),
+            chunk({"content": "nk>\n\nVisible "}),
+            chunk({"content": "reply."}),
+            chunk({}, finish_reason="stop"),
+            "data: [DONE]\n",
+        ])
+        heard = []
+        with patch("meetcute_designer.providers.urlopen", return_value=stream):
+            reply = self.provider.complete(system="S", tools=[], turns=self.turns[:1], on_text=heard.append)
+        self.assertIn(STREAM_RESET, heard)
+        reset_idx = heard.index(STREAM_RESET)
+        self.assertEqual("".join(heard[reset_idx + 1:]), "Visible reply.")
+        self.assertEqual(reply.content, [Text("Visible reply.")])
+
+    def test_local_error_stream_word_boundary_ignores_upstream_and_downstream(self):
+        upstream_exc = http_error(400, b'{"error": {"message": "upstream gateway rejected payload"}}')
+        upstream_err = local_error(upstream_exc, "http://localhost:8080/v1", "qwen2.5:7b")
+        upstream_exc.close()
+        self.assertNotIsInstance(upstream_err, StreamRefused)
+        self.assertEqual(upstream_err.kind, "server")
+
+        streaming_exc = http_error(400, b'{"error": {"message": "streaming mode not supported"}}')
+        streaming_err = local_error(streaming_exc, "http://localhost:8080/v1", "qwen2.5:7b")
+        streaming_exc.close()
+        self.assertIsInstance(streaming_err, StreamRefused)
+
+    def test_local_provider_abort_closes_active_response_and_raises_stream_cancelled(self):
+        class AbortableLocalStream(FakeStream):
+            def __init__(self, lines, provider):
+                super().__init__(lines)
+                self._provider = provider
+                self.close_calls = 0
+
+            def close(self):
+                self.close_calls += 1
+                self.closed = True
+
+            def __iter__(self):
+                yield self._lines.pop(0)
+                self._provider.abort()
+                if self.closed:
+                    raise ValueError("I/O operation on closed file")
+                yield from self._lines
+
+        stream = AbortableLocalStream([chunk({"content": "Hel"}), chunk({"content": "lo"}), "data: [DONE]\n"], self.provider)
+        with patch("meetcute_designer.providers.urlopen", return_value=stream):
+            with self.assertRaises(StreamCancelled):
+                self.provider.complete(system="S", tools=[], turns=self.turns[:1], on_text=lambda _: None)
+        self.assertGreaterEqual(stream.close_calls, 1)
+        self.assertTrue(stream.closed)
 
 
 class FakeMessageStream:
@@ -322,13 +439,41 @@ class AnthropicProviderTests(unittest.TestCase):
         self.assertEqual(client.options, {"timeout": 10.0})
 
     def test_pause_turn_is_resumed_once(self):
-        paused = SimpleNamespace(content=[block(type="text", text="One sec.")], stop_reason="pause_turn", stop_details=None, usage=None)
-        final = SimpleNamespace(content=[block(type="text", text="Done.")], stop_reason="end_turn", stop_details=None, usage=None)
+        paused = SimpleNamespace(content=[block(type="text", text="One sec.")], stop_reason="pause_turn", stop_details=None,
+                                 usage=SimpleNamespace(input_tokens=10, output_tokens=4))
+        final = SimpleNamespace(content=[block(type="text", text="Done.")], stop_reason="end_turn", stop_details=None,
+                                usage=SimpleNamespace(input_tokens=12, output_tokens=6))
         client = FakeAnthropic(responses=[paused, final])
         reply = AnthropicProvider(model="m", client=client).complete(system="S", tools=[], turns=[Turn("user", [Text("hi")])])
-        self.assertEqual(reply.content, [Text("Done.")])
+        self.assertEqual(reply.content, [Text("One sec."), Text("Done.")])
+        self.assertEqual(reply.usage, {"input_tokens": 22, "output_tokens": 10})
+        self.assertEqual(reply.raw["content"], [*paused.content, *final.content])
         self.assertEqual(client.kwargs["messages"][-1], {"role": "assistant", "content": paused.content})
         self.assertEqual(len(client.streams), 2)
+
+    def test_pause_turn_multiple_continuations_never_append_consecutive_assistant_messages(self):
+        p1 = SimpleNamespace(content=[block(type="text", text="Part 1. ")], stop_reason="pause_turn", stop_details=None,
+                             usage=SimpleNamespace(input_tokens=10, output_tokens=3))
+        p2 = SimpleNamespace(content=[block(type="text", text="Part 2. ")], stop_reason="pause_turn", stop_details=None,
+                             usage=SimpleNamespace(input_tokens=11, output_tokens=4))
+        final = SimpleNamespace(content=[block(type="text", text="Part 3.")], stop_reason="end_turn", stop_details=None,
+                                usage=SimpleNamespace(input_tokens=12, output_tokens=5))
+        seen_messages = []
+
+        class RecordingAnthropic(FakeAnthropic):
+            def _stream(self, **kwargs):
+                seen_messages.append(list(kwargs["messages"]))
+                return super()._stream(**kwargs)
+
+        client = RecordingAnthropic(responses=[p1, p2, final])
+        reply = AnthropicProvider(model="m", client=client).complete(system="S", tools=[], turns=[Turn("user", [Text("hi")])])
+        self.assertEqual(reply.content, [Text("Part 1. "), Text("Part 2. "), Text("Part 3.")])
+        self.assertEqual(reply.usage, {"input_tokens": 33, "output_tokens": 12})
+        self.assertEqual(len(seen_messages), 3)
+        self.assertEqual([m["role"] for m in seen_messages[0]], ["user"])
+        self.assertEqual([m["role"] for m in seen_messages[1]], ["user", "assistant"])
+        self.assertEqual([m["role"] for m in seen_messages[2]], ["user", "assistant"])
+        self.assertEqual(seen_messages[2][1]["content"], [*p1.content, *p2.content])
 
     def test_stop_mid_stream_passes_through_untouched(self):
         client = FakeAnthropic(events=[block(type="text", text="Hi ")])
@@ -373,7 +518,7 @@ class AnthropicProviderTests(unittest.TestCase):
 
     def test_missing_sdk_is_not_configured_at_first_use_not_at_startup(self):
         with patch.dict(sys.modules, {"anthropic": None}):
-            provider = AnthropicProvider(model="m")        # the SDK import waits until it is needed
+            provider = AnthropicProvider(model="m")
             with self.assertRaises(ProviderError) as caught:
                 provider.check()
         self.assertEqual(caught.exception.kind, "not_configured")

@@ -40,8 +40,8 @@ def container(reader, data, compression=None):
     flags = 0
     packed = body
     if compression == 'lzx':
-        # A valid LZX uncompressed block, split into XNB frames while retaining
-        # the block's remaining byte count across frames.
+
+
         flags = 0x80
         bitstream = '0' + '011' + f'{len(body):024b}'
         bitstream += '0' * ((16 - len(bitstream) % 16) % 16)
@@ -98,8 +98,8 @@ class XnbPreviewTests(unittest.TestCase):
     def test_lzx_verbatim_and_aligned_huffman_matches(self):
         from meetcute_core.xnb_preview import _lzx
         for kind in (1, 2):
-            # A compact handcrafted tree emits A..P, then a two-byte match
-            # sixteen bytes back. It exercises both offset coding modes.
+
+
             bits = '0' + f'{kind:03b}' + f'{18:024b}'
             if kind == 2:
                 bits += '011' * 8

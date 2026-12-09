@@ -31,7 +31,7 @@ public sealed class PlacementData
     [JsonProperty("held_item")] public HeldItemData? HeldItem { get; set; }
 }
 
-/// <summary>One native tabletop decoration supplied with its initial table placement.</summary>
+
 public sealed class HeldItemData
 {
     [JsonProperty("item_id")] public string ItemId { get; set; } = "";

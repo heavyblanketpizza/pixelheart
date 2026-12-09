@@ -350,7 +350,7 @@ class InteriorWorldPageTests(QtTestCase):
         self.extra_widgets.append(self.window.story)
         self.window.events = self.window.story.events
         self.window.story.load(character)
-        # The document intentionally has stale content; edits exist in the UI.
+
         self.assertNotEqual(self.window.document["character"]["events"], character["events"])
         self.accept_design(design)
         for snapshot in (self.window.document["character"], {
@@ -522,6 +522,341 @@ class InteriorWorldPageTests(QtTestCase):
             constructor.assert_called_once()
         self.assertEqual(len(self.page.world["locations"]), 32)
         self.assertEqual(self.page.location_index, 3)
+
+    def test_copy_history_assets_preserves_ora_layer_files_before_cleanup(self):
+        from PIL import Image
+        from meetcute_core.interiors import import_atlas
+        from meetcute_core.pixel_layers import blank_painting, load_layers, save_layers
+        from meetcute_core.pixel_raster import brush_mask
+        draft_file = self.page._history_project_file()
+        draft_root = draft_file.parent
+        doc = blank_painting("tilesheet", 32, 16)
+        doc.add_layer("Detail")
+        doc.begin_edit("Pencil")
+        doc.paint(brush_mask([(2, 2)], 1, (32, 16)), (200, 40, 40, 255))
+        doc.commit_edit()
+        png_path = self.root / "painted-tiles.png"
+        doc.flatten().save(png_path)
+        png_bytes = png_path.read_bytes()
+        atlas = import_atlas(png_path, draft_root)
+        save_layers(draft_root, doc, png_bytes)
+        self.assertIsNotNone(load_layers(draft_root, png_bytes))
+        self.page.add_location()
+        design = new_interior()
+        design["atlas"] = atlas
+        self.page.world["locations"][0]["interior"] = design
+        target = self.root / "saved_project" / "character.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(self.page.copy_history_assets(target))
+        self.page.reset_history_resources()
+        restored = load_layers(target.parent, png_bytes)
+        self.assertIsNotNone(restored)
+        self.assertEqual([layer.name for layer in restored.layers], ["Layer 1", "Detail"])
+
+    def test_open_settings_on_untouched_residence_draft_materializes_and_opens_entrance_form(self):
+        from PySide6.QtCore import QSettings
+        self.addCleanup(self.page.reset_workspace)
+        settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
+        with patch("meetcute.interior_editor.game_import_settings", return_value=settings):
+            self.page.activate_workspace()
+        self.assertIsNotNone(self.page.interior_editor)
+        self.assertEqual(self.page.world["locations"], [])
+        self.page.open_settings(connection=True)
+        self.assertTrue(self.page.settings_dialog.isVisible())
+        self.assertEqual(len(self.page.world["locations"]), 1)
+        self.assertEqual(self.page.detail_stacks[self.page.location_panel].currentIndex(), 0)
+        self.assertTrue(self.page.connection_button.isChecked())
+        self.assertFalse(self.page.warps_card.isHidden())
+        self.assertEqual(self.page.readiness.property("tone"), "warning")
+        self.assertFalse(self.window.errors)
+        self.page.settings_dialog.close()
+
+    def test_world_page_flush_disposes_patio_and_open_issue_and_doorway_switch_workspace(self):
+        from PySide6.QtCore import QSettings
+        from meetcute.game_connection import game_connection
+        self.addCleanup(self.page.reset_workspace)
+        settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
+        self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=settings))
+        self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=settings))
+        # Activate patio tab, then verify flush_editor disposes it and disconnects game_connection.changed
+        self.page.room_switch.setCurrentIndex(2)
+        patio = self.page.patio_editor
+        self.assertIsNotNone(patio)
+        self.assertTrue(self.page.flush_editor())
+        self.assertIsNone(self.page.patio_editor)
+        self.assertTrue(patio._disposed)
+        with patch("meetcute.patio_editor.game_folder", side_effect=AssertionError("disposed patio must not refresh")):
+            game_connection().changed.emit()
+        # Add a residence, switch to catalogue workspace (index 1), verify open_issue switches back to rooms (0)
+        self.page.add_location()
+        record = self.page.world["locations"][0]
+        record.update(name="Home", internal_name="Home", interior=new_interior())
+        self.page.select_location(0)
+        self.page.assign_home()
+        self.page.home_switch.setCurrentIndex(1)
+        self.assertEqual(self.page.home_stack.currentIndex(), 1)
+        self.page.open_issue("world.locations.0.interior")
+        self.assertEqual(self.page.home_switch.currentIndex(), 0)
+        self.assertEqual(self.page.home_stack.currentIndex(), 0)
+        self.assertIsNotNone(self.page.interior_editor)
+        # Switch to patio and catalogue, then call edit_doorway -> must switch to rooms (0), dispose patio, open residence entry tool
+        self.page.room_switch.setCurrentIndex(2)
+        self.assertIsNotNone(self.page.patio_editor)
+        self.page.home_switch.blockSignals(True)
+        self.page.home_switch.setCurrentIndex(1)
+        self.page.home_switch.blockSignals(False)
+        self.page.home_stack.setCurrentIndex(1)
+        self.page.select_location(0)
+        self.page.edit_doorway()
+        self.assertEqual(self.page.home_switch.currentIndex(), 0)
+        self.assertEqual(self.page.home_stack.currentIndex(), 0)
+        self.assertIsNone(self.page.patio_editor)
+        self.assertIsNotNone(self.page.interior_editor)
+        self.assertEqual(self.page.interior_editor.tool.currentData(), "entry")
+
+    def test_patio_editor_lifecycle_confirmation_and_animation_controls(self):
+        from PIL import Image
+        from PySide6.QtWidgets import QMessageBox
+        from meetcute.patio_editor import PatioEditor
+        project = save_project(new_project(), self.root / "patio_ux" / "character.json")
+        sprite = self.root / "patio-sprite.png"
+        Image.new("RGBA", (64, 128), (180, 100, 90, 255)).save(sprite)
+        editor = PatioEditor(None, project, self.window.document["character"], sprite_path=sprite)
+        self.extra_widgets.append(editor)
+        editor.start_empty()
+        editor.activity.setCurrentIndex(editor.activity.findData("animate"))
+        editor.add_frame(1)
+        editor.add_frame(2)
+        editor.add_frame(3)
+        # Frame reorder moves selected frame left/right cleanly
+        editor.frame_list.setCurrentRow(1)
+        editor.move_frame_left_button.click()
+        self.assertEqual([f[0] for f in editor.patio["animation"]["frames"]], [2, 1, 3])
+        self.assertEqual(editor.frame_list.currentRow(), 0)
+        editor.move_frame_right_button.click()
+        self.assertEqual([f[0] for f in editor.patio["animation"]["frames"]], [1, 2, 3])
+        self.assertEqual(editor.frame_list.currentRow(), 1)
+        # Offset nudge + reset button
+        editor.offset_x.setValue(6)
+        editor.offset_y.setValue(-4)
+        self.assertTrue(editor.reset_offset_button.isEnabled())
+        editor.reset_offset_button.click()
+        self.assertEqual(editor.patio["animation"]["offset"], [0, 0])
+        self.assertFalse(editor.reset_offset_button.isEnabled())
+        # Timer runs when visible, pauses on hideEvent, resumes on showEvent if playing, stays stopped when paused
+        editor.show()
+        self.app.processEvents()
+        self.assertTrue(editor.preview_timer.isActive())
+        editor.hide()
+        self.assertFalse(editor.preview_timer.isActive())
+        editor.show()
+        self.app.processEvents()
+        self.assertTrue(editor.preview_timer.isActive())
+        editor.play_preview_button.click()
+        self.assertEqual(editor.play_preview_button.text(), "Play")
+        self.assertFalse(editor.preview_timer.isActive())
+        editor.hide()
+        editor.show()
+        self.app.processEvents()
+        self.assertFalse(editor.preview_timer.isActive())
+        # Non-empty patio asks confirmation before wiping
+        with patch("meetcute.patio_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.No) as ask:
+            editor.remove_patio()
+        ask.assert_called_once()
+        self.assertIsNotNone(editor.patio)
+        with patch("meetcute.patio_editor.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as ask:
+            editor.remove_patio()
+        ask.assert_called_once()
+        self.assertIsNone(editor.patio)
+
+    def test_location_picker_custom_selection_clears_value_and_emits_changed_and_readiness_tones(self):
+        from meetcute.location_picker import MapSelector
+        selector = MapSelector("Town")
+        self.extra_widgets.append(selector)
+        spy = QSignalSpy(selector.changed)
+        selector.combo.setCurrentIndex(selector.custom_index)
+        self.assertEqual(selector.value(), "")
+        self.assertEqual(spy.count(), 1)
+        self.assertNotIn("Pelican Town", selector.hint.text())
+        # Readiness and connection_error semantic tones
+        from meetcute_core.interiors import doorway_exit, ensure_doorway
+        self.page.add_location()
+        design = ensure_doorway(new_interior())
+        sheet = self.root / "tone-tiles.png"
+        from PIL import Image
+        Image.new("RGBA", (16, 16), (90, 80, 70, 255)).save(sheet)
+        design["atlas"] = {"asset": "tone-tiles.png", "columns": 1, "tile_count": 1}
+        record = self.page.world["locations"][0]
+        record.update(name="House", internal_name="House", interior=design,
+                      entry_x=design["entry"][0], entry_y=design["entry"][1],
+                      exit_x=doorway_exit(design)[0], exit_y=doorway_exit(design)[1])
+        self.window.project_file = self.root / "character.json"
+        record["entrance"]["confirmed"] = False
+        self.page.select_location(0)
+        self.assertEqual(self.page.readiness.property("tone"), "warning")
+        # Invalid entrance (same trigger and return) -> connection_error has tone="error"
+        self.page.entrance_fields["arrival_x"].setValue(self.page.entrance_fields["x"].value())
+        self.page.entrance_fields["arrival_y"].setValue(self.page.entrance_fields["y"].value())
+        self.page.confirm_entrance()
+        self.assertFalse(self.page.connection_error.isHidden())
+        self.assertEqual(self.page.connection_error.property("tone"), "error")
+        # Valid entrance -> readiness transitions to tone="success"
+        self.page.entrance_fields["arrival_y"].setValue(self.page.entrance_fields["y"].value() + 1)
+        self.page.confirm_entrance()
+        self.assertEqual(self.page.readiness.property("tone"), "success", self.page.readiness.text())
+
+    def test_patio_editor_palette_exits_erase_start_over_resets_activity_and_source_restores(self):
+        from PIL import Image
+        from meetcute.patio_editor import PatioEditor
+        project = save_project(new_project(), self.root / "patio_proj" / "character.json")
+        sheet = self.root / "patio-sheet.png"
+        Image.new("RGBA", (32, 16), (80, 140, 90, 255)).save(sheet)
+        sprite = self.root / "npc-sprite.png"
+        Image.new("RGBA", (64, 128), (220, 120, 80, 255)).save(sprite)
+        editor = PatioEditor(None, project, self.window.document["character"], sprite_path=sprite)
+        self.extra_widgets.append(editor)
+        editor.start_empty()
+        self.assertTrue(editor.open_own_sheet(str(sheet)))
+        # Picking a tile exits Erase or Standing spot mode back to Paint
+        editor.set_tool("erase")
+        self.assertEqual(editor.tool, "erase")
+        editor.palette.select(1, 0)
+        self.assertEqual(editor.tool, "paint")
+        self.assertTrue(editor.tool_buttons["paint"].isChecked())
+        editor.set_tool("stand")
+        editor.palette.select(0, 0)
+        self.assertEqual(editor.tool, "paint")
+        # Start over resets activity from animate back to stand when frames are empty
+        editor.activity.setCurrentIndex(editor.activity.findData("animate"))
+        editor.add_frame(0)
+        self.assertEqual(editor.activity.currentData(), "animate")
+        editor.start_empty()
+        self.assertEqual(editor.activity.currentData(), "stand")
+        self.assertTrue(editor.animation_panel.isHidden())
+        # Canvas area height stays compact so controls remain visible
+        self.assertLessEqual(editor.canvas_area.minimumHeight(), 340)
+        # Sprite loaded onto PatioCanvas renders cleanly
+        self.assertFalse(editor.canvas.sprite.isNull())
+        editor.canvas.grab()
+        # view_state preserves source on restoration
+        saved_view = editor.view_state()
+        self.assertEqual(saved_view["source"], "Your tilesheet")
+        reopened = PatioEditor(editor.patio, project, self.window.document["character"], view=saved_view)
+        self.extra_widgets.append(reopened)
+        self.assertEqual(reopened.source.currentText(), "Your tilesheet")
+
+    def test_map_workshop_palette_exits_erase_checks_release_button_and_supports_redo(self):
+        from PIL import Image
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from meetcute.map_workshop import MapWorkshop
+        project = save_project(new_project(), self.root / "map_proj" / "character.json")
+        sheet = self.root / "map-sheet.png"
+        Image.new("RGBA", (32, 16), (110, 150, 95, 255)).save(sheet)
+        dialog = MapWorkshop(project)
+        self.extra_widgets.append(dialog)
+        dialog.set_preset("spouse_room")
+        dialog.load_tilesheet(sheet)
+        # Picking a tile from TilesetPalette exits Erase mode back to Paint
+        dialog.tool.setCurrentIndex(dialog.tool.findData("erase"))
+        self.assertEqual(dialog.canvas.tool, "erase")
+        press = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(42, 8),
+            QPointF(42, 8),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        dialog.palette.mousePressEvent(press)
+        self.assertEqual(dialog.tool.currentData(), "paint")
+        self.assertEqual(dialog.canvas.tool, "paint")
+        self.assertEqual(dialog.canvas.tile, 2)
+        # Releasing RightButton during a LeftButton drag must not end the stroke prematurely
+        history_before = len(dialog.draft.history)
+        cell = 16 * dialog.canvas.scale
+        p0 = QPointF(cell + 4, cell + 4)
+        p1 = QPointF(2 * cell + 4, cell + 4)
+        dialog.canvas.mousePressEvent(QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress, p0, p0,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        dialog.canvas.mouseReleaseEvent(QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease, p0, p0,
+            Qt.MouseButton.RightButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        dialog.canvas.mouseMoveEvent(QMouseEvent(
+            QMouseEvent.Type.MouseMove, p1, p1,
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        dialog.canvas.mouseReleaseEvent(QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease, p1, p1,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+        ))
+        # Both tiles should be in a single undo entry
+        self.assertEqual(len(dialog.draft.history), history_before + 1)
+        self.assertEqual(dialog.draft.layers["Back"][1 * 6 + 1], 2)
+        self.assertEqual(dialog.draft.layers["Back"][1 * 6 + 2], 2)
+        self.assertTrue(dialog.undo_button.isEnabled())
+        self.assertFalse(dialog.redo_button.isEnabled())
+        # Undo + Redo restores tiles and updates button states
+        dialog.undo()
+        self.assertEqual(dialog.draft.layers["Back"][1 * 6 + 1], 0)
+        self.assertEqual(dialog.draft.layers["Back"][1 * 6 + 2], 0)
+        self.assertTrue(dialog.redo_button.isEnabled())
+        dialog.redo()
+        self.assertEqual(dialog.draft.layers["Back"][1 * 6 + 1], 2)
+        self.assertEqual(dialog.draft.layers["Back"][1 * 6 + 2], 2)
+        self.assertFalse(dialog.redo_button.isEnabled())
+        # New edit clears redo history
+        dialog.undo()
+        self.assertTrue(dialog.redo_button.isEnabled())
+        dialog.fill_layer()
+        self.assertFalse(dialog.redo_button.isEnabled())
+
+    def test_map_workshop_uses_natural_columns_resets_coords_on_leave_and_fits_768p(self):
+        from PIL import Image
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from meetcute.map_workshop import MapWorkshop, TilesetPalette
+        project = save_project(new_project(), self.root / "map_cols" / "character.json")
+        # 12 columns × 2 rows tilesheet (192×32 px)
+        wide_sheet = self.root / "wide-sheet.png"
+        Image.new("RGBA", (192, 32), (100, 140, 120, 255)).save(wide_sheet)
+        dialog = MapWorkshop(project)
+        self.extra_widgets.append(dialog)
+        # Initial height fits comfortably on 1366x768 displays (<= 720px)
+        self.assertLessEqual(dialog.height(), 720)
+        dialog.load_tilesheet(wide_sheet)
+        # Palette preserves natural 12-column sheet layout with scrolling
+        self.assertEqual(dialog.palette.columns, 12)
+        self.assertEqual(dialog.palette.width(), 12 * TilesetPalette.CELL)
+        self.assertEqual(dialog.palette.height(), 2 * TilesetPalette.CELL)
+        # Clicking column 10, row 0 selects tile 11
+        click = QMouseEvent(
+            QMouseEvent.Type.MouseButtonPress,
+            QPointF(10 * TilesetPalette.CELL + 5, 5),
+            QPointF(10 * TilesetPalette.CELL + 5, 5),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        dialog.palette.mousePressEvent(click)
+        self.assertEqual(dialog.canvas.tile, 11)
+        # Hover updates coordinates; leaveEvent resets coordinate readout
+        cell = 16 * dialog.canvas.scale
+        move = QMouseEvent(
+            QMouseEvent.Type.MouseMove,
+            QPointF(2 * cell + 4, 3 * cell + 4),
+            QPointF(2 * cell + 4, 3 * cell + 4),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        dialog.canvas.mouseMoveEvent(move)
+        self.assertIn("Tile X 2", dialog.position.text())
+        dialog.canvas.leaveEvent(QEvent(QEvent.Type.Leave))
+        self.assertEqual(dialog.position.text(), dialog._DEFAULT_POSITION_TEXT)
 
 
 if __name__ == "__main__":

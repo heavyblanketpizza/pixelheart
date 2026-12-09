@@ -60,7 +60,7 @@ class ArtworkTemplateTests(QtTestCase):
             self.template[kind + "_source"] = {"asset": asset, "sha256": hashlib.sha256(self.template[kind].read_bytes()).hexdigest()}
 
     def tearDown(self):
-        # Always release synthetic workers, including after a failed assertion.
+
         for release in self.release_events:
             release.set()
         for dialog in reversed(self.dialogs):
@@ -402,6 +402,177 @@ class ArtworkTemplateTests(QtTestCase):
                     self.window.artwork.save_png_copy("portrait")
                 self.assertEqual(source.read_bytes(), payload)
                 self.assertIn("separate file", self.errors.call_args.args[1])
+
+    def test_artwork_page_primary_cta_tab_markers_source_history_paint_warning_and_drop(self):
+        from PySide6.QtCore import QMimeData, QPoint, QPointF, QUrl, Qt
+        from PySide6.QtGui import QDragEnterEvent, QDropEvent
+        from PySide6.QtWidgets import QMessageBox
+        from meetcute.pixel_painter import PixelPainterDialog
+        self.assertTrue(self.window.save_to(self.file))
+        page = self.window.artwork
+        page.refresh()
+        self.assertFalse(page.review_button.isEnabled())
+        self.assertEqual(page.cards["portrait"]["upload"].objectName(), "primary")
+        self.assertEqual(page.cards["sprite"]["upload"].objectName(), "primary")
+        self.assertEqual(page.review_button.objectName(), "")
+        # Drag-and-drop PNG onto portrait card
+        portrait = self.make_png("drop-portrait.png", (128, 192), (50, 90, 140, 255))
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(portrait))])
+        frame = page.cards["portrait"]["frame"]
+        enter = QDragEnterEvent(QPoint(10, 10), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(frame, enter)
+        self.assertTrue(enter.isAccepted())
+        drop = QDropEvent(QPointF(10, 10), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(frame, drop)
+        self.assertTrue(page.review_button.isEnabled())
+        self.assertEqual(page.cards["portrait"]["upload"].objectName(), "")
+        self.assertEqual(page.cards["sprite"]["upload"].objectName(), "primary")
+        # Seasonal tab marker updates when override is applied and source_history is preserved on apply_template
+        page.select_appearance("spring")
+        self.assertTrue(page.apply_template(self.template))
+        spring_index = next(i for i in range(page.appearance_tabs.count()) if page.appearance_tabs.tabData(i) == "spring")
+        winter_index = next(i for i in range(page.appearance_tabs.count()) if page.appearance_tabs.tabData(i) == "winter")
+        self.assertEqual(page.appearance_tabs.tabText(spring_index), "Spring •")
+        self.assertEqual(page.appearance_tabs.tabText(winter_index), "Winter")
+        previous_source = deepcopy(self.window.document["artwork"]["variants"]["spring"]["portrait"]["source"])
+        second = deepcopy(self.template)
+        second["id"] = "haley"
+        second["portrait_source"] = {**second["portrait_source"], "asset": "Portraits/Haley"}
+        second["sprite_source"] = {**second["sprite_source"], "asset": "Characters/Haley"}
+        self.assertTrue(page.apply_template(second))
+        self.assertEqual(self.window.document["artwork"]["variants"]["spring"]["portrait"]["source_history"], [previous_source])
+        # Painting while Original is selected when a painted version already exists warns first
+        record = self.window.document["artwork"]["variants"]["spring"]["portrait"]
+        record["painted"] = record["original"]
+        record["selected"] = "original"
+        page.refresh()
+        with patch("meetcute.artwork_page.QMessageBox.question", return_value=QMessageBox.StandardButton.Cancel) as warned, \
+                patch.object(PixelPainterDialog, "exec") as painter:
+            page.paint("portrait")
+        warned.assert_called_once()
+        painter.assert_not_called()
+
+    def test_template_dialog_reenables_load_from_empty_game_mode_and_auto_previews_villagers(self):
+        with patch("meetcute.artwork_templates.game_connection") as conn, \
+                patch("meetcute.artwork_templates.game_villagers", return_value=[]):
+            conn.return_value.content_root.return_value = self.root
+            dialog = ArtworkTemplateDialog("Default", self.window.artwork)
+            self.dialogs.append(dialog)
+            self.assertTrue(dialog.game_mode())
+            self.assertFalse(dialog.load_button.isEnabled())
+            dialog.source_choice.setCurrentIndex(dialog.source_choice.findData("export"))
+            self.assertFalse(dialog.game_mode())
+            self.assertTrue(dialog.load_button.isEnabled())
+        # Auto-preview in game mode cancels in-flight worker cleanly on dropdown switch
+        started = threading.Event()
+        release = threading.Event()
+        self.release_events.append(release)
+        second_template = {**self.template, "id": "haley", "name": "Haley"}
+
+        def load_game(content_root, name, destination, *, cancelled=None):
+            if name == "Abigail":
+                started.set()
+                release.wait(timeout=2)
+                return self.template
+            return second_template
+
+        with patch("meetcute.artwork_templates.game_connection") as conn, \
+                patch("meetcute.artwork_templates.game_villagers", return_value=["Abigail", "Haley"]), \
+                patch("meetcute.artwork_templates.load_game_artwork", side_effect=load_game):
+            conn.return_value.content_root.return_value = self.root
+            dialog = ArtworkTemplateDialog("Default", self.window.artwork)
+            self.dialogs.append(dialog)
+            self.wait_until(started.is_set)
+            dialog.character.setCurrentIndex(1)
+            self.wait_until(lambda: dialog.worker is None and dialog.loaded is not None)
+            self.assertEqual(dialog.loaded["name"], "Haley")
+            release.set()
+            self.wait_until(lambda: not dialog._has_running_workers())
+
+    def test_template_dialog_unique_subdirs_retiring_accept_guard_find_game_and_single_primary_cta(self):
+        # When content_root is None: inline Find Stardew Valley button is visible and only use_button is primary.
+        with patch("meetcute.artwork_templates.game_connection") as conn:
+            conn.return_value.content_root.return_value = None
+            dialog = ArtworkTemplateDialog("Default", self.window.artwork)
+            self.dialogs.append(dialog)
+            self.assertFalse(dialog.find_game_button.isHidden())
+            self.assertEqual(dialog.find_game_button.text(), "Find Stardew Valley…")
+            self.assertEqual(dialog.use_button.objectName(), "primary")
+            self.assertNotEqual(dialog.load_button.objectName(), "primary")
+
+        # Each GameArtworkLoad request uses a unique subdirectory under temporary.name,
+        # and accept() refuses while a retiring worker is still running.
+        destinations = []
+        started = threading.Event()
+        release = threading.Event()
+        self.release_events.append(release)
+        second_template = {**self.template, "id": "haley", "name": "Haley"}
+
+        def load_game(content_root, name, destination, *, cancelled=None):
+            destinations.append(Path(destination))
+            if name == "Abigail":
+                started.set()
+                release.wait(timeout=2)
+                return self.template
+            return second_template
+
+        with patch("meetcute.artwork_templates.game_connection") as conn, \
+                patch("meetcute.artwork_templates.game_villagers", return_value=["Abigail", "Haley"]), \
+                patch("meetcute.artwork_templates.load_game_artwork", side_effect=load_game):
+            conn.return_value.content_root.return_value = self.root
+            dialog = ArtworkTemplateDialog("Default", self.window.artwork)
+            self.dialogs.append(dialog)
+            self.assertTrue(dialog.find_game_button.isHidden())
+            self.wait_until(started.is_set)
+            dialog.character.setCurrentIndex(1)
+            self.wait_until(lambda: dialog.worker is None and dialog.loaded is not None)
+            self.assertTrue(dialog._has_running_workers())
+            # accept() must refuse while the retiring worker is still active.
+            dialog.accept()
+            self.assertNotEqual(dialog.result(), QDialog.DialogCode.Accepted)
+            release.set()
+            self.wait_until(lambda: not dialog._has_running_workers())
+            self.assertEqual(len(destinations), 2)
+            self.assertNotEqual(destinations[0], destinations[1])
+            self.assertEqual(destinations[0].parent, Path(dialog.temporary.name))
+            self.assertEqual(destinations[1].parent, Path(dialog.temporary.name))
+            dialog.accept()
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+
+    def test_artwork_page_painter_reference_parent_oserror_import_and_sheet_options_style(self):
+        from meetcute.pixel_painter import PixelPainterDialog
+        self.assertTrue(self.window.save_to(self.file))
+        page = self.window.artwork
+        # Sheet options uses tactile sheetOptions button instead of borderless quiet text.
+        self.assertEqual(page.cards["portrait"]["options"].objectName(), "sheetOptions")
+        # import_sheet_file catches OSError cleanly and reports via show_error.
+        portrait = self.make_png("oserr-portrait.png", (128, 192), (50, 90, 140, 255))
+        with patch("meetcute.artwork_page.import_artwork", side_effect=OSError("disk full")):
+            self.assertFalse(page.import_sheet_file("portrait", str(portrait)))
+        self.errors.assert_called_once_with("Artwork needs attention", "disk full")
+        # Painter reference callback parents ArtworkTemplateDialog to the active PixelPainterDialog with comparison=True.
+        captured = {}
+
+        def fake_painter_exec(painter_dialog):
+            # Find the "A villager from my game…" action and invoke it while painter_dialog is active.
+            with patch("meetcute.artwork_page.ArtworkTemplateDialog") as tpl_cls:
+                tpl_inst = tpl_cls.return_value
+                tpl_inst.exec.return_value = QDialog.DialogCode.Rejected
+                tpl_inst.loaded = None
+                for action in painter_dialog.reference_actions:
+                    if "villager" in action.text().lower():
+                        action.trigger()
+                        break
+                captured["args"] = tpl_cls.call_args.args
+                captured["kwargs"] = tpl_cls.call_args.kwargs
+                captured["painter"] = painter_dialog
+            return QDialog.DialogCode.Rejected
+
+        with patch.object(PixelPainterDialog, "exec", new=fake_painter_exec):
+            page.paint("portrait")
+        self.assertIs(captured["args"][1], captured["painter"])
+        self.assertTrue(captured["kwargs"].get("comparison"))
 
 
 if __name__ == "__main__":

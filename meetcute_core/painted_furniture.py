@@ -36,8 +36,8 @@ _UNPAINTABLE_KINDS = {
     "fishtank": "Fish tanks", "randomized_plant": "Plants that change their look",
 }
 _TELEVISIONS = frozenset({"(F)1466", "(F)1468", "(F)1680", "(F)2326", "(F)RetroTV"})
-# Game classes that draw a piece straight from its sheet. Anything else (TVs, or a
-# mod's own class) draws itself, so a painted sheet wouldn't show in the game.
+
+
 _SHEET_DRAWN_CLASSES = frozenset({"StardewValley.Objects.Furniture", "StardewValley.Objects.StorageFurniture"})
 _PLACEMENTS = {"default": -1, "indoors": 0, "outdoors": 1, "both": 2}
 _SHEET_FACTS = OrderedDict()
@@ -311,7 +311,7 @@ def native_record(definition, npc_id):
     fields = [key, kind, f"{sprite_width} {sprite_height}", f"{footprint_width} {footprint_height}",
               str(definition["rotations"]), str(definition["painted_from"]["price"]),
               str(_PLACEMENTS[definition["placement"]]), name, str(definition["sprite_index"]),
-              # Slashes separate the record's fields, so the asset name uses backslashes.
+
               texture_asset(definition, npc_id).replace("/", "\\"), "true"]
     return key, "/".join(fields)
 
@@ -324,7 +324,7 @@ def game_extras(content_root, definition):
     if content_root is None:
         return None, None
     try:
-        # The game's readers compare fully resolved paths (macOS folders can be symlinks).
+
         content_root = Path(content_root).resolve(strict=True)
     except (OSError, RuntimeError):
         return None, None

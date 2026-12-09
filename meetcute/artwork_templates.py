@@ -1,6 +1,7 @@
 """Preview and import artwork exported from the user's own game."""
 
 from html import escape
+from pathlib import Path
 import tempfile
 
 from PySide6.QtCore import QSignalBlocker, QThread, Signal, Qt
@@ -55,7 +56,7 @@ class TemplateLoad(QThread):
             if not self.isInterruptionRequested():
                 self.ready.emit(result)
         except Exception as exc:
-            # Report worker failures in the dialog; never raise through Qt.
+
             if not self.isInterruptionRequested():
                 self.failed.emit(str(exc))
 
@@ -89,8 +90,10 @@ class ArtworkTemplateDialog(QDialog):
         self.setMinimumWidth(720)
         self.loaded = None
         self.worker = None
+        self._retiring_workers = []
+        self._request_id = 0
         self.closing = False
-        # Decoded game sheets live here until the caller has copied them.
+
         self.temporary = tempfile.TemporaryDirectory(prefix="meetcute-reference-")
         self.content_root = game_connection().content_root()
         root = QVBoxLayout(self)
@@ -98,19 +101,25 @@ class ArtworkTemplateDialog(QDialog):
         root.setSpacing(10)
         root.addWidget(label("Choose a comparison reference." if comparison else "Start with a familiar face.", "title", True))
         root.addWidget(label("Explore sheets from your game alongside your character. The reference is used only in this review." if comparison else "Explore an NPC's expressions and walking frames, or use their sheets as a starting point for your own artwork.", "muted", True))
+        source_row = QHBoxLayout()
+        source_row.setSpacing(8)
         self.source_choice = QComboBox()
         self.source_choice.setAccessibleName("Where to read artwork from")
         self.source_choice.addItem("From my game", "game")
         self.source_choice.addItem("From a Content Patcher export (advanced)", "export")
         self.source_choice.model().item(0).setEnabled(self.content_root is not None)
         self.source_choice.setCurrentIndex(0 if self.content_root is not None else 1)
-        root.addWidget(self.source_choice)
+        source_row.addWidget(self.source_choice, 1)
+        self.find_game_button = button("Find Stardew Valley…", self.find_game, "gameLink")
+        self.find_game_button.setVisible(self.content_root is None)
+        source_row.addWidget(self.find_game_button)
+        root.addLayout(source_row)
         choose = QHBoxLayout()
         choose.addWidget(label("Villager"))
         self.character = QComboBox()
         self.character.setAccessibleName("Game reference character")
         choose.addWidget(self.character, 1)
-        self.load_button = button("Load template", self.load_template, "primary")
+        self.load_button = button("Load template", self.load_template)
         choose.addWidget(self.load_button)
         root.addLayout(choose)
         self.game_source = LocalGameSourceWidget("abigail", "artwork", self)
@@ -152,7 +161,7 @@ class ArtworkTemplateDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
         self.buttons.accepted.connect(self.accept)
         root.addWidget(self.buttons)
-        self.character.currentIndexChanged.connect(self.change_character)
+        self.character.currentIndexChanged.connect(lambda _index: self.change_character(auto_preview=self.game_mode()))
         self.source_choice.currentIndexChanged.connect(self.populate_characters)
         self.game_source.changed.connect(self.clear_template)
         self.populate_characters()
@@ -160,7 +169,33 @@ class ArtworkTemplateDialog(QDialog):
     def game_mode(self):
         return self.source_choice.currentData() == "game"
 
+    def find_game(self):
+        from . import game_connection as connection
+        if not connection.open_find_game(self):
+            return
+        self.content_root = connection.game_connection().content_root()
+        connected = self.content_root is not None
+        self.source_choice.model().item(0).setEnabled(connected)
+        self.find_game_button.setVisible(not connected)
+        if connected:
+            if self.source_choice.currentIndex() != 0:
+                self.source_choice.setCurrentIndex(0)
+            else:
+                self.populate_characters()
+
+    def _has_running_workers(self):
+        return self.worker is not None or bool(self._retiring_workers)
+
+    def _cancel_worker(self):
+        self._request_id += 1
+        if self.worker is not None:
+            old = self.worker
+            self.worker = None
+            self._retiring_workers.append(old)
+            old.requestInterruption()
+
     def populate_characters(self, *_):
+        self._cancel_worker()
         with QSignalBlocker(self.character):
             self.character.clear()
             if self.game_mode():
@@ -170,15 +205,25 @@ class ArtworkTemplateDialog(QDialog):
                 for template_id, template in LOCAL_TEMPLATES.items():
                     self.character.addItem(template["name"], template_id)
         self.game_source.setVisible(not self.game_mode())
-        self.change_character()
+        self.change_character(auto_preview=self.game_mode())
 
-    def change_character(self):
+    def change_character(self, *, auto_preview=False):
         if not self.game_mode():
             self.game_source.set_template(self.character.currentData())
+        self._cancel_worker()
         self.clear_template()
+        if auto_preview and self.game_mode() and self.character.count() > 0:
+            self.load_template()
 
     def deleteLater(self):
-        # Callers copy the sheets before deleting the dialog.
+        workers = list(self._retiring_workers)
+        if self.worker is not None:
+            workers.append(self.worker)
+        for worker in workers:
+            worker.requestInterruption()
+            worker.wait(2000)
+        self._retiring_workers.clear()
+        self.worker = None
         self.temporary.cleanup()
         super().deleteLater()
 
@@ -192,78 +237,116 @@ class ArtworkTemplateDialog(QDialog):
             + escape(source["source_name"]) + '</a>' if source_url else ""
         )
 
+    def _set_status(self, text, tone=""):
+        self.status.setText(text)
+        target_name = "notice" if tone else "muted"
+        target_tone = tone or ""
+        changed = (self.status.objectName() != target_name or self.status.property("tone") != target_tone)
+        if changed:
+            self.status.setObjectName(target_name)
+            self.status.setProperty("tone", target_tone)
+            style = self.status.style()
+            if style is not None:
+                style.unpolish(self.status)
+                style.polish(self.status)
+            self.status.update()
+
     def clear_template(self):
         self.loaded = None
         self.use_button.setEnabled(False)
         if self.game_mode():
             self.show_source(dict(GAME_SOURCE))
-            self.status.setText("Choose a villager, then Load template to preview their sheets.")
-            self.load_button.setEnabled(self.character.count() > 0 and self.worker is None)
+            if self.character.count() > 0:
+                self._set_status("Choose a villager to preview their sheets.")
+            else:
+                self._set_status("No villagers were found in this game folder.", "warning")
         else:
             self.show_source({**LOCAL_TEMPLATES.get(self.character.currentData(), {}), **LOCAL_SOURCE})
-            self.status.setText("Choose the Content Patcher export folder, then Load template to preview both sheets.")
+            self._set_status("Choose the Content Patcher export folder, then Load template to preview both sheets.")
+        self.load_button.setEnabled(self.character.count() > 0 and self.worker is None)
         for browser in self.browsers.values():
             browser.set_image()
 
     def load_template(self):
-        if self.worker is not None:
+        if self.character.count() == 0:
             return
+        if self.worker is not None:
+            if not self.game_mode():
+                return
+            self._cancel_worker()
         self.clear_template()
-        self.status.setText("Loading reference sheets…")
+        self._request_id += 1
+        request_id = self._request_id
+        self._set_status("Loading reference sheets…")
         self.load_button.setEnabled(False)
-        self.character.setEnabled(False)
-        self.source_choice.setEnabled(False)
-        self.game_source.setEnabled(False)
-        if self.game_mode():
-            self.worker = GameArtworkLoad(self.content_root, self.character.currentData(), self.temporary.name, self)
-        else:
+        if not self.game_mode():
+            self.character.setEnabled(False)
+            self.source_choice.setEnabled(False)
+            self.game_source.setEnabled(False)
             self.game_source.remember_directory()
-            self.worker = TemplateLoad(self.character.currentData(), self.game_source.directory(), self)
-        self.worker.ready.connect(self.receive_template)
-        self.worker.failed.connect(self.show_failure)
-        self.worker.finished.connect(self.load_finished)
-        self.worker.start()
+            worker = TemplateLoad(self.character.currentData(), self.game_source.directory(), self)
+        else:
+            request_dir = Path(self.temporary.name) / f"req-{request_id}"
+            request_dir.mkdir(parents=True, exist_ok=True)
+            worker = GameArtworkLoad(self.content_root, self.character.currentData(), str(request_dir), self)
+        self.worker = worker
+        worker.ready.connect(lambda result, rid=request_id: self.receive_template(result, rid))
+        worker.failed.connect(lambda message, rid=request_id: self.show_failure(message, rid))
+        worker.finished.connect(lambda w=worker: self.load_finished(w))
+        worker.start()
 
-    def receive_template(self, result):
-        if self.closing:
+    def receive_template(self, result, request_id=None):
+        if self.closing or (request_id is not None and request_id != self._request_id):
             return
         self.loaded = result
         for kind, browser in self.browsers.items():
             browser.set_image(result[kind])
-        self.status.setText("Reference loaded. Choose an expression, play a walk, or turn on Sheet layout to see where each frame goes.")
+        self._set_status("Reference loaded. Choose an expression, play a walk, or turn on Sheet layout to see where each frame goes.")
         self.show_source({**LOCAL_TEMPLATES.get(self.character.currentData(), {}), **result})
 
-    def show_failure(self, message):
-        self.status.setText("Couldn't load this template. " + message + " You can retry or upload your own PNG sheets.")
+    def show_failure(self, message, request_id=None):
+        if self.closing or (request_id is not None and request_id != self._request_id):
+            return
+        self._set_status("Couldn't load this template. " + message + " You can retry or upload your own PNG sheets.", "error")
 
-    def load_finished(self):
-        worker, self.worker = self.worker, None
+    def load_finished(self, worker=None):
+        if worker is None:
+            worker = self.worker
+        if worker is self.worker:
+            self.worker = None
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
         if worker is not None:
             worker.deleteLater()
         if self.closing:
-            super().reject()
+            if not self._has_running_workers():
+                super().reject()
             return
-        self.load_button.setEnabled(True)
-        self.character.setEnabled(True)
-        self.source_choice.setEnabled(True)
-        self.game_source.setEnabled(True)
-        self.use_button.setEnabled(self.loaded is not None)
+        if self.worker is None:
+            self.load_button.setEnabled(self.character.count() > 0)
+            self.character.setEnabled(True)
+            self.source_choice.setEnabled(True)
+            self.game_source.setEnabled(True)
+            self.use_button.setEnabled(self.loaded is not None and not self._has_running_workers())
 
     def accept(self):
-        if self.loaded is not None and self.worker is None:
+        if self.loaded is not None and not self._has_running_workers():
             super().accept()
 
     def reject(self):
-        if self.worker is not None:
+        if self._has_running_workers():
             self.closing = True
-            self.worker.requestInterruption()
+            if self.worker is not None:
+                self.worker.requestInterruption()
+            for worker in self._retiring_workers:
+                worker.requestInterruption()
             self.buttons.setEnabled(False)
-            self.status.setText("Stopping import…")
+            self._set_status("Stopping import…")
             return
         super().reject()
 
     def closeEvent(self, event):
-        if self.worker is not None:
+        if self._has_running_workers():
             self.reject()
             event.ignore()
         else:

@@ -87,7 +87,7 @@ class LibraryTests(unittest.TestCase):
         try:
             (library / "Linked").symlink_to(own.parent, target_is_directory=True)
             linked = True
-        except OSError:  # Windows may not allow symlinks without extra privileges.
+        except OSError:
             linked = False
         with patch.dict(os.environ, {"MEETCUTE_LIBRARY": str(library), "MEETCUTE_PROJECTS": str(projects)}):
             self.assertEqual(character_folder(own), own.parent)

@@ -1,27 +1,57 @@
 """Authoring pages backed by ordinary character dictionaries."""
 
 from copy import deepcopy
+import re
 import uuid
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QRect, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout, QLineEdit,
-    QPlainTextEdit, QComboBox, QSpinBox, QCheckBox, QListWidget, QSplitter,
-    QTableWidget, QHeaderView, QAbstractItemView, QDialog,
+    QPlainTextEdit, QComboBox, QSpinBox, QCheckBox, QListWidget, QSizePolicy,
+    QSplitter, QStackedWidget, QTableWidget, QHeaderView, QAbstractItemView, QDialog,
 )
 
+from .craft_icons import season_emblem_pixmap
+from .skin import COLORS, ui_font
 from .widgets import label, button, card, ArtworkPreview
 from .birthday_calendar import BirthdayCalendar
 from .location_picker import MapSelector
 from .route_map import RouteMapPanel
-from .schedule_time import ScheduleTime, game_minutes, game_time
+from .schedule_time import ScheduleTime, game_minutes, game_time, install_wheel_guard
 from .dialogue_templates import DialogueTemplateDialog
 from .game_connection import game_connection
 from meetcute_core.dialogue_templates import MAX_DIALOGUES
-from meetcute_core.dialogue_keys import describe_trigger
+from meetcute_core.dialogue_keys import DAYS, build_trigger, describe_trigger, parse_trigger
 from .dialogue_tools import DialogueBoxPreview, EmotionBar, TriggerPicker, portrait_frames
 from meetcute_core.local_templates import LocalTemplateError, project_dialogue_folder
 from meetcute_core.validation import infer_legacy_gender
+
+
+_INTERNAL_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
+_HOME_MAP_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,79}\Z")
+_IDENTITY_DEFAULTS = {
+    "name": "",
+    "internal_name": "",
+    "tagline": "",
+    "gender": "Undefined",
+    "occupation": "",
+    "romanceable": True,
+    "manners": "neutral",
+    "social_anxiety": "neutral",
+    "optimism": "neutral",
+    "bio": "",
+    "home_map": "Town",
+    "home_x": 32,
+    "home_y": 62,
+}
+
+
+def _set_property(widget, name, val):
+    if widget.property(name) != val:
+        widget.setProperty(name, val)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
 
 
 def line(placeholder="", maximum=8000):
@@ -35,14 +65,14 @@ def combo(values):
     widget = QComboBox()
     for value in values:
         widget.addItem(value.replace("_", " ").capitalize(), value)
-    return widget
+    return install_wheel_guard(widget)
 
 
 def number(low=0, high=1000):
     widget = QSpinBox()
     widget.setRange(low, high)
     widget.setButtonSymbols(QSpinBox.ButtonSymbols.PlusMinus)
-    return widget
+    return install_wheel_guard(widget)
 
 
 def value(widget):
@@ -67,6 +97,7 @@ def set_value(widget, content):
         widget.setText(str(content))
     elif isinstance(widget, QLineEdit):
         widget.setText(str(content))
+        widget.setCursorPosition(0)
     elif isinstance(widget, QPlainTextEdit):
         widget.setPlainText(str(content))
     elif isinstance(widget, QComboBox):
@@ -74,7 +105,13 @@ def set_value(widget, content):
         if index >= 0:
             widget.setCurrentIndex(index)
     elif isinstance(widget, QSpinBox):
-        widget.setValue(int(content))
+        if isinstance(content, bool) or content is None:
+            widget.setValue(widget.minimum())
+        else:
+            try:
+                widget.setValue(int(content))
+            except (TypeError, ValueError):
+                widget.setValue(widget.minimum())
     elif isinstance(widget, QCheckBox):
         widget.setChecked(bool(content))
 
@@ -115,7 +152,11 @@ class IdentityPage(QWidget):
         for caption, gender in (("Woman", "Female"), ("Man", "Male"), ("Unspecified", "Undefined")):
             self.fields["gender"].addItem(caption, gender)
         self.fields["gender"].setCurrentIndex(2)
+        install_wheel_guard(self.fields["gender"])
         self.fields["gender"].setToolTip("Used by Stardew Valley's gendered dialogue. Unspecified exports as Undefined.")
+        self.fields["manners"].setToolTip("How Stardew Valley describes their politeness in social metadata (polite, neutral, or rude).")
+        self.fields["social_anxiety"].setToolTip("How shy or outgoing Stardew Valley marks them in town social behavior (shy, neutral, or outgoing).")
+        self.fields["optimism"].setToolTip("Their general outlook in Stardew Valley's character data (positive, neutral, or negative).")
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(20)
@@ -128,18 +169,30 @@ class IdentityPage(QWidget):
         basics, content = card("The basics", "Every memorable character starts with a few small details.")
         grid = QGridLayout()
         grid.setHorizontalSpacing(18)
-        grid.setVerticalSpacing(8)
+        grid.setVerticalSpacing(6)
         placements = [("Display name", "name", 0, 0), ("Gender in game", "gender", 0, 1),
                       ("Occupation", "occupation", 2, 0), ("Internal name", "internal_name", 2, 1)]
         for caption, key, row, col in placements:
-            caption_label = label(caption)
+            caption_label = label(caption, "fieldLabel")
+            if row > 0:
+                caption_label.setContentsMargins(0, 6, 0, 0)
             caption_label.setBuddy(self.fields[key])
             grid.addWidget(caption_label, row, col)
             grid.addWidget(self.fields[key], row + 1, col)
-            self.fields[key].setAccessibleName(caption)
-        grid.addWidget(label("Their one-line story"), 4, 0, 1, 2)
+        tagline_label = label("Their one-line story", "fieldLabel")
+        tagline_label.setContentsMargins(0, 6, 0, 0)
+        tagline_label.setBuddy(self.fields["tagline"])
+        grid.addWidget(tagline_label, 4, 0, 1, 2)
         grid.addWidget(self.fields["tagline"], 5, 0, 1, 2)
         content.addLayout(grid)
+        self.name_error = label("", "badge", True)
+        self.name_error.setProperty("tone", "error")
+        self.name_error.hide()
+        content.addWidget(self.name_error)
+        self.internal_name_error = label("", "badge", True)
+        self.internal_name_error.setProperty("tone", "error")
+        self.internal_name_error.hide()
+        content.addWidget(self.internal_name_error)
         content.addWidget(label("Keep the internal name stable once a character is used in a save.", "hint", True))
         content.addWidget(self.fields["romanceable"])
         content.addWidget(label("All MEETC#TE characters are adults.", "hint"))
@@ -150,28 +203,40 @@ class IdentityPage(QWidget):
         root.addWidget(birthday_card)
         personality, content = card("A little more human", "What makes them feel like someone you could meet?")
         traits = QHBoxLayout()
+        traits.setSpacing(14)
         for caption, key in [("Manners", "manners"), ("Social style", "social_anxiety"), ("Outlook", "optimism")]:
             column = QVBoxLayout()
-            column.addWidget(label(caption))
+            column.setSpacing(6)
+            trait_label = label(caption, "fieldLabel")
+            trait_label.setBuddy(self.fields[key])
+            column.addWidget(trait_label)
             column.addWidget(self.fields[key])
             traits.addLayout(column)
         content.addLayout(traits)
         self.fields["bio"].setPlaceholderText("Their history, their habits, the thing they never talk about…")
         self.fields["bio"].setMinimumHeight(145)
-        self.fields["bio"].setAccessibleName("Biography")
-        content.addWidget(label("Character notes"))
+        bio_label = label("Character notes", "fieldLabel")
+        bio_label.setBuddy(self.fields["bio"])
+        content.addWidget(bio_label)
         content.addWidget(self.fields["bio"])
         root.addWidget(personality)
         home, content = card("A place in the valley", "The map and tile where your character first appears.")
         row = QHBoxLayout()
+        row.setSpacing(14)
         for caption, key in [("Home map", "home_map"), ("Tile X", "home_x"), ("Tile Y", "home_y")]:
             column = QVBoxLayout()
-            column.setSpacing(8)
-            column.addWidget(label(caption))
+            column.setSpacing(6)
+            home_label = label(caption, "fieldLabel")
+            home_label.setBuddy(self.fields[key])
+            column.addWidget(home_label)
             column.addWidget(self.fields[key])
             row.addLayout(column, 2 if key == "home_map" else 1)
             row.setAlignment(column, Qt.AlignmentFlag.AlignTop)
         content.addLayout(row)
+        self.home_map_error = label("", "badge", True)
+        self.home_map_error.setProperty("tone", "error")
+        self.home_map_error.hide()
+        content.addWidget(self.home_map_error)
         content.addWidget(label("Choose an existing location, or select Custom / mod location for one added by a mod. The tile still needs to be walkable in-game.", "hint", True))
         root.addWidget(home)
         right = QVBoxLayout()
@@ -179,27 +244,112 @@ class IdentityPage(QWidget):
         introduction.addLayout(right, 1)
         profile, details = card()
         profile.setObjectName("profile")
-        profile.setMinimumWidth(220)
+        profile.setMinimumWidth(240)
         profile.setMaximumWidth(330)
         details.addWidget(label("CHARACTER CARD", "eyebrow"))
-        self.portrait = ArtworkPreview("Add a portrait in Portraits & sprites")
-        self.portrait.setFixedHeight(150)
+        self.portrait = ArtworkPreview("Add a portrait in Portraits & sprites", portrait=True, clickable=True)
+        self.portrait.setMinimumSize(160, 180)
+        self.portrait.setFixedHeight(180)
+        self.portrait.setToolTip("Click to open Portraits & sprites")
+        self.portrait.clicked.connect(self._open_artwork)
         details.addWidget(self.portrait)
         self.profile_name = label("New character", "profileName", True)
         self.profile_tagline = label("A story waiting to be told.", "muted", True)
+        self.profile_season_icon = label("")
+        self.profile_season_icon.setFixedSize(14, 14)
+        self.profile_season_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.profile_birthday = label("Spring 1", "muted")
-        self.profile_romance = label("Adult · Romanceable", "badge", True)
+        birthday_row = QHBoxLayout()
+        birthday_row.setContentsMargins(0, 0, 0, 0)
+        birthday_row.setSpacing(6)
+        birthday_row.addWidget(self.profile_season_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        birthday_row.addWidget(self.profile_birthday, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.profile_romance = label("Adult · Open to romance", "badge", True)
+        self.profile_romance.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.profile_romance.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         details.addWidget(self.profile_name)
         details.addWidget(self.profile_tagline)
         details.addSpacing(8)
-        details.addWidget(self.profile_birthday)
+        details.addLayout(birthday_row)
         details.addWidget(self.profile_romance)
         right.addWidget(profile)
         right.addStretch()
+        self._update_season_icon(self.birthday.selected_season)
+        accessible_names = {
+            "name": "Display name",
+            "gender": "Gender in game",
+            "occupation": "Occupation",
+            "internal_name": "Internal name",
+            "tagline": "Their one-line story",
+            "romanceable": "Open to romance",
+            "manners": "Manners",
+            "social_anxiety": "Social style",
+            "optimism": "Outlook",
+            "bio": "Biography",
+            "home_map": "Home map",
+            "home_x": "Tile X",
+            "home_y": "Tile Y",
+        }
         for key, widget in self.fields.items():
-            widget.setAccessibleName({"day": "Birthday day", "season": "Birthday season", "social_anxiety": "Social style", "bio": "Biography"}.get(key, key.replace("_", " ").capitalize()))
+            widget.setAccessibleName(accessible_names.get(key, key.replace("_", " ").capitalize()))
             connect_change(widget, self._change)
         self.birthday.date_changed.connect(self._change)
+
+    def _open_artwork(self):
+        window = self.window()
+        if window is not None and hasattr(window, "open_section"):
+            window.open_section("artwork")
+
+    def _validate_inline(self, data):
+        display_name = data.get("name", "").strip()
+        if not display_name:
+            name_msg = "Display name is required."
+        elif "{{" in display_name:
+            name_msg = "Use a plain display name without Content Patcher {{tokens}}."
+        else:
+            name_msg = ""
+        _set_property(self.fields["name"], "error", bool(name_msg))
+        self.name_error.setText(name_msg)
+        self.name_error.setVisible(bool(name_msg))
+
+        internal = data.get("internal_name", "").strip()
+        if not internal:
+            internal_msg = "Internal name is required."
+        elif not _INTERNAL_NAME_RE.fullmatch(internal):
+            internal_msg = "Internal name must start with a letter and use only letters, numbers, and underscores."
+        else:
+            internal_msg = ""
+        _set_property(self.fields["internal_name"], "error", bool(internal_msg))
+        self.internal_name_error.setText(internal_msg)
+        self.internal_name_error.setVisible(bool(internal_msg))
+
+        home_map = data.get("home_map", "").strip()
+        if not home_map:
+            map_msg = "Choose a home map or enter a custom map ID."
+        elif not _HOME_MAP_RE.fullmatch(home_map):
+            map_msg = "Home map ID must start with a letter and use only letters, numbers, underscores, dots, or hyphens."
+        else:
+            map_msg = ""
+        picker = self.fields["home_map"]
+        _set_property(picker.combo, "error", bool(map_msg))
+        _set_property(picker.custom, "error", bool(map_msg))
+        self.home_map_error.setText(map_msg)
+        self.home_map_error.setVisible(bool(map_msg))
+
+    def _update_season_icon(self, season):
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        self.profile_season_icon.setPixmap(season_emblem_pixmap(season, 14, dpr))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.ApplicationFontChange,
+        ):
+            self._update_season_icon(self.birthday.selected_season)
+            self.portrait.update()
 
     def _change(self):
         self.update_preview()
@@ -208,22 +358,32 @@ class IdentityPage(QWidget):
 
     def update_preview(self):
         data = self.dump()
-        self.profile_name.setText(data["name"] or "Your character")
-        self.profile_tagline.setText(data["tagline"] or data["occupation"] or "A story waiting to be told.")
-        self.profile_birthday.setText(f"Birthday  ·  {data['season'].title()} {data['day']}")
-        self.profile_romance.setText("Adult  ·  " + ("Open to romance" if data["romanceable"] else "Romance disabled"))
+        self._validate_inline(data)
+        name = data["name"].strip()
+        tagline = data["tagline"].strip()
+        occupation = data["occupation"].strip()
+        self.profile_name.setText(name or "Your character")
+        self.profile_tagline.setText(tagline or occupation or "A story waiting to be told.")
+        self.profile_birthday.setText(f"Birthday · {data['season'].title()} {data['day']}")
+        self._update_season_icon(data["season"])
+        self.profile_romance.setText("Adult · " + ("Open to romance" if data["romanceable"] else "Romance disabled"))
 
     def load(self, data):
         self.loading = True
-        # Older projects keep their authored pronouns as metadata. New changes
-        # use an explicit game gender and never rewrite those original notes.
-        legacy_gender = infer_legacy_gender(data.get("pronouns"))
-        set_value(self.fields["gender"], data.get("gender", legacy_gender))
-        self.birthday.set_date(data.get("season", "spring"), data.get("day", 1))
-        for key, widget in self.fields.items():
-            if key in data:
-                set_value(widget, data[key])
-        self.loading = False
+        try:
+            source = data if isinstance(data, dict) else {}
+            legacy_gender = infer_legacy_gender(source.get("pronouns"))
+            defaults = {**_IDENTITY_DEFAULTS, "gender": legacy_gender}
+            season = source.get("season") or "spring"
+            day = source.get("day") if type(source.get("day")) is int else 1
+            self.birthday.set_date(season, day)
+            for key, widget in self.fields.items():
+                raw = source.get(key, defaults[key])
+                if raw is None:
+                    raw = defaults[key]
+                set_value(widget, raw)
+        finally:
+            self.loading = False
         self.update_preview()
 
     def dump(self):
@@ -243,17 +403,22 @@ class DialoguePage(QWidget):
         self.loading = False
         self.current = -1
         self.fields = {}
+        self._gift_cache_key = None
+        self._gift_items_cache = []
+        self._gift_names_cache = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(16)
+        root.setSpacing(4)
         self.example_prompt = label("Start from any villager’s dialogue in your game, then rewrite it in your character’s voice.", "notice", True)
         root.addWidget(self.example_prompt)
-        self.project_location = label("Save your NPC project to create its dialogue template folder.", "hint", True)
+        self.project_location = label("Save your project to import local dialogue templates.", "hint", True)
         self.project_location.setTextFormat(Qt.TextFormat.PlainText)
         self.project_location.setAccessibleName("Dialogue project location")
+        self.project_location.setVisible(game_connection().state() != "connected")
         root.addWidget(self.project_location)
         row = QHBoxLayout()
-        row.addWidget(button("+ Add dialogue", self.add, "primary"))
+        self.add_button = button("+ Add dialogue", self.add, "primary")
+        row.addWidget(self.add_button)
         self.examples_button = button("Load dialogue template…", self.open_examples)
         row.addWidget(self.examples_button)
         self.duplicate_button = button("Duplicate", self.duplicate)
@@ -262,52 +427,190 @@ class DialoguePage(QWidget):
         self.remove_button = button("Remove", self.remove, "danger")
         row.addWidget(self.remove_button)
         root.addLayout(row)
+        self.coverage_label = label("", "coverageStrip", True)
+        self.coverage_label.setAccessibleName("Voice coverage summary")
+        root.addWidget(self.coverage_label)
         splitter = QSplitter()
+        list_panel = QWidget()
+        list_layout = QVBoxLayout(list_panel)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(6)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Filter dialogue…")
+        self.search.setClearButtonEnabled(True)
+        self.search.setAccessibleName("Filter everyday dialogue")
+        list_layout.addWidget(self.search)
+        self.no_matches = label("No matching dialogue lines.", "hint", True)
+        self.no_matches.hide()
+        list_layout.addWidget(self.no_matches)
         self.list = QListWidget()
-        self.list.setMinimumWidth(190)
+        self.list.setMinimumWidth(155)
         self.list.setAccessibleName("Everyday dialogue")
-        splitter.addWidget(self.list)
-        self.editor, content = card("Write their voice")
+        list_layout.addWidget(self.list, 1)
+        splitter.addWidget(list_panel)
+        self.editor, content = card()
+        content.setContentsMargins(14, 10, 14, 10)
+        content.setSpacing(5)
         self.fields = {"trigger": TriggerPicker(items=self.gift_items), "text": QPlainTextEdit()}
-        content.addWidget(label("When they say it", "muted"))
+        content.addWidget(label("When they say it", "fieldLabel"))
         content.addWidget(self.fields["trigger"])
-        content.addWidget(label("Dialogue", "muted"))
+        self.duplicate_warning = label("", "badge", True)
+        self.duplicate_warning.setProperty("tone", "warning")
+        self.duplicate_warning.setAccessibleName("Duplicate trigger warning")
+        self.duplicate_warning.hide()
+        content.addWidget(self.duplicate_warning)
+        dialogue_heading = QHBoxLayout()
+        dialogue_heading.setContentsMargins(0, 2, 0, 0)
+        dialogue_heading.setSpacing(8)
+        dialogue_heading.addWidget(label("Dialogue", "fieldLabel"))
+        dialogue_tip = label("Put the cursor in a box and choose how they feel. New box continues in the next box.", "hint", True)
+        dialogue_heading.addWidget(dialogue_tip, 1)
+        content.addLayout(dialogue_heading)
         self.fields["text"].setPlaceholderText("Hey, @. I was hoping I'd run into you today.")
-        self.fields["text"].setMinimumHeight(150)
+        self.fields["text"].setFixedHeight(96)
         self.emotion_bar = EmotionBar(self.fields["text"])
         content.addWidget(self.emotion_bar)
         content.addWidget(self.fields["text"])
-        content.addWidget(label("Put the cursor in a box and choose how they feel. New box continues in the next dialogue box.", "hint", True))
-        preview, preview_layout = card("In the game's dialogue box")
+        content.addWidget(label("In the game's dialogue box", "muted"))
         self.box = DialogueBoxPreview()
-        preview_layout.addWidget(self.box)
-        content.addWidget(preview)
+        content.addWidget(self.box)
         content.addStretch()
-        splitter.addWidget(self.editor)
+
+        self.editor_stack = QStackedWidget()
+        self.editor_stack.addWidget(self.editor)
+        empty = QWidget()
+        empty_layout = QVBoxLayout(empty)
+        empty_layout.setContentsMargins(24, 24, 24, 24)
+        empty_layout.setSpacing(10)
+        empty_layout.addStretch()
+        empty_title = label("No everyday dialogue yet", "sectionTitle", True)
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(empty_title)
+        empty_hint = label("Add a line or load a villager template to start writing their voice.", "muted", True)
+        empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addWidget(empty_hint)
+        self.empty_add_button = button("+ Add dialogue", self.add, "primary")
+        empty_layout.addWidget(self.empty_add_button, 0, Qt.AlignmentFlag.AlignCenter)
+        empty_layout.addStretch()
+        self.editor_stack.addWidget(empty)
+        splitter.addWidget(self.editor_stack)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
-        splitter.setSizes([240, 650])
+        splitter.setSizes([220, 620])
         root.addWidget(splitter, 1)
         self.list.currentRowChanged.connect(self.select)
+        self.search.textChanged.connect(self.apply_filter)
+        self.fields["text"].cursorPositionChanged.connect(self._cursor_moved)
         for key, widget in self.fields.items():
             widget.setAccessibleName(key.replace("_", " ").capitalize())
             connect_change(widget, self.edit)
+        self._update_coverage()
+
+    def _refresh_gift_cache(self):
+        gifts = getattr(self.project_window, "gifts", None)
+        catalog = getattr(gifts, "catalog", None) or {}
+        items_list = catalog.get("items", [])
+        cache_key = (id(catalog), len(items_list))
+        if cache_key != self._gift_cache_key:
+            self._gift_cache_key = cache_key
+            self._gift_items_cache = [
+                (item["id"] if item["id"].startswith("(") else "(O)" + item["id"], item["name"])
+                for item in items_list
+            ]
+            self._gift_names_cache = dict(self._gift_items_cache)
 
     def gift_items(self):
         """Gift choices for the picker: every item in this project's gift catalogue."""
-        gifts = getattr(self.project_window, "gifts", None)
-        catalog = getattr(gifts, "catalog", None) or {}
-        return [(item["id"] if item["id"].startswith("(") else "(O)" + item["id"], item["name"])
-                for item in catalog.get("items", [])]
+        self._refresh_gift_cache()
+        return list(self._gift_items_cache)
+
+    def _place_names(self):
+        if self.project_window is not None and hasattr(self.project_window, "document"):
+            return {
+                location.get("internal_name", ""): location.get("name") or "your place"
+                for location in self.project_window.document.get("world", {}).get("locations", [])
+                if location.get("internal_name")
+            }
+        return {}
 
     def title(self, record):
-        places = {}
-        if self.project_window is not None and hasattr(self.project_window, "document"):
-            places = {location.get("internal_name", ""): location.get("name") or "your place"
-                      for location in self.project_window.document.get("world", {}).get("locations", [])
-                      if location.get("internal_name")}
-        names = {identity: name for identity, name in self.gift_items()}
-        return describe_trigger(record.get("trigger", ""), places=places, item_names=names)
+        self._refresh_gift_cache()
+        return describe_trigger(record.get("trigger", ""), places=self._place_names(), item_names=self._gift_names_cache)
+
+    def _update_coverage(self):
+        places = self._place_names()
+        has_intro = False
+        weekdays, seasons, hearts = set(), set(), set()
+        for record in self.records:
+            spec = parse_trigger(record.get("trigger", ""), places=places)
+            occasion = spec["occasion"]
+            if occasion == "introduction":
+                has_intro = True
+            elif occasion == "weekday":
+                weekdays.add(spec["day"])
+                if spec["season"]:
+                    seasons.add(spec["season"])
+                if spec["hearts"]:
+                    hearts.add(spec["hearts"])
+            elif occasion == "date" and spec["season"]:
+                seasons.add(spec["season"])
+        intro_mark = "✓" if has_intro else "—"
+        self.coverage_label.setText(
+            f"Intro {intro_mark} · Weekdays {len(weekdays)}/7 · Seasons {len(seasons)}/4 · Hearts {len(hearts)}/5"
+        )
+
+    def _update_duplicate_warning(self):
+        if not 0 <= self.current < len(self.records):
+            self.duplicate_warning.hide()
+            return
+        trigger = self.records[self.current].get("trigger", "").strip()
+        if not trigger:
+            self.duplicate_warning.hide()
+            return
+        matches = sum(1 for row in self.records if row.get("trigger", "").strip() == trigger)
+        if matches > 1:
+            self.duplicate_warning.setText(f"Duplicate trigger · {matches} lines share {trigger}")
+            self.duplicate_warning.show()
+        else:
+            self.duplicate_warning.hide()
+
+    def _update_action_states(self):
+        at_limit = len(self.records) >= MAX_DIALOGUES
+        enabled = 0 <= self.current < len(self.records)
+        self.add_button.setEnabled(not at_limit)
+        self.add_button.setToolTip(
+            f"Maximum of {MAX_DIALOGUES} dialogue entries reached." if at_limit else "Add a new dialogue line."
+        )
+        self.empty_add_button.setEnabled(not at_limit)
+        self.duplicate_button.setEnabled(enabled and not at_limit)
+        self.duplicate_button.setToolTip(
+            f"Maximum of {MAX_DIALOGUES} dialogue entries reached." if at_limit else "Duplicate the selected dialogue line."
+        )
+        self.remove_button.setEnabled(enabled)
+
+    def apply_filter(self, *_):
+        query = self.search.text().strip().casefold()
+        visible = 0
+        for row, record in enumerate(self.records):
+            item = self.list.item(row)
+            if item is None:
+                continue
+            haystack = " ".join((item.text(), record.get("trigger", ""), record.get("text", ""))).casefold()
+            matches = not query or query in haystack
+            item.setHidden(not matches)
+            if matches:
+                visible += 1
+        self.no_matches.setVisible(bool(self.records) and visible == 0)
+        current_item = self.list.currentItem()
+        if visible == 0:
+            if self.list.currentRow() != -1:
+                self.list.setCurrentRow(-1)
+            if self.current != -1:
+                self.select(-1)
+        elif current_item is None or current_item.isHidden():
+            first = next((i for i in range(self.list.count()) if not self.list.item(i).isHidden()), -1)
+            if first >= 0:
+                self.list.setCurrentRow(first)
 
     def load(self, records):
         self.records = deepcopy(records)
@@ -320,10 +623,14 @@ class DialoguePage(QWidget):
         self.list.addItems([self.title(record) for record in self.records])
         self.current = -1
         self.loading = False
+        self._update_coverage()
         if self.records:
             self.list.setCurrentRow(max(0, min(selected, len(self.records) - 1)))
+            self.apply_filter()
         else:
+            self.no_matches.hide()
             self.select(-1)
+        self._update_action_states()
 
     def select(self, index):
         if self.loading:
@@ -332,30 +639,38 @@ class DialoguePage(QWidget):
         self.loading = True
         enabled = 0 <= index < len(self.records)
         self.editor.setEnabled(enabled)
-        self.duplicate_button.setEnabled(enabled)
-        self.remove_button.setEnabled(enabled)
+        self.editor_stack.setCurrentIndex(1 if not self.records else 0)
+        self._update_action_states()
         if enabled:
             for key, widget in self.fields.items():
                 set_value(widget, self.records[index].get(key, ""))
         else:
-            for widget in self.fields.values():
-                if isinstance(widget, (QLineEdit, QPlainTextEdit)):
-                    widget.clear()
+            self.fields["trigger"].set_value("")
+            self.fields["text"].clear()
         self.loading = False
-        self.update_preview()
+        self.emotion_bar.sync_active()
+        self._update_duplicate_warning()
+        self.update_preview(reset_page=True)
 
     def edit(self):
         if self.loading or self.current < 0:
             return
         self.records[self.current].update({key: value(widget) for key, widget in self.fields.items()})
         self.list.item(self.current).setText(self.title(self.records[self.current]))
-        self.update_preview()
+        self._update_coverage()
+        self._update_duplicate_warning()
+        self.update_preview(cursor=self.fields["text"].textCursor().position())
         self.changed.emit()
 
-    def update_preview(self):
+    def _cursor_moved(self):
+        if self.loading or self.current < 0:
+            return
+        self.box.follow_cursor(self.fields["text"].toPlainText(), self.fields["text"].textCursor().position())
+
+    def update_preview(self, *, reset_page=False, cursor=None):
         window = self.project_window
         name = window.document["character"].get("name", "") if window is not None and hasattr(window, "document") else ""
-        self.box.set_dialogue(value(self.fields["text"]), name=name)
+        self.box.set_dialogue(value(self.fields["text"]), name=name, reset_page=reset_page, cursor=cursor)
 
     def set_portrait(self, path):
         """Show the character's own expressions on the feeling buttons and in the box."""
@@ -365,20 +680,27 @@ class DialoguePage(QWidget):
 
     def set_project_file(self, project_file):
         self.project_file = project_file
-        # The folder only matters for the advanced Content Patcher export route.
-        self.project_location.setVisible(game_connection().state() != "connected")
+        connected = game_connection().state() == "connected"
         if project_file is None:
-            self.project_location.setText("Save your NPC project to create its dialogue template folder.")
+            self.project_location.setText("Save your project to import local dialogue templates.")
+            self.project_location.setToolTip("")
+            self.project_location.setVisible(not connected)
+            self.examples_button.setToolTip("Load a villager's dialogue as a starting point.")
             return
         try:
-            folder = project_dialogue_folder(project_file, create=True)
-            self.project_location.setText(f"Dialogue templates: {folder}")
+            folder = project_dialogue_folder(project_file, create=False)
+            self.project_location.setText("Local dialogue templates ready.")
+            self.project_location.setToolTip(str(folder))
+            self.project_location.setVisible(False)
+            self.examples_button.setToolTip(f"Load a villager's dialogue as a starting point.\nLocal template folder: {folder}")
         except (LocalTemplateError, OSError) as exc:
             self.project_location.setText(str(exc))
+            self.project_location.setToolTip("")
+            self.project_location.setVisible(not connected)
 
     def open_examples(self):
         if self.project_window is not None:
-            # Reading straight from the game needs no saved project folder.
+
             if game_connection().state() != "connected" and not self.project_window.ensure_saved():
                 return
             self.set_project_file(self.project_window.project_file)
@@ -392,6 +714,8 @@ class DialoguePage(QWidget):
             original = {row["id"]: row for row in self.records}
             selected = next((i for i, row in enumerate(records) if original.get(row["id"]) != row), 0)
             self.records = deepcopy(records)
+            with QSignalBlocker(self.search):
+                self.search.clear()
             self.refresh(selected)
             self.changed.emit()
         finally:
@@ -405,7 +729,10 @@ class DialoguePage(QWidget):
         trigger = next((key for key in ("Introduction", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun") if key not in used), "")
         record.update(trigger=trigger, text="")
         self.records.append(record)
+        with QSignalBlocker(self.search):
+            self.search.clear()
         self.refresh(len(self.records) - 1)
+        self.fields["text"].setFocus()
         self.changed.emit()
 
     def duplicate(self):
@@ -413,9 +740,29 @@ class DialoguePage(QWidget):
             return
         record = deepcopy(self.records[self.current])
         record["id"] = str(uuid.uuid4())
-        record["trigger"] = ""
+        places = self._place_names()
+        spec = parse_trigger(record.get("trigger", ""), places=places)
+        used = {row.get("trigger", "").strip() for row in self.records}
+        occasion = spec["occasion"]
+        if occasion == "weekday":
+            start = DAYS.index(spec["day"])
+            for offset in range(1, len(DAYS)):
+                candidate = build_trigger({**spec, "day": DAYS[(start + offset) % len(DAYS)]})
+                if candidate not in used:
+                    record["trigger"] = candidate
+                    break
+        elif occasion == "date":
+            for offset in range(1, 28):
+                day = ((spec["day"] - 1 + offset) % 28) + 1
+                candidate = build_trigger({**spec, "day": day})
+                if candidate not in used:
+                    record["trigger"] = candidate
+                    break
         self.records.append(record)
+        with QSignalBlocker(self.search):
+            self.search.clear()
         self.refresh(len(self.records) - 1)
+        self.fields["text"].setFocus()
         self.changed.emit()
 
     def remove(self):
@@ -429,53 +776,162 @@ class DialoguePage(QWidget):
         return deepcopy(self.records)
 
 
+class _ScheduleTable(QTableWidget):
+    """Schedule grid with borderless cell styling and a calm centered empty state."""
+
+    def __init__(self, rows, columns, parent=None, *, compact=False):
+        super().__init__(rows, columns, parent)
+        self._compact = compact
+        self.setObjectName("scheduleTable")
+
+    def sizeHint(self):
+        return QSize(560, 138 if self._compact else 156)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.ApplicationFontChange,
+        ):
+            self.viewport().update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.rowCount() != 0:
+            return
+        painter = QPainter(self.viewport())
+        rect = self.viewport().rect().adjusted(24, 16, -24, -16)
+        if rect.width() < 40 or rect.height() < 32:
+            painter.end()
+            return
+        title_font = ui_font(14, semibold=True)
+        subtitle_font = ui_font(12)
+        title_text = "No stops scheduled yet"
+        subtitle_text = "Click + Add a stop to map out their day from 6:00 AM to 2:00 AM."
+        flags = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap
+        title_h = QFontMetrics(title_font).boundingRect(QRect(0, 0, rect.width(), 200), flags, title_text).height()
+        sub_h = QFontMetrics(subtitle_font).boundingRect(QRect(0, 0, rect.width(), 200), flags, subtitle_text).height()
+        gap = 6
+        total_h = title_h + gap + sub_h
+        top = rect.top() + max(0, (rect.height() - total_h) // 2)
+        painter.setFont(title_font)
+        painter.setPen(QColor(COLORS["text"]))
+        painter.drawText(QRect(rect.left(), top, rect.width(), title_h + 2), flags, title_text)
+        painter.setFont(subtitle_font)
+        painter.setPen(QColor(COLORS["muted"]))
+        painter.drawText(QRect(rect.left(), top + title_h + gap, rect.width(), sub_h + 2), flags, subtitle_text)
+        painter.end()
+
+
 class SchedulePage(QWidget):
     changed = Signal()
 
-    def __init__(self, *, compact=False):
+    def __init__(self, *, compact=False, notice=None):
         super().__init__()
+        self._compact = compact
         self.records = []
         self.loading = False
+        self._widget_rows = {}
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(18)
-        root.addWidget(label("One daily routine is the default before marriage. Add alternatives in Conditional routines. Times go in ten-minute steps from 6:00 AM to 2:00 AM, each later than the one before.", "notice", True))
+        root.setContentsMargins(0, 2, 0, 8)
+        root.setSpacing(6)
+        default_notice = (
+            "One daily routine is the default before marriage. Add alternatives in Conditional routines. "
+            "Times go in ten-minute steps from 6:00 AM to 2:00 AM, each later than the one before."
+        )
+        self.intro_notice = label(notice or default_notice, "notice", True)
+        root.addWidget(self.intro_notice)
         row = QHBoxLayout()
         if compact:
             row.setSpacing(6)
+        self.toolbar = row
         self.add_button = button("+ Add stop" if compact else "+ Add a stop", self.add, "primary")
         row.addWidget(self.add_button)
-        row.addWidget(button("Move up", lambda: self.move(-1)))
-        row.addWidget(button("Move down", lambda: self.move(1)))
+        self.sort_button = button("Sort by time", self.sort_by_time)
+        self.sort_button.setToolTip("Order stops chronologically from earliest to latest.")
+        row.addWidget(self.sort_button)
+        self.move_up_button = button("Move up", lambda: self.move(-1))
+        row.addWidget(self.move_up_button)
+        self.move_down_button = button("Move down", lambda: self.move(1))
+        row.addWidget(self.move_down_button)
         row.addStretch()
-        row.addWidget(button("Remove" if compact else "Remove stop", self.remove, "danger"))
+        self.remove_button = button("Remove" if compact else "Remove stop", self.remove, "danger")
+        row.addWidget(self.remove_button)
         root.addLayout(row)
-        self.table = QTableWidget(0, 6)
+        self.order_warning = label("", "notice", True)
+        self.order_warning.setProperty("tone", "warning")
+        self.order_warning.setAccessibleName("Schedule time order warning")
+        self.order_warning.hide()
+        root.addWidget(self.order_warning)
+
+        table_panel = QWidget()
+        table_layout = QVBoxLayout(table_panel)
+        table_layout.setContentsMargins(0, 0, 0, 0)
+        table_layout.setSpacing(6)
+        self.table = _ScheduleTable(0, 6, compact=compact)
         self.table.setHorizontalHeaderLabels(["Time", "Map", "Tile X", "Tile Y", "Facing", "Activity note"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setDefaultSectionSize(50)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        for column, width in ((0, 130), (2, 80), (3, 80), (4, 100)):
-            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
-            self.table.setColumnWidth(column, width)
-        if compact:
-            for column, width in ((1, 200), (5, 180)):
-                self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.Interactive)
-                self.table.setColumnWidth(column, width)
-            self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.table.setMinimumHeight(180 if compact else 310)
-        root.addWidget(self.table)
-        root.addWidget(label("Choose existing locations from the map selector. Custom locations must be added by a mod. Activity notes describe intent; they do not create animations.", "muted", True))
-        # The selected stop's place: click a tile to stand there, or drag a stop.
+        self.table.verticalHeader().setDefaultSectionSize(42)
+        self.table.verticalHeader().setMinimumWidth(28)
+        self._apply_column_widths()
+        self.table.setMinimumHeight(124 if compact else 140)
+        table_layout.addWidget(self.table, 1)
+        table_layout.addWidget(label("Choose existing locations from the map selector. Custom locations must be added by a mod. Activity notes describe intent; they do not create animations.", "muted", True))
+
         self.map_panel = RouteMapPanel(compact=compact)
-        root.addWidget(self.map_panel)
-        self.table.currentCellChanged.connect(lambda *_: self._sync_map())
+        self.map_panel.canvas.setMinimumHeight(185 if compact else 210)
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.addWidget(table_panel)
+        self.splitter.addWidget(self.map_panel)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([165, 255] if compact else [180, 320])
+        root.addWidget(self.splitter, 1)
+
+        self.table.currentCellChanged.connect(lambda *_: self._selection_changed())
         self.map_panel.stopSelected.connect(self.table.selectRow)
         self.map_panel.stopMoved.connect(self._move_stop)
         self.map_panel.facingChosen.connect(self._face_stop)
-        root.addStretch()
+        self._update_row_actions()
+
+    def _apply_column_widths(self):
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(56)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        if self._compact:
+            time_width = max(136, min(158, self.table.fontMetrics().horizontalAdvance("12:30 AM (next day)") + 32))
+            for column, width in ((0, time_width), (2, 68), (3, 68), (4, 86)):
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+                self.table.setColumnWidth(column, width)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(1, 224)
+            header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+            self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        else:
+            time_width = max(156, min(184, self.table.fontMetrics().horizontalAdvance("12:30 AM (next day)") + 44))
+            for column, width in ((0, time_width), (2, 78), (3, 78), (4, 92)):
+                header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+                self.table.setColumnWidth(column, width)
+            header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(1, 284)
+            header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.StyleChange,
+            QEvent.Type.FontChange,
+            QEvent.Type.ApplicationFontChange,
+        ):
+            self._apply_column_widths()
+
+    @staticmethod
+    def _is_bed(record):
+        return str(record.get("location", "")).strip().casefold() == "bed"
 
     def set_map_source(self, source):
         self.map_panel.set_map_source(source)
@@ -485,8 +941,19 @@ class SchedulePage(QWidget):
         self.map_panel.set_sprite(image)
         self._sync_map()
 
+    def _selection_changed(self):
+        self._update_row_actions()
+        self._sync_map()
+
     def _sync_map(self):
         row = self.table.currentRow()
+        if 0 <= row < len(self.records) and self._is_bed(self.records[row]):
+            self.map_panel.show_bed(
+                row,
+                title="Farmhouse bed (returns home)",
+                note="Returns to the farmhouse bed at this time. Tile coordinates and facing aren't used.",
+            )
+            return
         self.map_panel.show_route(self.records, row if 0 <= row < len(self.records) else None)
 
     def _set_cell(self, row, column, content):
@@ -500,7 +967,9 @@ class SchedulePage(QWidget):
             self.loading = False
 
     def _move_stop(self, row, x, y):
-        if not 0 <= row < len(self.records) or (self.records[row].get("x"), self.records[row].get("y")) == (x, y):
+        if not 0 <= row < len(self.records) or self._is_bed(self.records[row]):
+            return
+        if (self.records[row].get("x"), self.records[row].get("y")) == (x, y):
             return
         self.records[row].update(x=x, y=y)
         self._set_cell(row, 2, x)
@@ -508,24 +977,107 @@ class SchedulePage(QWidget):
         self.changed.emit()
 
     def _face_stop(self, row, facing):
-        if not 0 <= row < len(self.records) or self.records[row].get("facing") == facing:
+        if not 0 <= row < len(self.records) or self._is_bed(self.records[row]):
+            return
+        if self.records[row].get("facing") == facing:
             return
         self.records[row]["facing"] = facing
         self._set_cell(row, 4, facing)
         self.changed.emit()
 
-    def load(self, records):
-        self.records = deepcopy(records)
-        self.render()
+    def _watch_cell_widget(self, widget, row, column):
+        targets = [widget]
+        if isinstance(widget, MapSelector):
+            targets.extend([widget.combo, widget.custom])
+            if widget.combo.lineEdit() is not None:
+                targets.append(widget.combo.lineEdit())
+        elif isinstance(widget, QSpinBox) and widget.lineEdit() is not None:
+            targets.append(widget.lineEdit())
+        for target in targets:
+            self._widget_rows[target] = (row, column)
+            target.installEventFilter(self)
 
-    def render(self):
+    def eventFilter(self, watched, event):
+        if (event.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress)
+                and watched in self._widget_rows and not self.loading):
+            row, column = self._widget_rows[watched]
+            if 0 <= row < self.table.rowCount() and self.table.currentRow() != row:
+                self.table.setCurrentCell(row, column)
+        return super().eventFilter(watched, event)
+
+    def _apply_bed_state(self, row):
+        if not 0 <= row < len(self.records):
+            return
+        bed = self._is_bed(self.records[row])
+        tip = "Farmhouse bed (returns home) — tile coordinates and facing are not used." if bed else ""
+        for column in (2, 3, 4):
+            cell = self.table.cellWidget(row, column)
+            if cell is not None:
+                cell.setEnabled(not bed)
+                cell.setToolTip(tip)
+        activity = self.table.cellWidget(row, 5)
+        if isinstance(activity, QLineEdit):
+            activity.setPlaceholderText("Farmhouse bed (returns home)" if bed else "")
+        picker = self.table.cellWidget(row, 1)
+        if isinstance(picker, MapSelector) and bed:
+            picker.setToolTip("Farmhouse bed (returns home). Tile coordinates and facing are ignored.")
+
+    def _check_time_order(self):
+        seen = {}
+        bad_rows = set()
+        invalid_found = False
+        duplicate_found = False
+        out_of_order = False
+        max_minutes = None
+        for row, record in enumerate(self.records):
+            minutes = game_minutes(record.get("time", ""))
+            if minutes is None:
+                bad_rows.add(row)
+                invalid_found = True
+                continue
+            if minutes in seen:
+                bad_rows.add(seen[minutes])
+                bad_rows.add(row)
+                duplicate_found = True
+            else:
+                seen[minutes] = row
+            if max_minutes is not None and minutes < max_minutes:
+                bad_rows.add(row)
+                out_of_order = True
+            else:
+                max_minutes = minutes
+        for row in range(self.table.rowCount()):
+            picker = self.table.cellWidget(row, 0)
+            if picker is not None:
+                _set_property(picker, "error", row in bad_rows)
+        messages = []
+        if invalid_found:
+            messages.append("Some stops use an invalid time — choose a ten-minute time from 6:00 AM to 2:00 AM.")
+        if duplicate_found and out_of_order:
+            messages.append("Some stops share the same time or are out of order. Adjust duplicate times and click Sort by time.")
+        elif duplicate_found:
+            messages.append("Two or more stops share the same time. Each stop needs its own time.")
+        elif out_of_order:
+            messages.append("Stops are out of chronological order. Click Sort by time to fix them.")
+        if messages:
+            self.order_warning.setText(" ".join(messages))
+            self.order_warning.show()
+        else:
+            self.order_warning.hide()
+
+    def load(self, records, *, selected_row=0):
+        self.records = deepcopy(records)
+        self.render(selected_row=selected_row if self.records else None)
+
+    def render(self, selected_row=None):
         self.loading = True
+        self._widget_rows.clear()
         self.table.setRowCount(0)
         for row, record in enumerate(self.records):
             self.table.insertRow(row)
             for column, key in enumerate(("time", "location", "x", "y", "facing", "activity")):
                 widget = number() if key in ("x", "y") else combo(["up", "right", "down", "left"]) if key == "facing" else MapSelector(compact=True) if key == "location" else ScheduleTime() if key == "time" else line(maximum=300)
-                content = record.get(key, "")
+                content = record.get(key, 0 if key in ("x", "y") else "")
                 if key == "facing" and str(content) in ("0", "1", "2", "3"):
                     content = ("up", "right", "down", "left")[int(content)]
                 set_value(widget, content)
@@ -534,63 +1086,136 @@ class SchedulePage(QWidget):
                 widget.setProperty("field", key)
                 connect_change(widget, lambda *args, w=widget: self.edit(w))
                 self.table.setCellWidget(row, column, widget)
+                self._watch_cell_widget(widget, row, column)
             picker = self.table.cellWidget(row, 1)
             picker.combo.currentIndexChanged.connect(lambda _, r=row: self._size_map_row(r))
             self._size_map_row(row)
+            self._apply_bed_state(row)
+        if self.records:
+            target = 0 if selected_row is None else max(0, min(selected_row, len(self.records) - 1))
+            self.table.setCurrentCell(target, 0)
+            self.table.selectRow(target)
         self._update_add_button()
+        self._check_time_order()
         self.loading = False
+        self._update_row_actions()
         self._sync_map()
+        self.table.viewport().update()
 
     def _update_add_button(self):
-        last_time = game_minutes(self.records[-1].get("time", "")) if self.records else None
-        self.add_button.setEnabled(len(self.records) < 100 and last_time != 1560)
+        can_add = len(self.records) < 100
+        self.add_button.setEnabled(can_add)
         self.add_button.setToolTip(
-            "The last stop is at 2:00 AM. Move it earlier to add another stop."
-            if last_time == 1560 else "Add the next stop to the daily routine."
+            "Maximum of 100 stops reached." if not can_add
+            else "Add a stop to the daily routine."
         )
+
+    def _update_row_actions(self):
+        row = self.table.currentRow()
+        valid = 0 <= row < len(self.records)
+        self.move_up_button.setEnabled(valid and row > 0)
+        self.move_down_button.setEnabled(valid and row < len(self.records) - 1)
+        self.remove_button.setEnabled(valid)
+        self.sort_button.setEnabled(len(self.records) >= 2)
 
     def _size_map_row(self, row):
         picker = self.table.cellWidget(row, 1)
-        height = max(56, picker.combo.sizeHint().height() + 6)
+        height = max(42, picker.combo.sizeHint().height() + 8)
         if picker.combo.currentIndex() == picker.custom_index:
-            height += picker.layout().spacing() + picker.custom.sizeHint().height()
+            height = max(
+                height + picker.layout().spacing() + picker.custom.sizeHint().height(),
+                picker.sizeHint().height() + 4,
+            )
         self.table.setRowHeight(row, height)
 
     def edit(self, widget):
         if not self.loading:
-            self.records[widget.property("row")][widget.property("field")] = value(widget)
+            row = widget.property("row")
+            field = widget.property("field")
+            self.records[row][field] = value(widget)
+            if field == "location":
+                self._apply_bed_state(row)
             self._update_add_button()
+            self._check_time_order()
             self._sync_map()
             self.changed.emit()
+
+    def _next_stop_time_and_index(self):
+        if not self.records:
+            return "600", 0
+        last_time = game_minutes(self.records[-1].get("time", "600"))
+        if last_time is None:
+            return game_time(420), len(self.records)
+        if last_time < 1560:
+            return game_time(min(1560, last_time + 60)), len(self.records)
+        used = {game_minutes(row.get("time", "")) for row in self.records}
+        candidates = []
+        if len(self.records) >= 2:
+            prev = game_minutes(self.records[-2].get("time", ""))
+            if prev is not None and prev < 1550:
+                candidates.append(min(1550, prev + 60))
+                mid = ((prev + 1560) // 20) * 10
+                if prev < mid < 1560:
+                    candidates.append(mid)
+        candidates.extend(range(1500, 359, -60))
+        candidates.extend(range(1550, 359, -10))
+        chosen = next((minute for minute in candidates if minute not in used), 1500)
+        insert_at = next(
+            (idx for idx, row in enumerate(self.records)
+             if (game_minutes(row.get("time", "")) or 0) > chosen),
+            len(self.records),
+        )
+        return game_time(chosen), insert_at
 
     def add(self):
         if len(self.records) >= 100:
             return
-        previous = self.records[-1] if self.records else {}
-        last_time = game_minutes(previous.get("time", "600"))
-        if self.records and last_time == 1560:
+        next_time, insert_at = self._next_stop_time_and_index()
+        anchor = self.records[insert_at - 1] if insert_at > 0 else (self.records[0] if self.records else {})
+        if self._is_bed(anchor):
+            anchor = next((row for row in reversed(self.records) if not self._is_bed(row)), {})
+        new_stop = {
+            "id": str(uuid.uuid4()),
+            "time": next_time,
+            "location": anchor.get("location", "Town"),
+            "x": anchor.get("x", 32),
+            "y": anchor.get("y", 62),
+            "facing": anchor.get("facing", "down"),
+            "activity": "",
+        }
+        self.records.insert(insert_at, new_stop)
+        self.render(selected_row=insert_at)
+        self.changed.emit()
+
+    def sort_by_time(self):
+        if len(self.records) < 2:
             return
-        next_time = game_time(min(1560, (last_time if last_time is not None else 360) + 60)) if self.records else "600"
-        self.records.append({"id": str(uuid.uuid4()), "time": next_time, "location": previous.get("location", "Town"), "x": previous.get("x", 32), "y": previous.get("y", 62), "facing": previous.get("facing", "down"), "activity": ""})
-        self.render()
-        self.table.selectRow(len(self.records) - 1)
+        current_row = self.table.currentRow()
+        selected_id = self.records[current_row].get("id") if 0 <= current_row < len(self.records) else None
+        ordered = sorted(
+            self.records,
+            key=lambda row: (game_minutes(row.get("time", "")) if game_minutes(row.get("time", "")) is not None else 99999),
+        )
+        if ordered == self.records:
+            return
+        self.records = ordered
+        new_row = next((i for i, row in enumerate(self.records) if selected_id is not None and row.get("id") == selected_id), 0)
+        self.render(selected_row=new_row)
         self.changed.emit()
 
     def move(self, step):
         row = self.table.currentRow()
         if row >= 0 and 0 <= row + step < len(self.records):
             self.records[row], self.records[row + step] = self.records[row + step], self.records[row]
-            self.render()
-            self.table.selectRow(row + step)
+            self.render(selected_row=row + step)
             self.changed.emit()
 
     def remove(self):
         row = self.table.currentRow()
         if row >= 0:
             del self.records[row]
-            self.render()
-            if self.records:
-                self.table.selectRow(min(row, len(self.records) - 1))
+            next_row = min(row, len(self.records) - 1) if self.records else None
+            self.render(selected_row=next_row)
             self.changed.emit()
 
     def dump(self):

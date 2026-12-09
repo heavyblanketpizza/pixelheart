@@ -88,7 +88,7 @@ class ColorMaskTests(unittest.TestCase):
         self.image.putpixel((0, 0), (255, 0, 0, 255))
         self.image.putpixel((1, 0), (255, 0, 0, 255))
         self.image.putpixel((3, 2), (255, 0, 0, 255))
-        # Invisible pixels with different hidden colors are one transparent region.
+
         self.image.putpixel((2, 1), (9, 9, 9, 0))
 
     def tearDown(self):
@@ -129,6 +129,147 @@ class ApplyMaskTests(unittest.TestCase):
         image = Image.new("RGBA", (4, 4))
         self.assertEqual(apply_mask(image, brush_mask([(2, 1)], 1, (4, 4)), (1, 1, 1, 255)), (2, 1, 3, 2))
         self.assertIsNone(apply_mask(image, None, (1, 1, 1, 255)))
+
+
+class PixelPainterFixTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from meetcute.theme import apply_theme
+        cls.app = QApplication.instance() or QApplication([])
+        apply_theme(cls.app)
+
+    def _dialog(self, kind="sprite", width=64, height=128):
+        from PySide6.QtWidgets import QDialog
+        from meetcute.pixel_painter import PixelPainterDialog
+        from meetcute_core.pixel_layers import blank_painting
+        doc = blank_painting(kind, width, height)
+        dialog = PixelPainterDialog(doc, kind=kind, title="Test painter")
+        dialog.resize(1280, 860)
+        dialog.canvas.set_zoom(8)
+        def cleanup():
+            doc.mark_saved()
+            dialog.done(QDialog.DialogCode.Rejected)
+            dialog.deleteLater()
+            self.app.processEvents()
+        self.addCleanup(cleanup)
+        return dialog
+
+    def test_fill_tool_immediately_syncs_undo_preview_and_swatches(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        dialog = self._dialog()
+        red = (220, 40, 40, 255)
+        dialog.tools.primary = red
+        dialog.set_tool("fill")
+        self.assertFalse(dialog.actions["undo"].isEnabled())
+        self.assertFalse(dialog.undo_button.isEnabled())
+        self.assertEqual(dialog.color_panel.sheet_swatches.colors, [])
+        zoom = dialog.canvas.zoom
+        pos = QPoint(2 * zoom + zoom // 2, 2 * zoom + zoom // 2)
+        QTest.mousePress(dialog.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+        self.assertTrue(dialog.actions["undo"].isEnabled())
+        self.assertTrue(dialog.undo_button.isEnabled())
+        self.assertEqual(dialog.undo_button.text(), "Undo")
+        self.assertIn(red, dialog.color_panel.sheet_swatches.colors)
+        self.assertIn(red, dialog.color_panel.recent.colors)
+        self.assertEqual(dialog.preview.images[0].pixelColor(2, 2).getRgb(), red)
+        QTest.mouseRelease(dialog.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+        dialog.undo_button.click()
+        self.assertEqual(dialog.document.pixel_at(2, 2), (0, 0, 0, 0))
+        self.assertTrue(dialog.redo_button.isEnabled())
+        dialog.redo_button.click()
+        self.assertEqual(dialog.document.pixel_at(2, 2), red)
+
+    def test_space_drag_works_after_clicking_tool_button_and_respects_text_inputs(self):
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        dialog = self._dialog()
+        dialog.show()
+        self.app.processEvents()
+        pencil = dialog.tool_strip.buttons["pencil"]
+        pencil.setFocus()
+        pencil.click()
+        self.app.processEvents()
+        QTest.keyPress(pencil, Qt.Key.Key_Space)
+        self.assertTrue(dialog.canvas._space)
+        self.assertEqual(dialog.canvas.cursor().shape(), Qt.CursorShape.OpenHandCursor)
+        QTest.keyRelease(pencil, Qt.Key.Key_Space)
+        self.assertFalse(dialog.canvas._space)
+        self.assertEqual(dialog.canvas.cursor().shape(), Qt.CursorShape.CrossCursor)
+        # Space inside hex QLineEdit must not trigger canvas pan
+        dialog.color_panel.hex.setFocus()
+        self.app.processEvents()
+        QTest.keyPress(dialog.color_panel.hex, Qt.Key.Key_Space)
+        self.assertFalse(dialog.canvas._space)
+        QTest.keyRelease(dialog.color_panel.hex, Qt.Key.Key_Space)
+
+    def test_mirror_button_keeps_short_label_when_toggled(self):
+        dialog = self._dialog()
+        self.assertEqual(dialog.mirror_button.text(), "Mirror")
+        dialog.actions["mirror"].toggle()
+        self.assertTrue(dialog.tools.mirror)
+        self.assertEqual(dialog.mirror_button.text(), "Mirror")
+        dialog.actions["mirror"].toggle()
+        self.assertEqual(dialog.mirror_button.text(), "Mirror")
+
+    def test_opacity_drag_does_not_rebuild_layer_list_or_scan_sheet_colors(self):
+        from unittest.mock import patch
+        dialog = self._dialog()
+        with patch.object(dialog.layer_panel.list, "clear", wraps=dialog.layer_panel.list.clear) as cleared, \
+                patch.object(dialog.document, "sheet_colors", wraps=dialog.document.sheet_colors) as scanned:
+            for value in (90, 80, 70, 60, 50):
+                dialog.layer_panel.opacity.setValue(value)
+        cleared.assert_not_called()
+        scanned.assert_not_called()
+        self.assertEqual(dialog.document.active_layer.opacity, 50)
+        self.assertIn("50%", dialog.layer_panel.list.item(0).text())
+
+    def test_onion_skin_caches_silhouettes_and_wrong_button_does_not_end_stroke(self):
+        from unittest.mock import patch
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        import meetcute.pixel_canvas as canvas_mod
+        dialog = self._dialog()
+        dialog.tools.primary = (220, 40, 40, 255)
+        zoom = dialog.canvas.zoom
+        QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(2 * zoom, 2 * zoom))
+        dialog.canvas.set_active_frame(1)
+        dialog.actions["onion"].setChecked(True)
+        with patch.object(canvas_mod, "_silhouette", wraps=canvas_mod._silhouette) as sil:
+            dialog.canvas.grab()
+            first_calls = sil.call_count
+            dialog.canvas.grab()
+            self.assertEqual(sil.call_count, first_calls)
+        # Wrong mouse button release does not finish left-button stroke
+        p0 = QPoint(18 * zoom + 2, 2 * zoom + 2)
+        p1 = QPoint(19 * zoom + 2, 2 * zoom + 2)
+        QTest.mousePress(dialog.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p0)
+        self.assertTrue(dialog.tools.active)
+        QTest.mouseRelease(dialog.canvas, Qt.MouseButton.RightButton, Qt.KeyboardModifier.NoModifier, p0)
+        self.assertTrue(dialog.tools.active)
+        QTest.mouseMove(dialog.canvas, p1)
+        QTest.mouseRelease(dialog.canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p1)
+        self.assertFalse(dialog.tools.active)
+        self.assertEqual(dialog.document.pixel_at(19, 2), (220, 40, 40, 255))
+
+    def test_dark_grid_preview_scaling_starter_palette_and_compact_sidebar(self):
+        from meetcute.pixel_panels import STARTER_PALETTE
+        portrait = self._dialog(kind="portrait", width=128, height=192)
+        self.assertLessEqual(portrait.side_scroll.width(), 296)
+        self.assertGreaterEqual(portrait.preview.view.minimumHeight(), 148)
+        self.assertEqual(portrait.color_panel.starter_swatches.colors, list(STARTER_PALETTE))
+        portrait.color_panel.starter_swatches.chosen.emit(STARTER_PALETTE[0])
+        self.assertEqual(portrait.tools.primary, STARTER_PALETTE[0])
+        # Dark background renders crisp visible pixels without errors
+        portrait.actions["dark"].setChecked(True)
+        portrait.canvas.grab()
+        # HD 128x128 portrait previews without clipping or error
+        hd = self._dialog(kind="portrait", width=256, height=384)
+        hd.preview.view.resize(240, 152)
+        hd.preview.view.grab()
 
 
 if __name__ == "__main__":

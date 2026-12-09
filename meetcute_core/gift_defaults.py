@@ -31,12 +31,12 @@ from pathlib import Path
 VANILLA_GIFT_GAME_VERSION = "1.6.15"
 SPECIAL_GIFT_IDS = frozenset({"StardropTea"})
 
-# Keep the original universal ID/category references together for auditing.
-# The only context tags in these lists are book_item (neutral) and
-# category_trinket (dislike). No bundled object has category_trinket. All
-# bundled skill/power books stay neutral naturally except Price Catalogue's
-# explicit dislike. Lost Book is category zero and is not an ordinary book
-# gift: universal neutral context tags do not override categories here.
+
+
+
+
+
+
 _UNIVERSAL = {
     "love": frozenset("74 446 797 373 279".split()),
     "like": frozenset(
@@ -55,31 +55,31 @@ _UNIVERSAL = {
 }
 _PRECEDENCE = ("love", "hate", "like", "dislike")
 
-# Data/Objects Type == Arch; the catalog intentionally omits the raw Type.
-# Artifacts default to dislike, including explicit universal-hate IDs such
-# as Chewing Stick and Rusty Spoon. Penny/Dwarf exceptions are personal NPC
-# behavior and do not apply to a newly authored character.
+
+
+
+
 _ARTIFACT_IDS = frozenset(
     "96 97 98 99 100 101 103 104 105 106 107 108 109 110 111 112 113 114 "
     "115 116 117 118 119 120 121 122 123 124 125 126 127 "
     "579 580 581 582 583 584 585 586 587 588 589".split()
 )
 
-# Only four otherwise-neutral catalog objects trigger a price/edibility
-# fallback. Keep their factual (base sell price, edibility) values, rather
-# than duplicating all 807 source object definitions or creative text.
+
+
+
 _NEUTRAL_FALLBACK_FACTS = {
-    "283": (80, -15),  # Holly
-    "296": (5, 10),    # Salmonberry
-    "399": (8, 5),     # Spring Onion
-    "889": (1, 1),     # Qi Fruit
+    "283": (80, -15),
+    "296": (5, 10),
+    "399": (8, 5),
+    "889": (1, 1),
 }
 
 
 def _catalog_taste(item_id: str, category: int) -> str:
     taste = "neutral"
-    # The game's category lookup also compares "0". Omitting that check
-    # would incorrectly make Sugar, jellies, totems, etc. neutral.
+
+
     for candidate in _PRECEDENCE:
         if str(category) in _UNIVERSAL[candidate]:
             taste = candidate

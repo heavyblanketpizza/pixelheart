@@ -221,8 +221,8 @@ class InteriorCanvasTests(QtTestCase):
         self.canvas.set_placement(definition)
         self.move(9, 7)
         image = self.canvas.grab().toImage()
-        # The top of the actual sprite is above its footprint, so this pixel
-        # cannot come from the green placement rectangle.
+
+
         sample = image.pixelColor(self.point(9, 6))
         self.assertGreater(sample.red(), sample.green() + 80)
 

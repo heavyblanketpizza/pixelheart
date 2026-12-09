@@ -60,8 +60,8 @@ class GiftDragTests(QtTestCase):
         return mime
 
     def dispatch(self, event_type, receiver, source, mime):
-        # Qt only supplies source() for an active platform drag. Keep the real
-        # event and widget dispatcher, supplying only that platform-owned field.
+
+
         class SourcedEvent(event_type):
             def source(self):
                 return source
@@ -116,7 +116,7 @@ class GiftDragTests(QtTestCase):
 
             def exec(self, *args):
                 captured["started"] = captured.get("started", 0) + 1
-                # Cancellation must also remove feedback left by a drag target.
+
                 page.lists["love"].drop_feedback(True)
                 return Qt.DropAction.IgnoreAction
 
@@ -177,6 +177,26 @@ class GiftDragTests(QtTestCase):
                     self.assertFalse(event.isAccepted())
                 self.assert_highlight(target, False)
                 self.assertEqual(self.page.dump(), before)
+
+    def test_same_taste_drop_is_ignored_without_dirtying_or_reordering(self):
+        self.page.assign_items([TULIP, "(O)66"], "love")
+        before = self.page.dump()
+        changes = QSignalSpy(self.page.changed)
+
+        # Dropping from love back onto love is ignored without emitting changed.
+        love = self.page.lists["love"]
+        for receiver in (love.viewport(), love.drop_area):
+            mime = self.mime([TULIP])
+            enter = self.dispatch(QDragEnterEvent, receiver, love, mime)
+            self.assertFalse(enter.isAccepted())
+            drop = self.dispatch(QDropEvent, receiver, love, mime)
+            self.assertFalse(drop.isAccepted())
+
+        # Dropping an already-loved item from the library onto love is also a no-op.
+        drop = self.dispatch(QDropEvent, love.viewport(), self.page.library, self.mime([TULIP]))
+        self.assertFalse(drop.isAccepted())
+        self.assertEqual(self.page.dump(), before)
+        self.assertEqual(changes.count(), 0)
 
 
 if __name__ == "__main__":

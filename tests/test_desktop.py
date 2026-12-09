@@ -2,8 +2,8 @@
 
 import os
 
-# Select the headless platform before importing any Qt modules. These tests
-# exercise real widgets and signals without showing windows or native dialogs.
+
+
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import json
@@ -494,7 +494,8 @@ class DesktopTests(QtTestCase):
         self.assertFalse(window.export_page.export_button.isEnabled())
         for index in range(window.export_page.list.count()):
             item = window.export_page.list.item(index)
-            if "Appearances.summer.portrait" in item.text():
+            if item.data(Qt.ItemDataRole.UserRole)["field"] == "appearances.summer.portrait":
+                self.assertIn("Summer portrait", item.text())
                 window.export_page.open_issue(item)
                 break
         self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["artwork"])

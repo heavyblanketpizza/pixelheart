@@ -77,7 +77,7 @@ class GameTemplateTests(unittest.TestCase):
             self.assertEqual(portrait.getpixel((0, 0)), (200, 10, 10, 255))
         self.assertEqual(Path(result["sprite"]).parent, destination)
         self.assertEqual(result["sprite_source"]["asset"], "Characters/Abigail")
-        # Importing verifies the copied PNG against this hash.
+
         import hashlib
         for kind in ("portrait", "sprite"):
             self.assertEqual(result[f"{kind}_source"]["sha256"],

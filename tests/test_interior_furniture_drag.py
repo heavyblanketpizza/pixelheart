@@ -45,9 +45,9 @@ class InteriorFurnitureDragTests(QtTestCase):
         self.app.processEvents()
 
     def finish_native_drags(self):
-        # A mocked QDrag.exec does not send the platform's final DragLeave on
-        # cancellation. Balance accepted enters before destroying their target;
-        # QApplication routes later drag events through its shared drag manager.
+
+
+
         for dialog in self.dialogs:
             self.app.sendEvent(dialog.canvas, QDragLeaveEvent())
 
@@ -88,8 +88,8 @@ class InteriorFurnitureDragTests(QtTestCase):
                            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
 
     def dispatch(self, event_type, dialog, source, mime, x, y):
-        # Qt owns source() during a platform drag. Keep real Qt dispatch while
-        # supplying that one field for a deterministic headless test.
+
+
         class SourcedEvent(event_type):
             def source(self):
                 return source
@@ -189,7 +189,7 @@ class InteriorFurnitureDragTests(QtTestCase):
                 self.assertIsNone(dialog.canvas.drag)
                 self.assertEqual(dialog.selected_furniture, placed["id"])
 
-                # Grab the lower half of the chair to retain its grab offset.
+
                 QTest.mousePress(dialog.canvas, Qt.MouseButton.LeftButton,
                                  pos=self.point(dialog, start[0], start[1] + 1))
                 point = QPointF(self.point(dialog, end[0], end[1] + 1))
@@ -214,14 +214,14 @@ class InteriorFurnitureDragTests(QtTestCase):
 
         def drop_and_emit_click(source, mime):
             action = self.native_drop(dialog, source, mime, 6, 7)
-            # Some native event sequences deliver itemClicked before exec exits.
+
             source.itemClicked.emit(source.currentItem())
             self.assertEqual(dialog.canvas.tool, "select")
             self.assertIsNone(dialog.canvas._placement)
             return action
 
         self.gesture(dialog, drop_and_emit_click)
-        # A delayed release signal must also remain part of the old gesture.
+
         dialog.catalog_list.itemClicked.emit(dialog.catalog_list.currentItem())
         self.assertEqual(dialog.canvas.tool, "select")
         self.assertIsNone(dialog.canvas._placement)
@@ -250,7 +250,7 @@ class InteriorFurnitureDragTests(QtTestCase):
             dialog = self.editor(kind)
             valid = (6, 7) if kind == "residence" else (0, 6)
             self.gesture(dialog, lambda source, mime: self.native_drop(dialog, source, mime, *valid))
-            # Retain both history stacks so a failed drop cannot silently erase redo.
+
             second = (9, 7) if kind == "residence" else (5, 6)
             dialog.draft.place_furniture(CHAIR, *second)
             dialog.undo()
@@ -318,8 +318,8 @@ class InteriorFurnitureDragTests(QtTestCase):
 
         self.finish_native_drags()
 
-        # Keep the old target alive here: without a final DragLeave Qt would
-        # route the new editor's move/drop back to it after rejecting its enter.
+
+
         with patch.object(dialog.canvas, "dragMoveEvent", wraps=dialog.canvas.dragMoveEvent) as old_moves, \
                 patch.object(dialog.canvas, "dropEvent", wraps=dialog.canvas.dropEvent) as old_drops:
             for event_type in (QDragEnterEvent, QDragMoveEvent, QDropEvent):

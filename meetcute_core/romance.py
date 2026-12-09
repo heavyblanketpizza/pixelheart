@@ -8,6 +8,7 @@ from .story_planning import _valid_text
 
 
 ROMANCE_HEARTS = (2, 4, 6, 8, 10, 14)
+FRIENDSHIP_HEARTS = (2, 4, 6, 8)
 
 
 class RomanceError(ValueError):
@@ -41,8 +42,13 @@ def new_romance_event(character, hearts):
 
 
 def new_romance_events(character=None):
-    """Return six fresh, blank scenes without adding chapters or arcs."""
-    return [new_romance_event(character, hearts) for hearts in ROMANCE_HEARTS]
+    """Return fresh, blank milestone scenes without adding chapters or arcs.
+
+    Non-romanceable characters receive only the four friendship milestones
+    (2, 4, 6, and 8 hearts) so invalid dating/married drafts are never seeded.
+    """
+    milestones = FRIENDSHIP_HEARTS if isinstance(character, dict) and character.get("romanceable") is False else ROMANCE_HEARTS
+    return [new_romance_event(character, hearts) for hearts in milestones]
 
 
 def group_romance_events(events):

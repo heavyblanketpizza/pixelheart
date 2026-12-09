@@ -171,9 +171,9 @@ def validate_architecture(data):
             raise InteriorError("Architectural pieces cannot overlap one another.")
         occupied.update(cells)
     if placements and not architecture_walkable_connected(data):
-        # Storage must still open spouse designs accepted by the old bottom-
-        # entry rule. Editing and export enforce actual farmhouse access via
-        # validate_spouse_access; this fallback exists only for legacy loading.
+
+
+
         if (data["kind"] != "spouse"
                 or not _architecture_walkable_from(data, None, {tuple(data["entry"])})):
             raise InteriorError("Keep a walkable route between rooms around architectural pieces.")

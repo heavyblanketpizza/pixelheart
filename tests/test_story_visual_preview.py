@@ -60,7 +60,7 @@ class StoryVisualPreviewTests(QtTestCase):
         page = self.load()
         self.assertIn("$npc", page.actors.canvas.sprites)
         self.assertEqual(page.actors.canvas.sprite_frame(page.actors.records[0]).pixelColor(5, 5).name(), "#449966")
-        self.assertFalse(page.rehearsal_portrait.isHidden())
+        self.assertFalse(page.rehearsal_box.isHidden())
         self.assertEqual(page.rehearsal_portrait.pixmap().toImage().pixelColor(10, 10).name(), "#cc6633")
         self.assertFalse(self.window.dirty)
 
@@ -127,12 +127,13 @@ class StoryVisualPreviewTests(QtTestCase):
         page.actors.farmer.setCurrentIndex(1)
         self.assertIn("sir Taylor", page.rehearsal_text.text())
         self.assertEqual(page.rehearsal_choice.itemText(0), "His answer")
-        self.assertIn("sir Taylor", page.choice_result.text())
-        self.assertNotIn("$h", page.choice_result.text())
+        box_reply = " ".join(" ".join(p.lines) for p in page.rehearsal_box.pages)
+        self.assertIn("sir Taylor", box_reply)
+        self.assertNotIn("$h", box_reply)
         page.rehearsal_choice.setCurrentIndex(1)
         page.rehearsal_gender.setCurrentIndex(0)
         self.assertEqual(page.rehearsal_choice.currentIndex(), 1)
-        self.assertIn("Later, ma'am Taylor", page.choice_result.text())
+        self.assertIn("Later, ma'am Taylor", " ".join(" ".join(p.lines) for p in page.rehearsal_box.pages))
         self.assertEqual(page.records, before)
 
     def test_scene_layout_has_no_horizontal_scroll_at_minimum_window(self):

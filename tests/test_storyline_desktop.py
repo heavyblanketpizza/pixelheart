@@ -75,7 +75,7 @@ class StorylineDesktopTests(QtTestCase):
         workshop.page = page
         self.widgets.append(page)
         page.load(workshop.base)
-        # Mirror StoryPage: every authored edit refreshes the references.
+
         page.changed.connect(page.refresh_context)
         return page, workshop
 
@@ -348,6 +348,49 @@ class StorylineDesktopTests(QtTestCase):
         target = page.brief_fields["motif"]
         self.assertTrue(page.brief_scroll.viewport().rect().contains(
             target.mapTo(page.brief_scroll.viewport(), target.rect().center())))
+
+    def test_event_actions_toolbar_flexible_list_height_restore_notice_and_aftermath_empty_detail(self):
+        from meetcute.life_page import LifePage
+        from meetcute.story_aftermath import EventAftermath
+        from meetcute_core.life import new_life_record
+
+        page, _ = self.make_page()
+        page.resize(900, 720)
+        page.show()
+        self.application.processEvents()
+        # Event actions sit on one balanced horizontal toolbar row.
+        ys = {
+            btn.mapTo(page.chapter_panel, btn.rect().center()).y()
+            for btn in (page.new_event_button, page.event_earlier, page.event_later, page.unlink_button)
+        }
+        self.assertLessEqual(max(ys) - min(ys), 4)
+        # event_list uses min/max height instead of locked setFixedHeight.
+        self.assertLess(page.event_list.minimumHeight(), page.event_list.maximumHeight())
+        # Restoring a removed chapter hides the stale removal notice.
+        page.remove_chapter()
+        self.assertFalse(page.notice.isHidden())
+        page.restore_removed()
+        self.assertTrue(page.notice.isHidden())
+        # EventAftermath hides linked_detail when empty and reveals it when a rule is linked.
+        life = LifePage()
+        self.addCleanup(life.deleteLater)
+        for editor in life.editors.values():
+            self.widgets.append(editor)
+        life.load(self.character)
+        workshop = SimpleNamespace(
+            window=SimpleNamespace(life=life, open_life_editor=lambda *_: None),
+            character=lambda: deepcopy(self.character),
+        )
+        aftermath = EventAftermath(workshop)
+        self.widgets.append(aftermath)
+        aftermath.load(self.first, self.character)
+        self.assertTrue(aftermath.linked_detail.isHidden())
+        row = new_life_record("dialogues")
+        row["conditions"]["after_event_id"] = self.first["id"]
+        row["text"] = "I remember that afternoon."
+        life.editors["dialogues"].load([row])
+        aftermath.refresh_context(self.character)
+        self.assertFalse(aftermath.linked_detail.isHidden())
 
 
 if __name__ == "__main__":

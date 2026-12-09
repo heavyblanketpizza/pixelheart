@@ -1,6 +1,8 @@
 """Claude through the official Anthropic SDK, imported only when this provider is chosen."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from .providers import ProviderError, Reply, StreamCancelled, Text, ToolCall, ToolResult, ToolSpec, Turn
 
 
@@ -8,6 +10,8 @@ DEFAULT_MODEL = "claude-opus-5-5"
 MAX_TOKENS = 16000
 CHECK_TIMEOUT = 10.0
 EFFORT = "medium"
+MAX_PAUSE_CONTINUATIONS = 3
+_USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 BETAS = ("server-side-fallback-2026-07-01",)
 NOT_INSTALLED = "The Anthropic SDK isn't installed with this copy of MEETC#TE."
 AUTH_MESSAGE = "MEETC#TE couldn't sign in to Anthropic. Check the API key in Set up AI designer."
@@ -95,9 +99,16 @@ def anthropic_error(exc: Exception, model: str) -> ProviderError:
     if isinstance(exc, anthropic.APIConnectionError):
         return ProviderError("offline", "Couldn't reach the provider. Check your connection.")
     if isinstance(exc, TypeError) and "authentication" in str(exc).lower():
-        # The SDK builds a client without credentials and only complains at request time.
+
         return ProviderError("auth", AUTH_MESSAGE)
     return ProviderError("server", f"The provider returned an error: {exc}")
+
+
+def _merge_usage(totals: dict[str, int], counts) -> None:
+    for field in _USAGE_FIELDS:
+        value = getattr(counts, field, None)
+        if isinstance(value, int):
+            totals[field] = totals.get(field, 0) + value
 
 
 class AnthropicProvider:
@@ -118,7 +129,7 @@ class AnthropicProvider:
                 raise ProviderError("not_configured", NOT_INSTALLED) from None
             try:
                 self._client = anthropic.Anthropic(api_key=self.api_key or None)
-            except Exception:  # the SDK refuses to build a client without any credential
+            except Exception:
                 raise ProviderError("auth", AUTH_MESSAGE) from None
         return self._client
 
@@ -128,15 +139,35 @@ class AnthropicProvider:
 
     def complete(self, *, system: str, tools: list[ToolSpec], turns: list[Turn], on_text=None) -> Reply:
         request = anthropic_request(self.model, system, tools, turns)
+        base_messages = list(request["messages"])
+        combined_content = []
+        combined_usage: dict[str, int] = {}
+        continuations = 0
         try:
             response = self._stream(request, on_text)
-            if getattr(response, "stop_reason", None) == "pause_turn":
-                request["messages"] = request["messages"] + [{"role": "assistant", "content": list(response.content)}]
+            combined_content.extend(list(getattr(response, "content", None) or []))
+            _merge_usage(combined_usage, getattr(response, "usage", None))
+            while getattr(response, "stop_reason", None) == "pause_turn" and continuations < MAX_PAUSE_CONTINUATIONS:
+                continuations += 1
+                request = {
+                    **request,
+                    "messages": base_messages + [{"role": "assistant", "content": list(combined_content)}],
+                }
                 response = self._stream(request, on_text)
+                combined_content.extend(list(getattr(response, "content", None) or []))
+                _merge_usage(combined_usage, getattr(response, "usage", None))
         except StreamCancelled:
             raise
         except Exception as exc:
             raise anthropic_error(exc, self.model) from None
+        if continuations > 0:
+            merged = SimpleNamespace(
+                content=combined_content,
+                stop_reason=getattr(response, "stop_reason", None),
+                stop_details=getattr(response, "stop_details", None),
+                usage=SimpleNamespace(**combined_usage) if combined_usage else None,
+            )
+            return anthropic_reply(merged, self.model)
         return anthropic_reply(response, self.model)
 
     def _stream(self, request, on_text):

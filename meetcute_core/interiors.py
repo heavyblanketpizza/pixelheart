@@ -555,8 +555,8 @@ def normalize_interior(value):
             raise InteriorError("Keep a clear, walkable approach on both sides of each interior opening.")
     if "doorway" in data and doorway_exit(data) not in reachable_tiles(data):
         raise InteriorError("Keep a walkable route from the arrival to the doorway.")
-    # Access is an editing/export rule so older blocked spouse rooms can still
-    # open for repair. Their standing tile remains protected above.
+
+
     return data
 
 
@@ -584,8 +584,8 @@ def room_edit_candidate(data, *, room_id=None, x, y, width=None, height=None,
     if previous is not None and (x, y, width, height) == tuple(previous[key] for key in ("x", "y", "width", "height")):
         return original
 
-    # Preserve floor and wall pieces only when they unambiguously belong to the
-    # moved room. A rug or wide painting across a join requires an explicit edit.
+
+
     carried = set()
     if previous is not None:
         definitions = {entry["id"]: entry for entry in original["catalog"]}
@@ -612,7 +612,7 @@ def room_edit_candidate(data, *, room_id=None, x, y, width=None, height=None,
                 for sy in (room["y"] - height, room["y"] + room["height"]):
                     if abs(sy - y) <= 1:
                         positions.append((abs(sy - y), -horizontal, x, sy))
-    # Exact valid placement wins, including a one-room residence with no joins.
+
     targets = [(x, y)] + [(sx, sy) for _, _, sx, sy in sorted(positions)]
     identity = room_id or uuid.uuid4().hex
     first_error = None
@@ -658,8 +658,8 @@ def room_edit_candidate(data, *, room_id=None, x, y, width=None, height=None,
             for anchor in (key for key in ("entry", "spouse_stand", "doorway") if key in candidate):
                 candidate[anchor][0] += shift_x
                 candidate[anchor][1] += shift_y
-        # Retain the user's canvas, extending only as needed for the room and
-        # its border. At the format limit the room may reach the canvas edge.
+
+
         for dimension, coordinate, shift in (("width", "x", shift_x), ("height", "y", shift_y)):
             extent = max(room[coordinate] + room[dimension] for room in candidate["rooms"])
             candidate[dimension] = min(96, max(candidate[dimension] + shift, extent + 1))
@@ -690,9 +690,9 @@ class InteriorDraft:
         validate_spouse_access(candidate, before=self.data)
         from .interior_architecture_rules import validate_architecture_rules
         validate_architecture_rules(candidate, before=self.data)
-        # Keep pre-existing placements intact when opening, restyling or
-        # refreshing a library. New placements and deliberate moves/rotations
-        # must follow current placement rules; failed edits leave history alone.
+
+
+
         existing = {item["id"]: item for item in self.data["furniture"]}
         dx, dy = _layout_translation(self.data, candidate)
         carried = _carried_room_items(self.data, candidate)
@@ -875,19 +875,19 @@ def map_layers(data, enabled=None):
                     put("Back", x, y-distance, tile)
                     if y-distance >= 0:
                         walls.add((x, y-distance))
-                    # The baseboard blocks entry into the wall. Native hanging
-                    # furniture needs the upper two rows free of Buildings tiles.
+
+
                     if distance == 1:
                         put("Buildings", x, y-distance, data["atlas"]["tile_count"])
     envelope = floor | walls
-    # Room walls are missing floor bounded by real room trim. Their entire
-    # cavity remains impassable, including Back wall faces and empty centers;
-    # Front art alone does not block movement in the game.
+
+
+
     for x, y in partition_cells(data, enabled, cutaway_only=True):
         put("Buildings", x, y, data["atlas"]["tile_count"])
-    # Wallpaper is a three-row north-wall finish, never structural edge art.
-    # Legacy/custom designs without frame artwork still keep their collision
-    # boundary; transparent blockers must not repeat a wallpaper baseboard.
+
+
+
     for x, y in sorted(envelope):
         for nx, ny in ((x-1, y), (x+1, y), (x, y-1), (x, y+1)):
             if (nx, ny) not in envelope:
@@ -897,9 +897,9 @@ def map_layers(data, enabled=None):
     if frame and data["kind"] == "residence":
         def outside(x, y, role):
             if (x, y) not in envelope:
-                # A stepped ceiling shares a cell with the adjacent vertical
-                # edge. Resolve that junction from occupancy on every write,
-                # so left/right room order cannot overwrite it with a side.
+
+
+
                 if (x, y+1) in envelope:
                     if (x-1, y) in envelope and "top_join_left" in frame:
                         role = "top_join_left"
@@ -921,9 +921,9 @@ def map_layers(data, enabled=None):
                 if (x+1, y) not in envelope:
                     outside(x+1, y-1, "top_right")
             if bottom:
-                # The source's lower trim has a transparent floor-facing half.
-                # Keep the floor underneath it and draw it in Front, as the
-                # game does, so furniture and characters can pass behind it.
+
+
+
                 left, right = (x-1, y) not in envelope, (x+1, y) not in envelope
                 role = "bottom_left_inner" if left and not right else "bottom_right_inner" if right and not left else "bottom"
                 if (x+1, y+1) in floor and "bottom_join_right" in frame:
@@ -973,7 +973,7 @@ def animation_tile(data, tile, elapsed_ms):
 
 def interior_background(data):
     """Match the cutaway backdrop across the rendered map and its viewport."""
-    return "#050304" if data.get("room_frame") and data["kind"] == "residence" else "#292d30"
+    return "#050304" if data.get("room_frame") and data["kind"] == "residence" else "#2d241c"
 
 
 def render_interior(data, project_root, elapsed_ms=0, grid=False, *, time_of_day="day", lights_on=True):
@@ -1012,8 +1012,8 @@ def render_interior(data, project_root, elapsed_ms=0, grid=False, *, time_of_day
                 is_floor = point in floor and not (layer == "Front" and point in partition_art)
                 color = "#b2ad96" if is_floor else "#d2cdbb"
                 draw.rectangle((x, y, x+15, y+15), fill=color)
-                # A deliberately plain room model until the user's game art is
-                # connected. Subtle seams make the space readable without a grid.
+
+
                 if is_floor:
                     draw.line((x, y+15, x+15, y+15), fill="#a8a28b")
                     if (index // width) % 2 == 0:
@@ -1049,8 +1049,8 @@ def render_interior(data, project_root, elapsed_ms=0, grid=False, *, time_of_day
                     dx, dy = held_item_preview_offset(definition, item["rotation"], sprite_size=sprite.size)
                     image.alpha_composite(sprite, (x + dx, y + dy))
             except (FurnitureValidationError, OSError):
-                # The native item remains exportable even when its optional
-                # local sprite or observed tabletop position is unresolved.
+
+
                 pass
     draw_layer("Front")
     if sheet is not None:
@@ -1082,7 +1082,7 @@ def interior_export_issues(data, root):
         width, height = image.size
         if width % 16 or height % 16 or width // 16 != data["atlas"]["columns"] or width * height // 256 != data["atlas"]["tile_count"]:
                 raise InteriorError("The interior tilesheet dimensions have changed; import it again.")
-        # Preview assets also belong to the portable editable project.
+
         for reference in interior_asset_references(data):
             if not asset_path(reference, root).is_file():
                 raise InteriorError("An interior artwork file is missing: " + reference)
@@ -1128,8 +1128,8 @@ def interior_tmx(data, *, enabled=None, design_id=""):
                               name="meetcute_collision", tilewidth="16", tileheight="16", tilecount="1", columns="1")
     ET.SubElement(collision, "image", source="collision.png", width="16", height="16")
     layers = map_layers(data, enabled)
-    # A separate tileset reference scopes the marker to one coordinate while
-    # preserving the original sheet and animation without changing its pixels.
+
+
     if data["kind"] == "spouse" and design_id:
         first_gid = atlas["tile_count"] + 2
         x, y = data["spouse_stand"]
@@ -1151,8 +1151,8 @@ def interior_tmx(data, *, enabled=None, design_id=""):
                               tilewidth="16", tileheight="16", tilecount="8", columns="8")
         ET.SubElement(paths, "image", source="paths.png", width="128", height="16")
         layers["Paths"][y * width + x] = path_first + 7
-    # Native DecoratableLocation requires this vanilla sheet when it initializes
-    # wall/floor regions, even when the authored finish uses a custom atlas.
+
+
     native_first = max(int(sheet.get("firstgid")) + int(sheet.get("tilecount")) for sheet in root.findall("tileset"))
     native_surfaces = ET.SubElement(root, "tileset", firstgid=str(native_first), name="walls_and_floors",
                                     tilewidth="16", tileheight="16", tilecount="688", columns="16")
@@ -1180,7 +1180,7 @@ def compile_interior(data, identity, npc_id, root, prefix):
     Image.new("RGBA", (16, 16)).save(stream, format="PNG")
     files[prefix + "collision.png"] = stream.getvalue()
     if data["kind"] == "spouse":
-        # Invisible metadata sheet: Paths index 7 is the documented spouse stand marker.
+
         stream = io.BytesIO()
         Image.new("RGBA", (128, 16)).save(stream, format="PNG")
         files[prefix + "paths.png"] = stream.getvalue()
@@ -1189,7 +1189,7 @@ def compile_interior(data, identity, npc_id, root, prefix):
     default = ""
     for mask in range(1 << len(optional)):
         enabled = permanent | {room["id"] for bit, room in enumerate(optional) if mask & (1 << bit)}
-        # A removed connector may split the house. Such variants are never offered.
+
         floor = floor_cells(data, enabled)
         from .interior_layout import partition_cells, opening_approaches
         from .interior_architecture import architecture_cells, architecture_walkable_connected
@@ -1242,15 +1242,15 @@ def compile_interior(data, identity, npc_id, root, prefix):
         if data["kind"] == "spouse":
             x, y = data["spouse_stand"]
             edits.append({"Layer": "Back", "Position": {"X": x, "Y": y}, "SetProperties": {"Pixelheart.Interiors/SpouseRoom": identity}})
-        # Nonempty region lists select the game's modern WallID/FloorID scan;
-        # otherwise a generic DecoratableLocation uses empty legacy rectangles.
+
+
         regions = ",".join(identity + "_" + room["id"] for room in data["rooms"] if room["id"] in enabled)
         patches.append({"Action": "EditMap", "Target": map_asset, "MapProperties": {"WallIDs": regions, "FloorIDs": regions}, "MapTiles": edits})
         variants.append({"id": key, "map_asset": map_asset, "enabled_rooms": sorted(enabled)})
         if enabled == default_enabled:
             default = key
     if not default:
-        # '0' is truthy; the empty string alone means no valid default.
+
         raise InteriorError("The default room configuration is unavailable.")
     furniture, painted = _exported_furniture(data, npc_id, root)
     runtime = {"version": 1, "location": identity, "spouse_npc": npc_id if data["kind"] == "spouse" else "",
@@ -1291,7 +1291,10 @@ def _exported_furniture(data, npc_id, root):
                             "front": painted_front_png(definition, root)}
         return exported_furniture_id(definition, npc_id)
 
-    furniture = deepcopy(data["furniture"])
+    furniture = sorted(
+        deepcopy(data["furniture"]),
+        key=lambda item: definitions.get(item["item_id"], {}).get("kind") != "rug",
+    )
     for item in furniture:
         item["item_id"] = exported(item["item_id"])
         if "held_item" in item:

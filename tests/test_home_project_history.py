@@ -153,7 +153,7 @@ class HomeProjectHistoryTests(QtTestCase):
         self.assertEqual(self.page.interior_editor.draft.data, after["world"]["locations"][0]["interior"])
 
     def test_embedded_project_uses_only_global_undo_controls(self):
-        # The project controller owns shortcuts throughout the main workspace.
+
         if not hasattr(self.window, "project_history"):
             self.window.project_history = object()
         editor = self.open_home()

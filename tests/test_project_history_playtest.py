@@ -64,6 +64,7 @@ class ProjectHistoryPlaytestTests(QtTestCase):
         page.tests.setCurrentRow(0)
         self.assertFalse(page.pass_button.isEnabled())
         page.test_notes.setPlainText("Ask someone to check the arrival dialogue.")
+        page.flush_notes()
         self.assertEqual(self.records()["load"]["status"], "untested")
         self.assertTrue(self.window.dirty)
         self.assertEqual(self.history().undo_count, 1)
@@ -82,6 +83,7 @@ class ProjectHistoryPlaytestTests(QtTestCase):
         page = self.installed_project()
         evidence = deepcopy(self.window.document["creator"])
         page.test_notes.setPlainText("Pack loads without red errors.")
+        page.flush_notes()
         observation = deepcopy(self.records()["load"])
         page.save_test("passed")
         result = deepcopy(self.records()["load"])
@@ -109,6 +111,7 @@ class ProjectHistoryPlaytestTests(QtTestCase):
         page.test_notes.setPlainText("Watch the SMAPI log.")
         page.tests.setCurrentRow(1)
         page.test_notes.setPlainText("Find the character by the river.")
+        page.flush_notes()
         self.assertEqual(self.history().undo_count, 2)
 
         self.assertTrue(self.window.project_history.undo())
@@ -164,6 +167,7 @@ class ProjectHistoryPlaytestTests(QtTestCase):
         self.assertEqual(persisted["creator"], evidence)
         self.assertEqual(self.window.document["creator"], evidence)
         page.test_notes.setPlainText("A second observation after saving.")
+        page.flush_notes()
         self.assertTrue(self.window.project_history.undo())
         self.assertEqual(page.test_notes.toPlainText(), "Startup works; check the first meeting next.")
         self.assertFalse(self.window.dirty)
@@ -216,7 +220,7 @@ class ProjectHistoryPlaytestTests(QtTestCase):
         self.assertEqual(load_project(self.project_file)["creator"], evidence)
         self.assertFalse(self.window.dirty)
         self.assertFalse(self.history().can_undo)
-        # Saving keeps undo history, so the redone records can come back.
+
         self.assertTrue(self.history().can_redo)
         self.errors.assert_not_called()
 

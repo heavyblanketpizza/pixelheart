@@ -27,7 +27,7 @@ CHAIR = "(F)Test.Chair"
 
 
 class InteriorWindowCatalogueTests(QtTestCase):
-    # Reuse native Qt dispatch helpers without inheriting unrelated test cases.
+
     point = staticmethod(furniture_drag.InteriorFurnitureDragTests.point)
     state = staticmethod(furniture_drag.InteriorFurnitureDragTests.state)
     dispatch = furniture_drag.InteriorFurnitureDragTests.dispatch
@@ -118,7 +118,7 @@ class InteriorWindowCatalogueTests(QtTestCase):
                 self.assertEqual((placed["item_id"], placed["x"], placed["y"]), (PORTHOLE, *wall))
                 self.assertEqual(len(dialog.draft._undo), undo_count + 1)
 
-                # Preserve populated undo and redo stacks across the bad drop.
+
                 dialog.draft.place_furniture(PORTHOLE, *extra)
                 dialog.undo()
                 history = self.state(dialog)

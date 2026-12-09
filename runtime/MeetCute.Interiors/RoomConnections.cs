@@ -1,6 +1,6 @@
 namespace MeetCute.Interiors;
 
-/// <summary>A raised room and its stair passage are one optional expansion.</summary>
+
 internal static class RoomConnections
 {
     internal static bool IsStairway(RoomData room) => room.Kind == "stairway";
@@ -9,7 +9,7 @@ internal static class RoomConnections
         design.Rooms.Where(candidate => candidate.Id == room.Id
             || (IsStairway(candidate) && candidate.UpperRoomId == room.Id)).ToArray();
 
-    // Basic room and variant schemas are checked by the caller first.
+
     internal static bool AreValid(DesignData design)
     {
         var rooms = design.Rooms.ToDictionary(room => room.Id, StringComparer.Ordinal);

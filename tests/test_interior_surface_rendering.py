@@ -87,8 +87,8 @@ class InteriorSurfaceRenderingTests(unittest.TestCase):
 
     def test_spouse_marker_keeps_the_exact_floor_pattern_tile_and_animation(self):
         data = self.design("spouse")
-        # Relative position (3, 2) in the floor's 2 × 2 repeat selects index 1,
-        # unlike the legacy floor fallback, which remains index 0.
+
+
         self.assertEqual(data["spouse_stand"], [3, 5])
         data["animations"] = [{"tile_id": 1, "frames": [
             {"tile_id": 2, "duration_ms": 100}, {"tile_id": 3, "duration_ms": 100}]}]

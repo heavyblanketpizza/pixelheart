@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QColorDialog, QGridLayout, QHBoxLayout, QInputDialog, QLineEdit,
@@ -12,12 +12,12 @@ from PySide6.QtWidgets import (
 
 from meetcute_core.pixel_document import PixelError
 from .artwork_browser import DIRECTIONS, EXPRESSION_NAMES
-from .pixel_canvas import CHECKER, qimage_from_image
+from .pixel_canvas import checker_colors, qimage_from_image
 from .skin import COLORS
 from .widgets import button, label
 
 
-# 12 × 12 tool icons, drawn in ink at twice their size.
+
 ICONS = {
     "pencil": """
 ........##..
@@ -128,6 +128,15 @@ TOOL_NAMES = {"pencil": ("Pencil", "B"), "eraser": ("Eraser", "E"), "line": ("Li
               "rectangle": ("Rectangle", "U"), "ellipse": ("Ellipse", "O"), "fill": ("Fill", "G"),
               "picker": ("Pick color", "I"), "select": ("Select and move", "M")}
 
+STARTER_PALETTE = (
+    (252, 224, 200, 255), (240, 190, 150, 255), (214, 146, 101, 255), (143, 86, 59, 255),
+    (232, 184, 90, 255), (181, 99, 56, 255), (110, 60, 40, 255), (54, 36, 31, 255),
+    (253, 251, 247, 255), (212, 204, 192, 255), (92, 79, 68, 255), (38, 34, 29, 255),
+    (168, 207, 92, 255), (100, 163, 74, 255), (58, 115, 66, 255), (35, 71, 51, 255),
+    (217, 164, 104, 255), (166, 109, 66, 255), (107, 68, 43, 255), (200, 82, 61, 255),
+    (212, 116, 136, 255), (90, 134, 173, 255), (138, 110, 163, 255), (230, 184, 76, 255),
+)
+
 
 def pixel_icon(name, color=None):
     rows = ICONS[name].strip().splitlines()
@@ -138,7 +147,19 @@ def pixel_icon(name, color=None):
         for x, cell in enumerate(row):
             if cell == "#":
                 image.setPixelColor(x, y, ink)
-    return QIcon(QPixmap.fromImage(image.scaled(image.width() * 2, image.height() * 2)))
+    icon = QIcon()
+    for ratio in (1, 2):
+        factor = 2 * ratio
+        scaled = image.scaled(
+            image.width() * factor,
+            image.height() * factor,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+        pixmap = QPixmap.fromImage(scaled)
+        pixmap.setDevicePixelRatio(float(ratio))
+        icon.addPixmap(pixmap)
+    return icon
 
 
 def format_hex(color):
@@ -160,7 +181,7 @@ def heading(text):
 
 
 def _paint_swatch(painter, rect, color):
-    light, dark = (QColor(value) for value in CHECKER["light"])
+    light, dark = (QColor(value) for value in checker_colors("light"))
     painter.fillRect(rect, light)
     half = rect.width() // 2
     painter.fillRect(rect.left() + half, rect.top(), rect.width() - half, rect.height() // 2, dark)
@@ -207,6 +228,7 @@ class SwatchButton(QWidget):
         self.color = (0, 0, 0, 0)
         self.setFixedSize(size, size)
         self.setAccessibleName(name)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def set_color(self, color):
@@ -216,10 +238,23 @@ class SwatchButton(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        _paint_swatch(painter, self.rect().adjusted(2, 2, -2, -2), self.color)
-        painter.setPen(QPen(QColor(COLORS["outline"]), 2))
-        painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+        _paint_swatch(painter, self.rect().adjusted(1, 1, -1, -1), self.color)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        if self.hasFocus():
+            painter.setPen(QPen(QColor(COLORS["gold"]), 2))
+            painter.drawRect(QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0))
+        else:
+            painter.setPen(QPen(QColor(COLORS["rule_strong"]), 1))
+            painter.drawRect(self.rect().adjusted(0, 0, -1, -1))
         painter.end()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
@@ -230,7 +265,7 @@ class SwatchGrid(QWidget):
     """A compact grid of colors; left click chooses, right click sets the second color."""
     chosen = Signal(tuple)
     chosen_secondary = Signal(tuple)
-    CELL = 20
+    CELL = 18
     COLUMNS = 12
 
     def __init__(self, name, parent=None):
@@ -259,9 +294,15 @@ class SwatchGrid(QWidget):
         for index, color in enumerate(self.colors):
             rect = QRect(index % self.COLUMNS * self.CELL, index // self.COLUMNS * self.CELL, self.CELL, self.CELL)
             _paint_swatch(painter, rect.adjusted(1, 1, -1, -1), color)
-            selected = color == self.current
-            painter.setPen(QPen(QColor(COLORS["outline" if selected else "rule"]), 2 if selected else 1))
-            painter.drawRect(rect.adjusted(1, 1, -1, -1) if selected else rect.adjusted(0, 0, -1, -1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if color == self.current:
+                painter.setPen(QPen(QColor(COLORS["outline"]), 1.5))
+                painter.drawRect(QRectF(rect).adjusted(0.75, 0.75, -0.75, -0.75))
+                painter.setPen(QPen(QColor(COLORS["paper"]), 1))
+                painter.drawRect(rect.adjusted(2, 2, -3, -3))
+            else:
+                painter.setPen(QPen(QColor(COLORS["rule_strong"]), 1))
+                painter.drawRect(rect.adjusted(0, 0, -1, -1))
         painter.end()
 
     def mousePressEvent(self, event):
@@ -299,25 +340,26 @@ class ColorPanel(QWidget):
         self.document, self.tools = document, tools
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(3)
         layout.addWidget(heading("COLOR"))
         row = QHBoxLayout()
-        self.primary = SwatchButton(40, "First color")
-        self.secondary = SwatchButton(28, "Second color")
+        row.setSpacing(5)
+        self.primary = SwatchButton(32, "First color")
+        self.secondary = SwatchButton(24, "Second color")
         self.primary.clicked.connect(lambda: self.choose("primary"))
         self.secondary.clicked.connect(lambda: self.choose("secondary"))
         row.addWidget(self.primary)
         row.addWidget(self.secondary, 0, Qt.AlignmentFlag.AlignBottom)
-        column = QVBoxLayout()
         self.hex = QLineEdit()
         self.hex.setAccessibleName("First color as hex, with optional alpha")
         self.hex.setPlaceholderText("#rrggbbaa")
-        self.hex.setMaximumWidth(120)
+        self.hex.setMaximumWidth(96)
         self.hex.editingFinished.connect(self.apply_hex)
-        column.addWidget(self.hex)
-        self.swap_button = button("Swap (X)", self.swap, "quiet")
-        column.addWidget(self.swap_button)
-        row.addLayout(column)
+        row.addWidget(self.hex)
+        self.swap_button = button("Swap", self.swap, "quiet")
+        self.swap_button.setToolTip("Swap first and second color (X)")
+        self.swap_button.setStyleSheet("QPushButton#quiet { padding: 3px 6px; min-height: 20px; }")
+        row.addWidget(self.swap_button)
         row.addStretch()
         layout.addLayout(row)
         layout.addWidget(label("Right-click paints the second color. It starts transparent, so it erases.", "hint", True))
@@ -326,18 +368,27 @@ class ColorPanel(QWidget):
         self.recent.chosen.connect(lambda color: self.set_color("primary", color))
         self.recent.chosen_secondary.connect(lambda color: self.set_color("secondary", color))
         layout.addWidget(self.recent)
+        layout.addWidget(heading("STARTER PALETTE"))
+        self.starter_swatches = SwatchGrid("Starter palette")
+        self.starter_swatches.set_colors(STARTER_PALETTE)
+        self.starter_swatches.chosen.connect(lambda color: self.set_color("primary", color))
+        self.starter_swatches.chosen_secondary.connect(lambda color: self.set_color("secondary", color))
+        layout.addWidget(self.starter_swatches)
         layout.addWidget(heading("IN THIS SHEET"))
         self.sheet_swatches = SwatchGrid("Colors in this sheet")
         self.sheet_swatches.chosen.connect(self.choose_sheet_color)
         self.sheet_swatches.chosen_secondary.connect(lambda color: self.set_color("secondary", color))
         layout.addWidget(self.sheet_swatches)
+        self.color_count = label("", "hint", True)
+        layout.addWidget(self.color_count)
         replace_row = QHBoxLayout()
-        self.color_count = label("", "hint")
-        replace_row.addWidget(self.color_count, 1)
+        replace_row.setSpacing(6)
         self.all_layers = QCheckBox("All layers")
         self.all_layers.setToolTip("Replace the color on every unlocked layer, not just the current one.")
         replace_row.addWidget(self.all_layers)
+        replace_row.addStretch()
         self.replace_button = button("Replace…", self.replace_color, "quiet")
+        self.replace_button.setStyleSheet("QPushButton#quiet { padding: 2px 6px; min-height: 20px; }")
         self.replace_button.setToolTip("Replace the selected color everywhere it appears, or only inside the selection.")
         replace_row.addWidget(self.replace_button)
         layout.addLayout(replace_row)
@@ -352,7 +403,12 @@ class ColorPanel(QWidget):
         self.secondary.set_color(self.tools.secondary)
         if not self.hex.hasFocus():
             self.hex.setText(format_hex(self.tools.primary))
+        self.recent.current = self.tools.primary
         self.recent.set_colors(self.tools.recent)
+        self.starter_swatches.current = self.tools.primary
+        self.starter_swatches.update()
+        self.sheet_swatches.current = self.tools.primary
+        self.sheet_swatches.update()
 
     def refresh_sheet(self):
         colors = self.document.sheet_colors()
@@ -407,26 +463,30 @@ class ColorPanel(QWidget):
         where = " in the selection" if self.document.selection else ""
         self.message.emit(f"Replaced {count} pixel{'s' if count != 1 else ''} of {format_hex(old)} with {format_hex(new)}{where}.")
         self.sheet_swatches.current = new
+        self.set_color("primary", new)
         self.edited.emit()
 
 
 class LayerPanel(QWidget):
     """Layers listed top first, as they stack on the sheet."""
     edited = Signal()
+    opacity_changed = Signal()
     message = Signal(str)
 
     def __init__(self, document, parent=None):
         super().__init__(parent)
         self.document = document
         self._refreshing = False
+        self._last_state = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
         layout.addWidget(heading("LAYERS"))
         self.list = QListWidget()
         self.list.setObjectName("painterLayers")
         self.list.setAccessibleName("Layers, top first. Tick to show; double-click to rename.")
-        self.list.setMinimumHeight(112)
+        self.list.setMinimumHeight(52)
+        self.list.setMaximumHeight(64)
         self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.currentRowChanged.connect(self.choose)
@@ -445,17 +505,32 @@ class LayerPanel(QWidget):
         opacity.addWidget(self.opacity_value)
         layout.addLayout(opacity)
         grid = QGridLayout()
-        grid.setSpacing(2)
+        grid.setHorizontalSpacing(4)
+        grid.setVerticalSpacing(2)
         self.add_button = button("New", lambda: self.run(self.document.add_layer), "quiet")
-        self.duplicate_button = button("Duplicate", lambda: self.run(self.document.duplicate_layer), "quiet")
-        self.delete_button = button("Delete", lambda: self.run(self.document.delete_layer), "quiet")
-        self.up_button = button("Move up", lambda: self.move(1), "quiet")
-        self.down_button = button("Move down", lambda: self.move(-1), "quiet")
-        self.merge_button = button("Merge down", lambda: self.run(self.document.merge_down), "quiet")
+        self.add_button.setToolTip("New layer (Ctrl+Shift+N)")
+        self.duplicate_button = button("Dup", lambda: self.run(self.document.duplicate_layer), "quiet")
+        self.duplicate_button.setToolTip("Duplicate layer")
+        self.duplicate_button.setAccessibleName("Duplicate layer")
+        self.delete_button = button("Del", lambda: self.run(self.document.delete_layer), "quiet")
+        self.delete_button.setToolTip("Delete layer")
+        self.delete_button.setAccessibleName("Delete layer")
+        self.up_button = button("Up", lambda: self.move(1), "quiet")
+        self.up_button.setToolTip("Move layer up")
+        self.up_button.setAccessibleName("Move layer up")
+        self.down_button = button("Down", lambda: self.move(-1), "quiet")
+        self.down_button.setToolTip("Move layer down")
+        self.down_button.setAccessibleName("Move layer down")
+        self.merge_button = button("Merge", lambda: self.run(self.document.merge_down), "quiet")
+        self.merge_button.setToolTip("Merge layer down (Ctrl+E)")
+        self.merge_button.setAccessibleName("Merge down")
         self.lock_button = button("Lock", self.toggle_lock, "quiet")
-        self.rename_button = button("Rename…", self.rename, "quiet")
+        self.lock_button.setToolTip("Lock or unlock layer")
+        self.rename_button = button("Rename", self.rename, "quiet")
+        self.rename_button.setToolTip("Rename layer")
         for index, widget in enumerate((self.add_button, self.duplicate_button, self.delete_button, self.rename_button,
                                         self.up_button, self.down_button, self.merge_button, self.lock_button)):
+            widget.setStyleSheet("QPushButton#quiet { padding: 2px 4px; min-height: 20px; text-align: center; }")
             grid.addWidget(widget, index // 4, index % 4)
         layout.addLayout(grid)
         self.refresh()
@@ -463,32 +538,69 @@ class LayerPanel(QWidget):
     def _row(self, index):
         return len(self.document.layers) - 1 - index
 
-    def refresh(self):
-        self._refreshing = True
+    def _layer_text(self, layer):
+        notes = [note for note, present in (("reference", layer.reference), ("locked", layer.locked),
+                                            (f"{layer.opacity}%", layer.opacity < 100)) if present]
+        return layer.name + ("  · " + " · ".join(notes) if notes else "")
+
+    def _layer_tooltip(self, layer):
+        return layer.name + (" — a reference layer: it helps you trace and never reaches the game."
+                             if layer.reference else "")
+
+    def _snapshot(self):
         document = self.document
-        self.list.clear()
-        for index in reversed(range(len(document.layers))):
-            layer = document.layers[index]
-            notes = [note for note, present in (("reference", layer.reference), ("locked", layer.locked),
-                                                (f"{layer.opacity}%", layer.opacity < 100)) if present]
-            item = QListWidgetItem(layer.name + ("  · " + " · ".join(notes) if notes else ""))
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked)
-            item.setToolTip(layer.name + (" — a reference layer: it helps you trace and never reaches the game."
-                                          if layer.reference else ""))
-            self.list.addItem(item)
-        self.list.setCurrentRow(self._row(document.active_index))
-        active = document.active_layer
-        self.opacity.setValue(active.opacity)
-        self.opacity_value.setText(f"{active.opacity}%")
-        count = len(document.layers)
-        self.delete_button.setEnabled(count > 1)
-        self.up_button.setEnabled(document.active_index < count - 1)
-        self.down_button.setEnabled(document.active_index > 0)
-        below = document.layers[document.active_index - 1] if document.active_index > 0 else None
-        self.merge_button.setEnabled(below is not None and not active.reference and not below.reference)
-        self.lock_button.setText("Unlock" if active.locked else "Lock")
-        self._refreshing = False
+        return (
+            document.active_index,
+            tuple((layer.id, layer.name, layer.visible, layer.locked, layer.opacity, layer.reference)
+                  for layer in document.layers),
+        )
+
+    def refresh(self):
+        snapshot = self._snapshot()
+        if snapshot == self._last_state and self.list.count() == len(self.document.layers):
+            return
+        self._last_state = snapshot
+        self._refreshing = True
+        try:
+            document = self.document
+            count = len(document.layers)
+            if self.list.count() != count:
+                self.list.clear()
+                for index in reversed(range(count)):
+                    layer = document.layers[index]
+                    item = QListWidgetItem(self._layer_text(layer))
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked)
+                    item.setToolTip(self._layer_tooltip(layer))
+                    self.list.addItem(item)
+            else:
+                for row, index in enumerate(reversed(range(count))):
+                    layer = document.layers[index]
+                    item = self.list.item(row)
+                    text = self._layer_text(layer)
+                    if item.text() != text:
+                        item.setText(text)
+                    state = Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked
+                    if item.checkState() != state:
+                        item.setCheckState(state)
+                    tip = self._layer_tooltip(layer)
+                    if item.toolTip() != tip:
+                        item.setToolTip(tip)
+            target_row = self._row(document.active_index)
+            if self.list.currentRow() != target_row:
+                self.list.setCurrentRow(target_row)
+            active = document.active_layer
+            if self.opacity.value() != active.opacity:
+                self.opacity.setValue(active.opacity)
+            self.opacity_value.setText(f"{active.opacity}%")
+            self.delete_button.setEnabled(count > 1)
+            self.up_button.setEnabled(document.active_index < count - 1)
+            self.down_button.setEnabled(document.active_index > 0)
+            below = document.layers[document.active_index - 1] if document.active_index > 0 else None
+            self.merge_button.setEnabled(below is not None and not active.reference and not below.reference)
+            self.lock_button.setText("Unlock" if active.locked else "Lock")
+        finally:
+            self._refreshing = False
 
     def run(self, action, *arguments, **keywords):
         try:
@@ -515,7 +627,22 @@ class LayerPanel(QWidget):
         if self._refreshing:
             return
         self.opacity_value.setText(f"{value}%")
-        self.run(self.document.update_layer, opacity=value, merge=True)
+        try:
+            changed = self.document.update_layer(opacity=value, merge=True)
+        except PixelError as exc:
+            self.message.emit(str(exc))
+            return
+        if not changed:
+            return
+        self._last_state = self._snapshot()
+        self._refreshing = True
+        try:
+            item = self.list.item(self._row(self.document.active_index))
+            if item is not None:
+                item.setText(self._layer_text(self.document.active_layer))
+        finally:
+            self._refreshing = False
+        self.opacity_changed.emit()
 
     def toggle_lock(self):
         self.run(self.document.update_layer, locked=not self.document.active_layer.locked)
@@ -535,13 +662,14 @@ class PreviewView(QWidget):
     def __init__(self, panel):
         super().__init__(panel)
         self.panel = panel
-        self.setMinimumHeight(120)
+        self.setMinimumHeight(148)
+        self.setMaximumHeight(152)
         self.setAccessibleName("Game-size preview")
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        light, dark = (QColor(value) for value in CHECKER["light"])
+        light, dark = (QColor(value) for value in checker_colors("light"))
         painter.fillRect(self.rect(), light)
         for y in range(0, self.height(), 8):
             for x in range((y // 8) % 2 * 8, self.width(), 16):
@@ -554,23 +682,29 @@ class PreviewView(QWidget):
             return
         image = images[self.panel.step % len(images)]
         width, height = image.width(), image.height()
-        area = self.rect().adjusted(10, 10, -10, -10)
-        if self.panel.kind == "tilesheet" and self.panel.framed:
-            zoom = max(1, min(3, area.height() // (height * 3)))
-            left = area.left() + width + 16
-            painter.drawImage(QRect(area.left(), area.top(), width, height), image)
+        area = self.rect().adjusted(8, 4, -8, -4)
+        gap = 12
+        if self.panel.kind == "tilesheet" and self.panel.framed and area.width() >= width + gap + width * 3 and area.height() >= height * 3:
+            zoom = max(1, min(3, area.height() // (height * 3), (area.width() - width - gap) // max(1, width * 3)))
+            total_height = height * zoom * 3
+            top = area.top() + max(0, (area.height() - total_height) // 2)
+            left = area.left() + width + gap
+            painter.drawImage(QRect(area.left(), top + total_height - height, width, height), image)
             for row in range(3):
                 for column in range(3):
-                    painter.drawImage(QRect(left + column * width * zoom, area.top() + row * height * zoom,
+                    painter.drawImage(QRect(left + column * width * zoom, top + row * height * zoom,
                                             width * zoom, height * zoom), image)
-        elif self.panel.framed:
-            zoom = max(1, min(3, area.height() // height, (area.width() - width - 16) // max(1, width)))
+        elif self.panel.framed and width <= area.width() and height <= area.height() and area.width() >= width + gap + width:
+            zoom = max(1, min(3, area.height() // height, (area.width() - width - gap) // max(1, width)))
             top = area.top() + max(0, (area.height() - height * zoom) // 2)
             painter.drawImage(QRect(area.left(), top + height * zoom - height, width, height), image)
-            painter.drawImage(QRect(area.left() + width + 16, top, width * zoom, height * zoom), image)
+            painter.drawImage(QRect(area.left() + width + gap, top, width * zoom, height * zoom), image)
         else:
-            scale = min(area.width() / width, area.height() / height, 1.0 if max(width, height) > 256 else 4.0)
-            target = QRect(0, 0, max(1, int(width * scale)), max(1, int(height * scale)))
+            max_scale = 1.0 if self.panel.framed or max(width, height) > 256 else 4.0
+            scale = min(area.width() / max(1, width), area.height() / max(1, height), max_scale)
+            if scale < 1.0:
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            target = QRect(0, 0, max(1, round(width * scale)), max(1, round(height * scale)))
             target.moveCenter(area.center())
             painter.drawImage(target, image)
         painter.end()
@@ -588,26 +722,28 @@ class PreviewPanel(QWidget):
         self.framed = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        layout.addWidget(heading("PREVIEW"))
-        self.caption = label("", "hint", True)
-        layout.addWidget(self.caption)
-        self.view = PreviewView(self)
-        layout.addWidget(self.view)
-        controls = QHBoxLayout()
+        layout.setSpacing(3)
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        header.addWidget(heading("PREVIEW"))
+        header.addStretch()
         self.play = QCheckBox("Play")
         self.play.setChecked(True)
         self.play.toggled.connect(self.update_timer)
-        controls.addWidget(self.play)
+        header.addWidget(self.play)
         self.speed = QSpinBox()
         self.speed.setRange(1, 12)
         self.speed.setValue(6)
         self.speed.setSuffix(" fps")
+        self.speed.setFixedHeight(26)
         self.speed.setAccessibleName("Preview speed in frames per second")
         self.speed.valueChanged.connect(self.update_timer)
-        controls.addWidget(self.speed)
-        controls.addStretch()
-        layout.addLayout(controls)
+        header.addWidget(self.speed)
+        layout.addLayout(header)
+        self.caption = label("", "hint")
+        layout.addWidget(self.caption)
+        self.view = PreviewView(self)
+        layout.addWidget(self.view)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.advance)
         animated = kind == "sprite"
@@ -669,3 +805,11 @@ class PreviewPanel(QWidget):
     def advance(self):
         self.step = (self.step + 1) % max(1, len(self.images))
         self.view.update()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.update_timer()

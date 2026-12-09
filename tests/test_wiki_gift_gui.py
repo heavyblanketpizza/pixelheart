@@ -47,7 +47,7 @@ class WikiGiftGuiTests(QtTestCase):
         )
         self.store_patch.start()
         self.addCleanup(self.store_patch.stop)
-        # Any request not explicitly replaced by a test is an immediate error.
+
         self.network_patch = patch(
             "meetcute_core.wiki_items._download_png", side_effect=AssertionError("Unexpected network request"),
         )
@@ -122,7 +122,7 @@ class WikiGiftGuiTests(QtTestCase):
             exports / export_filename(book["icon"]["texture"]),
         )
         page.icon_store.import_folder(exports, page.catalog["items"])
-        # This mod reuses a vanilla numeric ID but supplies different art.
+
         override = deepcopy(self.records["72"])
         override["icon"] = {"texture": "Mods/Example/Ruby", "index": 0}
         unknown = {**override, "id": "Example.Mod_Ruby", "name": "Mod Ruby"}
@@ -198,6 +198,17 @@ class WikiGiftGuiTests(QtTestCase):
             QTest.mouseClick(page.wiki_button, Qt.MouseButton.LeftButton)
             self.wait_until(lambda: page.icon_store.has_icon(self.records["66"]) and page.wiki_worker is None)
             self.assertEqual(download.call_count, 1)
+            self.assertEqual(page.icon_status.toolTip(), "")
+
+    def test_failed_download_tooltip_clears_on_retry_and_success(self):
+        page = self.make_widget(auto=False)
+        page.wiki_download_failed("Network unreachable")
+        self.assertEqual(page.icon_status.toolTip(), "Network unreachable")
+        with patch("meetcute_core.wiki_items._download_png", return_value=self.png):
+            page.download_wiki_icons()
+            self.assertEqual(page.icon_status.toolTip(), "")
+            self.wait_until(lambda: page.wiki_worker is None)
+            self.assertEqual(page.icon_status.toolTip(), "")
 
     def test_close_cancels_active_worker_and_waits_without_repeating_discard_confirmation(self):
         window = self.make_widget(auto=True, window=True)

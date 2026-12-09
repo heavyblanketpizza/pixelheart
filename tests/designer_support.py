@@ -57,7 +57,7 @@ class ScriptedProvider:
                         if self.on_fragment is not None:
                             self.on_fragment(self, fragment)
                         on_text(fragment)
-            on_text("")   # nothing to say, but a chance for Stop to land, as real providers give between events
+            on_text("")
         return reply
 
     def check(self):

@@ -1,11 +1,13 @@
 """Who they are: identity fields and the storyline brief."""
 from __future__ import annotations
 
+from meetcute_core.birthdays import birthdays_for_season, birthdays_on
 from meetcute_core.story_planning import normalize_storyline, storyline_structure_issues
 from meetcute_core.validation import DraftValidationError, validate_draft
 
 from ..providers import ToolSpec
 from . import ToolError, ToolOutcome
+from .routine import default_tile, known_places
 
 
 def _text(description):
@@ -74,6 +76,28 @@ def set_identity(document, input, context):
     except DraftValidationError as exc:
         raise ToolError("; ".join(f"{field}: {message}" for field, message in exc.errors.items())) from None
     character = document["character"]
+    if "season" in cleaned or "day" in cleaned:
+        target_season = cleaned.get("season", character.get("season", "spring"))
+        target_day = cleaned.get("day", character.get("day", 1))
+        taken = birthdays_on(target_season, target_day)
+        if taken:
+            season_taken = birthdays_for_season(target_season)
+            open_days = [day for day in range(1, 29) if day not in season_taken]
+            nearby = sorted(sorted(open_days, key=lambda day: (abs(day - target_day), day))[:6])
+            raise ToolError(
+                f"{target_season.title()} {target_day} is reserved for {', '.join(taken)}'s birthday. "
+                f"Choose an open day in {target_season.title()}, such as {', '.join(map(str, nearby))}."
+            )
+    if "home_map" in cleaned:
+        places = known_places(document)
+        if cleaned["home_map"] not in places:
+            raise ToolError(f"Unknown place '{cleaned['home_map']}'. Use list_places to see the places you can choose.")
+        old_map = character.get("home_map")
+        if cleaned["home_map"] != old_map:
+            old_default = default_tile(old_map, document) if isinstance(old_map, str) else (32, 62)
+            if (character.get("home_x"), character.get("home_y")) in (old_default, (32, 62)):
+                new_x, new_y = default_tile(cleaned["home_map"], document)
+                cleaned["home_x"], cleaned["home_y"] = new_x, new_y
     renamed = "name" in cleaned and cleaned["name"] != character.get("name")
     character.update(cleaned)
     captions = list(dict.fromkeys(_CAPTIONS[key] for key in IDENTITY_PROPERTIES if key in given))

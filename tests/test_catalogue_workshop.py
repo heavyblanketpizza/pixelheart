@@ -50,35 +50,37 @@ class CatalogueWorkshopTests(QtTestCase):
         self.page.deleteLater()
         self.app.processEvents()
 
-    def _delete_button(self, item_id):
+    def _select_item_by_id(self, item_id):
         for index in range(self.page.pieces.count()):
             row = self.page.pieces.item(index)
             item = row.data(Qt.ItemDataRole.UserRole)
-            if item["id"] != item_id:
-                continue
-            widget = self.page.pieces.itemWidget(row)
-            self.assertIsNotNone(widget, "Each catalogue row needs its own delete control")
-            buttons = [child for child in widget.findChildren(QPushButton) if child.text() == "Delete"]
-            self.assertEqual(len(buttons), 1)
-            self.assertEqual(buttons[0].accessibleName(), f"Delete {item['name']} from catalogue")
-            return buttons[0]
+            if item["id"] == item_id:
+                self.page.pieces.setCurrentRow(index)
+                self.app.processEvents()
+                return item
         self.fail(f"No visible catalogue row for {item_id}")
 
     def _visible_item_ids(self):
         return [self.page.pieces.item(index).data(Qt.ItemDataRole.UserRole)["id"]
                 for index in range(self.page.pieces.count())]
 
-    def test_row_delete_targets_unselected_piece_and_preserves_selection(self):
+    def test_detail_header_delete_removes_selected_piece_without_row_buttons(self):
         self.data["items"][0]["group"] = "Display"
         self.path.write_text(json.dumps(self.data))
         self.page.reload()
-        self.page.pieces.setCurrentRow(1)
-        self.assertEqual(self.page.current_item["id"], "Example.Desk")
+        # Narrow list rows must NOT embed Delete buttons
+        for index in range(self.page.pieces.count()):
+            widget = self.page.pieces.itemWidget(self.page.pieces.item(index))
+            self.assertIsNotNone(widget)
+            self.assertEqual(widget.findChildren(QPushButton), [])
+        self._select_item_by_id("Example.Globe")
+        self.assertTrue(self.page.delete_button.isEnabled())
+        self.assertEqual(self.page.delete_button.accessibleName(), "Delete Example globe from catalogue")
         assets = {path.name: path.read_bytes() for path in self.path.parent.iterdir()
                   if path.is_file() and path != self.path}
         with patch("meetcute.catalogue_workshop.QMessageBox.question",
                    return_value=QMessageBox.StandardButton.Yes) as question:
-            QTest.mouseClick(self._delete_button("Example.Globe"), Qt.MouseButton.LeftButton)
+            QTest.mouseClick(self.page.delete_button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
 
         question.assert_called_once()
@@ -89,6 +91,7 @@ class CatalogueWorkshopTests(QtTestCase):
         self.assertEqual(self._visible_item_ids(), ["Example.Desk"])
         self.assertEqual(self.page.current_item["id"], "Example.Desk")
         self.assertEqual(self.page.title.text(), "Writing desk")
+        self.assertEqual(self.page.delete_button.accessibleName(), "Delete Writing desk from catalogue")
         self.assertEqual(self.page.count.text(), "1 of 1 pieces")
         self.assertEqual([self.page.group.itemData(i) for i in range(self.page.group.count())], ["", "Study"])
         saved = load_development_pack(self.path).data
@@ -108,7 +111,7 @@ class CatalogueWorkshopTests(QtTestCase):
                 with self.subTest(target="name" if target is name else "thumbnail"):
                     self.page.pieces.setCurrentRow(0)
                     self.app.processEvents()
-                    # Send through the window so Qt performs normal child hit-testing.
+
                     position = target.mapTo(self.page, target.rect().center())
                     QTest.mouseClick(self.page.windowHandle(), Qt.MouseButton.LeftButton, pos=position)
                     self.app.processEvents()
@@ -117,7 +120,7 @@ class CatalogueWorkshopTests(QtTestCase):
         question.assert_not_called()
         self.assertEqual(self.path.read_bytes(), before)
 
-    def test_cancelled_row_delete_keeps_manifest_selection_and_preview(self):
+    def test_cancelled_delete_keeps_manifest_selection_and_preview(self):
         before = self.path.read_bytes()
         previous_pack = self.page.pack
         previous_id = self.page.current_item["id"]
@@ -125,7 +128,7 @@ class CatalogueWorkshopTests(QtTestCase):
         with patch("meetcute.catalogue_workshop.QMessageBox.question",
                    return_value=QMessageBox.StandardButton.No), \
                 patch("meetcute.catalogue_workshop.delete_development_item") as delete:
-            QTest.mouseClick(self._delete_button("Example.Desk"), Qt.MouseButton.LeftButton)
+            QTest.mouseClick(self.page.delete_button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
 
         delete.assert_not_called()
@@ -136,7 +139,7 @@ class CatalogueWorkshopTests(QtTestCase):
         self.assertEqual([name.text() for name in self.page.names], previous_names)
         self.assertTrue(self.page.play_button.isEnabled())
 
-    def test_filtered_row_delete_retains_query_and_existing_group(self):
+    def test_filtered_delete_retains_query_and_existing_group(self):
         gallery = deepcopy(self.data["items"][0])
         gallery.update(id="Example.Gallery", slug="gallery", name="Gallery globe", group="Gallery")
         self.data["items"].append(gallery)
@@ -147,7 +150,7 @@ class CatalogueWorkshopTests(QtTestCase):
         self.assertEqual(self._visible_item_ids(), ["Example.Desk"])
         with patch("meetcute.catalogue_workshop.QMessageBox.question",
                    return_value=QMessageBox.StandardButton.Yes):
-            QTest.mouseClick(self._delete_button("Example.Desk"), Qt.MouseButton.LeftButton)
+            QTest.mouseClick(self.page.delete_button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
 
         self.assertEqual(self.page.search.text(), "Writing")
@@ -155,12 +158,14 @@ class CatalogueWorkshopTests(QtTestCase):
         self.assertEqual(self.page.count.text(), "0 of 2 pieces")
         self.assertEqual(self.page.title.text(), "No matching pieces")
         self.assertIsNone(self.page.current_item)
+        self.assertFalse(self.page.delete_button.isEnabled())
         self.assertFalse(self.page.play_button.isEnabled())
         self.assertEqual([item["id"] for item in load_development_pack(self.path).data["items"]],
                          ["Example.Globe", "Example.Gallery"])
         self.page.search.clear()
         self.assertEqual(self._visible_item_ids(), ["Example.Globe"])
         self.assertEqual(self.page.count.text(), "1 of 2 pieces")
+        self.assertTrue(self.page.delete_button.isEnabled())
         self.assertTrue(self.page.play_button.isEnabled())
 
     def test_deleting_final_piece_clears_preview_and_stays_empty_after_reload(self):
@@ -171,7 +176,7 @@ class CatalogueWorkshopTests(QtTestCase):
         self.assertTrue(all(canvas.is_playing for canvas in self.page.canvases))
         with patch("meetcute.catalogue_workshop.QMessageBox.question",
                    return_value=QMessageBox.StandardButton.Yes):
-            QTest.mouseClick(self._delete_button("Example.Globe"), Qt.MouseButton.LeftButton)
+            QTest.mouseClick(self.page.delete_button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
         self.assertEqual(load_development_pack(self.path).data["items"], [])
 
@@ -180,6 +185,7 @@ class CatalogueWorkshopTests(QtTestCase):
             self.assertEqual(self.page.count.text(), "0 of 0 pieces")
             self.assertEqual(self.page.title.text(), "Catalogue is empty")
             self.assertIsNone(self.page.current_item)
+            self.assertFalse(self.page.delete_button.isEnabled())
             self.assertEqual(self.page.group.count(), 1)
             self.assertEqual(self.page.group.currentData(), "")
             self.assertEqual(self.page.match.text(), "")
@@ -199,7 +205,7 @@ class CatalogueWorkshopTests(QtTestCase):
         self.page.play()
         assert_empty_preview()
 
-    def test_failed_row_delete_keeps_manifest_rows_and_current_preview(self):
+    def test_failed_delete_keeps_manifest_rows_and_current_preview(self):
         self.page.pieces.setCurrentRow(1)
         before = self.path.read_bytes()
         previous_pack = self.page.pack
@@ -209,7 +215,7 @@ class CatalogueWorkshopTests(QtTestCase):
                    return_value=QMessageBox.StandardButton.Yes), \
                 patch("meetcute.catalogue_workshop.delete_development_item",
                       side_effect=CataloguePackError("Cannot save catalogue: read-only destination")) as delete:
-            QTest.mouseClick(self._delete_button("Example.Globe"), Qt.MouseButton.LeftButton)
+            QTest.mouseClick(self.page.delete_button, Qt.MouseButton.LeftButton)
         self.app.processEvents()
 
         delete.assert_called_once()
@@ -336,7 +342,7 @@ class CatalogueWorkshopTests(QtTestCase):
             self.assertEqual(window.world.dump()["locations"][0]["interior"]["style"]["floor"], 1)
             window.world.home_switch.setCurrentIndex(0)
             self.assertEqual(window.world.interior_editor.draft.data["style"]["floor"], 1)
-            # Missing staged artwork blocks leaving the editor, including this tab.
+
             editor = window.world.interior_editor
             editor.apply_tile(0)
             (editor.stage_root / editor.draft.data["atlas"]["asset"]).unlink()
@@ -427,6 +433,36 @@ class CatalogueWorkshopTests(QtTestCase):
         self.page.background.setCurrentIndex(0)
         self.assertEqual(assert_shared_wall(), medium_height)
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_match_summary_omits_dangling_separator_when_match_or_note_missing(self):
+        self.data["items"][0]["match"] = "Matched"
+        self.data["items"][0]["note"] = ""
+        self.data["items"][1]["match"] = ""
+        self.data["items"][1]["note"] = "Preview only"
+        self.path.write_text(json.dumps(self.data))
+        self.page.reload()
+        self.page.pieces.setCurrentRow(0)
+        self.assertEqual(self.page.match.text(), "Matched")
+        self.page.pieces.setCurrentRow(1)
+        self.assertEqual(self.page.match.text(), "Preview only")
+
+
+    def test_select_item_and_background_switch_avoid_redundant_scene_reloads(self):
+        c0, c1 = self.page.canvases
+        with patch.object(c0, "set_scene", wraps=c0.set_scene) as scene0, \
+                patch.object(c1, "set_scene", wraps=c1.set_scene) as scene1, \
+                patch.object(c0, "set_view", wraps=c0.set_view) as view0, \
+                patch.object(c1, "set_view", wraps=c1.set_view) as view1:
+            self.page.pieces.setCurrentRow(1)
+            self.assertEqual(scene0.call_count, 1)
+            self.assertEqual(scene1.call_count, 1)
+            self.assertEqual(view0.call_count, 1)
+            self.assertEqual(view1.call_count, 1)
+            self.page.background.setCurrentIndex(0)
+            self.assertEqual(scene0.call_count, 1)
+            self.assertEqual(scene1.call_count, 1)
+            self.assertEqual(view0.call_count, 1)
+            self.assertEqual(view1.call_count, 1)
 
 
 if __name__ == "__main__":
