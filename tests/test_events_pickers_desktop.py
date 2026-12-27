@@ -1043,6 +1043,109 @@ class TestAftermathPanel(unittest.TestCase):
             panel.end_kind_combo.setCurrentIndex(idx)
             self.assertEqual(panel.build_end_behavior().kind, kind)
 
+    def test_custom_signature_items_mail_letters_and_quests_pickers_and_embedded_width(self) -> None:
+        from PIL import Image as _PilImage
+
+        char = _sample_character()
+        char["name"] = "Maren"
+        char["internal_name"] = "Maren"
+        char["custom_items"] = [
+            {
+                "id": "ci-tea",
+                "slug": "silverleaf_tea",
+                "display_name": "Silverleaf Tea",
+                "description": "Steeped with silverleaf needles.",
+                "sprite_ref": "custom_items/silverleaf_tea.png",
+            },
+            {
+                "id": "ci-compass",
+                "slug": "brass_star_compass",
+                "display_name": "Brass Star Compass",
+                "description": "A pocket brass compass.",
+            },
+        ]
+        char["mail"] = [
+            {
+                "id": "mail-1",
+                "slug": "steeping_tea",
+                "title": "Steeping Silverleaf Tea",
+                "body": "Dear {Farmer},^Enjoy this blend.",
+            },
+        ]
+        char["quests"] = [
+            {
+                "id": "quest-1",
+                "slug": "polish_compass",
+                "quest_type": "ItemDelivery",
+                "title": "Polishing the Compass",
+                "description": "Bring Refined Quartz.",
+                "objective": "Bring 1 Refined Quartz to Maren.",
+                "reaction_text": "Thank you!",
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            icon_path = root / "custom_items" / "silverleaf_tea.png"
+            icon_path.parent.mkdir(parents=True, exist_ok=True)
+            _PilImage.new("RGBA", (16, 16), (90, 175, 130, 255)).save(icon_path)
+
+            panel = AftermathPanel()
+            embedded_after = AftermathPanel(embedded=True)
+            try:
+                ev = StoryEvent(id="ev-maren-4h", name="Tea at Dusk", hearts=4, scenes=(SceneCut(id="s1"),))
+                panel.load_event_aftermath(ev, character=char, project_root=root)
+                embedded_after.load_event_aftermath(ev, character=char, project_root=root)
+
+                # 1. Authored custom signature items appear at the top of item_picker_combo with exact format & (O){{ModId}}_<slug>
+                self.assertEqual(panel.item_picker_combo.itemText(0), "\u2605 Silverleaf Tea (Signature item)")
+                self.assertEqual(panel.item_picker_combo.itemData(0), "(O){{ModId}}_silverleaf_tea")
+                self.assertEqual(panel.item_picker_combo.itemText(1), "\u2605 Brass Star Compass (Signature item)")
+                self.assertEqual(panel.item_picker_combo.itemData(1), "(O){{ModId}}_brass_star_compass")
+                self.assertFalse(panel.item_picker_combo.itemIcon(0).isNull())
+                self.assertFalse(panel.item_picker_combo.itemIcon(1).isNull())
+
+                panel.item_picker_combo.setCurrentIndex(0)
+                panel._add_item()
+                added_items = panel.build_aftermath().items
+                self.assertEqual(len(added_items), 1)
+                self.assertEqual(added_items[0].item_id, "(O){{ModId}}_silverleaf_tea")
+                self.assertIn("Silverleaf Tea", panel.rewards_list.item(0).text())
+
+                # 2. Mail tomorrow & Mail today surface authored letters storing {{ModId}}_mail_<slug> AND allow manual custom IDs
+                panel.mail_kind_combo.setCurrentIndex(panel.mail_kind_combo.findData("mail_tomorrow"))
+                self.assertEqual(panel.mail_id_combo.count(), 1)
+                self.assertEqual(panel.mail_id_combo.itemData(0), "{{ModId}}_mail_steeping_tea")
+                panel.mail_id_combo.setCurrentIndex(0)
+                panel._add_mail_flag_quest()
+                self.assertEqual(panel.build_aftermath().mail_tomorrow, ("{{ModId}}_mail_steeping_tea",))
+
+                panel.mail_kind_combo.setCurrentIndex(panel.mail_kind_combo.findData("mail_today"))
+                self.assertEqual(panel.mail_id_combo.count(), 1)
+                panel.mail_id_edit.setText("manual_custom_letter")
+                panel._add_mail_flag_quest()
+                self.assertEqual(panel.build_aftermath().mail_today, ("manual_custom_letter",))
+
+                # 3. Add quest surfaces authored quests storing {{ModId}}_quest_<slug> AND allows manual custom IDs
+                panel.mail_kind_combo.setCurrentIndex(panel.mail_kind_combo.findData("quest"))
+                self.assertEqual(panel.mail_id_combo.count(), 1)
+                self.assertEqual(panel.mail_id_combo.itemData(0), "{{ModId}}_quest_polish_compass")
+                panel.mail_id_combo.setCurrentIndex(0)
+                panel._add_mail_flag_quest()
+                panel.mail_id_edit.setText("126")
+                panel._add_mail_flag_quest()
+                self.assertEqual(panel.build_aftermath().quests, ("{{ModId}}_quest_polish_compass", "126"))
+
+                # 4. Embedded width and friend_actor_combo constraints stay strictly preserved
+                embedded_after.resize(290, 760)
+                embedded_after.show()
+                _app().processEvents()
+                self.assertLessEqual(embedded_after.minimumSizeHint().width(), 265)
+                self.assertGreaterEqual(embedded_after.friend_actor_combo.minimumWidth(), 84)
+            finally:
+                panel.close()
+                embedded_after.close()
+
 
 class TestScriptDrawerAndRawCommandEditor(unittest.TestCase):
     @classmethod

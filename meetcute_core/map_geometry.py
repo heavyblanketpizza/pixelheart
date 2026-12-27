@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from types import MappingProxyType
 from typing import Any, Literal, Sequence
 
@@ -39,16 +40,24 @@ from .tmx_preview import (
     _parse_tmx_document,
 )
 from .xnb_preview import MAX_PACKED, XnbError, map_payload
+from .world import exported_location_id
 
 
 MapKind = Literal["vanilla", "world_location", "cutscene_map"]
 TileStatus = Literal["walkable", "solid", "water", "out_of_bounds"]
 
+_PREFIXED_WORLD_LOC_RE = re.compile(
+    r"^(?:(?:MeetCute|Pixelheart)_[A-Za-z0-9]{4,24}|[A-Za-z][A-Za-z0-9.-]*_[0-9a-fA-F]{6,16})_(.+)\Z"
+)
+_MOD_PREFIX_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9_.-]*(?:\.[A-Za-z0-9_-]+|_[0-9a-fA-F]{6,16})\Z"
+)
+
 _CACHE_LIMIT = 64
 _TBIN_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 _TMX_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
 
-# Vanilla GameLocation IDs whose Stardew 1.6 Content/Maps/*.xnb asset name differs.
+# Vanilla GameLocation & passive festival IDs whose Stardew 1.6 Content/Maps/*.xnb asset name differs.
 VANILLA_MAP_ASSET_ALIASES: MappingProxyType[str, str] = MappingProxyType({
     "CommunityCenter": "CommunityCenter_Refurbished",
     "IslandSouth": "Island_S",
@@ -61,6 +70,8 @@ VANILLA_MAP_ASSET_ALIASES: MappingProxyType[str, str] = MappingProxyType({
     "IslandShrine": "Island_Shrine",
     "IslandSouthEast": "Island_SE",
     "IslandWest": "Island_W",
+    "DesertFestival": "Desert-Festival",
+    "BeachNightMarket": "Beach-NightMarket",
 })
 
 
@@ -398,6 +409,29 @@ _CURATED_LANDMARKS: dict[str, tuple[MapLandmark, ...]] = {
     ),
 }
 
+# Complete 18-map Stardew Valley 1.6.15 festival offline reference table (verified against live tBINs).
+# Format: map_id -> (width, height, is_outdoors, default_tile, walkable_bbox)
+_RAW_FESTIVAL_SPECS: dict[str, tuple[int, int, bool, tuple[int, int], tuple[int, int, int, int]]] = {
+    "Town-EggFestival": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Town-EggFestival2": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Forest-FlowerFestival": (100, 50, True, (15, 25), (0, 0, 99, 43)),
+    "Forest-FlowerFestival2": (100, 50, True, (15, 25), (0, 0, 99, 43)),
+    "Beach-Luau": (104, 50, True, (30, 18), (0, 0, 93, 40)),
+    "Beach-Luau2": (104, 50, True, (30, 18), (0, 0, 93, 40)),
+    "Beach-Jellies": (104, 50, True, (30, 18), (0, 0, 93, 40)),
+    "Beach-Jellies2": (104, 50, True, (30, 18), (0, 0, 93, 40)),
+    "Town-Fair": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Town-Fair2": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Town-Halloween": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Town-Halloween2": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Forest-IceFestival": (120, 120, True, (68, 20), (0, 0, 119, 109)),
+    "Forest-IceFestival2": (120, 120, True, (68, 20), (0, 0, 119, 109)),
+    "Town-Christmas": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Town-Christmas2": (130, 110, True, (32, 62), (0, 0, 129, 109)),
+    "Beach-NightMarket": (104, 50, True, (30, 18), (0, 0, 93, 41)),
+    "Desert-Festival": (50, 72, True, (26, 26), (0, 4, 49, 71)),
+}
+
 VANILLA_MAP_REFERENCES: MappingProxyType[str, MapReference] = MappingProxyType({
     loc_id: MapReference(
         id=loc_id,
@@ -411,9 +445,31 @@ VANILLA_MAP_REFERENCES: MappingProxyType[str, MapReference] = MappingProxyType({
     for loc_id, (w, h, is_outdoors, default_tile, bbox) in _RAW_VANILLA_SPECS.items()
 })
 
+FESTIVAL_MAP_REFERENCES: MappingProxyType[str, MapReference] = MappingProxyType({
+    map_id: MapReference(
+        id=map_id,
+        width=w,
+        height=h,
+        is_outdoors=is_outdoors,
+        default_tile=default_tile,
+        walkable_regions=(MapRegion("Walkable bounds", bbox[0], bbox[1], bbox[2], bbox[3]),),
+    )
+    for map_id, (w, h, is_outdoors, default_tile, bbox) in _RAW_FESTIVAL_SPECS.items()
+})
+
 DEFAULT_VANILLA_TILES: MappingProxyType[str, tuple[int, int]] = MappingProxyType({
     loc_id: ref.default_tile for loc_id, ref in VANILLA_MAP_REFERENCES.items()
 })
+
+
+def _lookup_offline_reference(location: str) -> MapReference | None:
+    ref = VANILLA_MAP_REFERENCES.get(location) or FESTIVAL_MAP_REFERENCES.get(location)
+    if ref is not None:
+        return ref
+    alias = VANILLA_MAP_ASSET_ALIASES.get(location)
+    if alias is not None:
+        return VANILLA_MAP_REFERENCES.get(alias) or FESTIVAL_MAP_REFERENCES.get(alias)
+    return None
 
 
 def clear_geometry_cache() -> None:
@@ -499,7 +555,7 @@ def _load_tbin_geometry(location: str, game_root: str | Path) -> MapGeometry | N
         }
         _remember_lru(_TBIN_CACHE, key, cached)
 
-    ref = VANILLA_MAP_REFERENCES.get(location)
+    ref = _lookup_offline_reference(location)
     width = cached["width"]
     height = cached["height"]
     grid = cached["collision_grid"]
@@ -711,9 +767,60 @@ def _find_world_location(document: dict[str, Any] | None, target: str) -> dict[s
     world = document.get("world")
     if not isinstance(world, dict):
         return None
-    for row in world.get("locations") or ():
-        if isinstance(row, dict) and row.get("internal_name") == target:
+    rows = [row for row in (world.get("locations") or ()) if isinstance(row, dict)]
+    if not rows:
+        return None
+
+    # 1. Exact internal_name match
+    for row in rows:
+        if row.get("internal_name") == target:
             return row
+
+    # 2. Exact exported_location_id match when character metadata is present
+    character = document.get("character")
+    if isinstance(character, dict):
+        for row in rows:
+            if row.get("internal_name"):
+                try:
+                    if exported_location_id(row, character) == target:
+                        return row
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+    # 3. Exact record id match
+    for row in rows:
+        if row.get("id") == target:
+            return row
+
+    # 4. Prefixed exported location ID suffix match (e.g. MeetCute_<hash>_<name>, Pixelheart_<hash>_<name>)
+    # Never hijack known vanilla/festival location IDs (e.g. BathHouse_Pool).
+    if (
+        target in VANILLA_MAP_REFERENCES
+        or target in FESTIVAL_MAP_REFERENCES
+        or target in VANILLA_MAP_ASSET_ALIASES
+        or target in LOCATIONS_BY_ID
+    ):
+        return None
+
+    prefixed_match = _PREFIXED_WORLD_LOC_RE.fullmatch(target)
+    if prefixed_match:
+        suffix = prefixed_match.group(1)
+        for row in rows:
+            if row.get("internal_name") == suffix:
+                return row
+
+    named_rows = sorted(
+        (row for row in rows if isinstance(row.get("internal_name"), str) and row["internal_name"]),
+        key=lambda r: len(r["internal_name"]),
+        reverse=True,
+    )
+    for row in named_rows:
+        iname = row["internal_name"]
+        needle = f"_{iname}"
+        if target.endswith(needle):
+            prefix = target[: -len(needle)]
+            if _MOD_PREFIX_RE.fullmatch(prefix):
+                return row
     return None
 
 
@@ -805,11 +912,11 @@ def resolve_map_geometry(
         if live is not None:
             return live
 
-    # Tier 4: Complete 73-map offline reference table
-    ref = VANILLA_MAP_REFERENCES.get(target)
+    # Tier 4: Complete 73-map vanilla + 18-map festival offline reference tables
+    ref = _lookup_offline_reference(target)
     if ref is not None:
         return MapGeometry(
-            location_id=ref.id,
+            location_id=target,
             map_kind="vanilla",
             width=ref.width,
             height=ref.height,

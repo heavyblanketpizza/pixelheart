@@ -4,7 +4,7 @@ from __future__ import annotations
 from .playtesting import _current_record
 
 WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-STEP_KEYS = ("identity", "dialogue", "schedule", "gifts", "story", "artwork", "home", "export")
+STEP_KEYS = ("identity", "dialogue", "schedule", "gifts", "story", "letters", "artwork", "home", "export")
 
 
 def _plural(count, word):
@@ -17,7 +17,7 @@ def _step(key, title, done, status, next_action, optional=False):
 
 
 def project_progress(document, *, artwork_valid=None):
-    """Eight steps in sidebar order. ``artwork_valid`` is False when checks found sheet errors."""
+    """Nine steps in sidebar order (``letters`` and ``home`` are optional). ``artwork_valid`` is False when checks found sheet errors."""
     document = document if isinstance(document, dict) else {}
     character = document.get("character", {}) if isinstance(document.get("character"), dict) else {}
     steps = []
@@ -31,7 +31,16 @@ def project_progress(document, *, artwork_valid=None):
              for row in character.get("dialogues", []) if isinstance(row, dict)}
     needed = ("Introduction", *WEEKDAYS)
     written = sum(1 for key in needed if lines.get(key))
-    steps.append(_step("dialogue", "Conversations", written == len(needed), f"{written} of {len(needed)} everyday lines",
+    dialogue_status = f"{written} of {len(needed)} everyday lines"
+    raw_movies = character.get("movies")
+    if isinstance(raw_movies, dict):
+        from .movies_festivals import parse_movie_tastes
+        tastes = parse_movie_tastes(raw_movies)
+        if tastes.reactions:
+            dialogue_status = f"{written} of {len(needed)} everyday · {_plural(len(tastes.reactions), 'movie')}"
+        elif not tastes.is_empty:
+            dialogue_status = f"{written} of {len(needed)} everyday · movies set"
+    steps.append(_step("dialogue", "Conversations", written == len(needed), dialogue_status,
                        "Write how they say hello, and a line for each day of the week"))
 
     raw_routine = character.get("routine")
@@ -54,7 +63,17 @@ def project_progress(document, *, artwork_valid=None):
 
     gifts = character.get("gifts", {}) if isinstance(character.get("gifts"), dict) else {}
     loved = len(gifts.get("love", []) or [])
-    steps.append(_step("gifts", "Gifts", loved >= 1, _plural(loved, "loved gift") if loved else "No favorites yet",
+    raw_custom_items = character.get("custom_items")
+    custom_item_count = len(raw_custom_items) if isinstance(raw_custom_items, list) else 0
+    if loved and custom_item_count:
+        gifts_status = f"{_plural(loved, 'loved gift')} · {_plural(custom_item_count, 'signature item')}"
+    elif loved:
+        gifts_status = _plural(loved, "loved gift")
+    elif custom_item_count:
+        gifts_status = _plural(custom_item_count, "signature item")
+    else:
+        gifts_status = "No favorites yet"
+    steps.append(_step("gifts", "Gifts", loved >= 1, gifts_status,
                        "Choose the gifts they love"))
 
     events = [row for row in character.get("events", []) if isinstance(row, dict)]
@@ -68,6 +87,20 @@ def project_progress(document, *, artwork_valid=None):
     )
     steps.append(_step("story", "Heart events", ready >= 1, f"{_plural(len(events) - ready, 'draft')}, {ready} ready",
                        "Finish a heart event and mark it ready"))
+
+    from .mail_quests import parse_mail_letters, parse_story_quests
+    enabled_letters = [letter for letter in parse_mail_letters(character.get("mail")) if letter.enabled]
+    enabled_quests = [quest for quest in parse_story_quests(character.get("quests")) if quest.enabled]
+    if enabled_letters and enabled_quests:
+        letters_status = f"{_plural(len(enabled_letters), 'letter')} · {_plural(len(enabled_quests), 'quest')}"
+    elif enabled_letters:
+        letters_status = _plural(len(enabled_letters), "letter")
+    elif enabled_quests:
+        letters_status = _plural(len(enabled_quests), "quest")
+    else:
+        letters_status = "Optional · not started"
+    steps.append(_step("letters", "Letters & quests", bool(enabled_letters or enabled_quests), letters_status,
+                       "Write mailbox letters and story quests", optional=True))
 
     artwork = document.get("artwork", {}) if isinstance(document.get("artwork"), dict) else {}
     portrait, sprite = bool(artwork.get("portrait")), bool(artwork.get("sprite"))

@@ -22,7 +22,7 @@ from meetcute import skin
 from meetcute.navigation_icons import navigation_icon
 from meetcute.pixel_widgets import PixelTitle, PortraitFrame
 from meetcute.story_icons import story_icon
-from meetcute.theme import apply_theme, ensure_readable_font, heart_icon
+from meetcute.theme import apply_theme, ensure_readable_font, fixed_font, fixed_font_family, heart_icon
 from meetcute.widgets import ArtworkPreview
 from meetcute_core.game_ui import UiPiece
 from tests.qt_support import QtTestCase
@@ -63,7 +63,11 @@ class SkinTests(QtTestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.settings = QSettings(str(self.folder / "settings.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=self.settings))
-        self.enterContext(patch.dict(os.environ, {"MEETCUTE_CACHE_DIR": str(self.folder / "cache")}))
+        self.enterContext(patch.dict(os.environ, {
+            "MEETCUTE_CACHE_DIR": str(self.folder / "cache"),
+            "MEETCUTE_LIBRARY": str(self.folder / "library"),
+            "MEETCUTE_PROJECTS": str(self.folder / "projects"),
+        }))
 
     def test_pixel_font_is_bundled_and_registered(self):
         self.assertTrue((Path(skin.__file__).parent / "resources/fonts/OFL.txt").is_file())
@@ -333,12 +337,18 @@ class SkinTests(QtTestCase):
 
     def test_home_navigation_icon_differs_from_fallback_map_and_has_disabled_state(self):
         home = navigation_icon("home")
+        letters = navigation_icon("letters")
         fallback = navigation_icon("unknown-section")
         home_normal = home.pixmap(20, 20).toImage()
+        letters_normal = letters.pixmap(20, 20).toImage()
+        letters_disabled = letters.pixmap(20, 20, mode=letters.Mode.Disabled).toImage()
         fallback_normal = fallback.pixmap(20, 20).toImage()
         home_disabled = home.pixmap(20, 20, mode=home.Mode.Disabled).toImage()
         self.assertGreater(_diff_pixels(home_normal, fallback_normal), 0)
         self.assertGreater(_diff_pixels(home_normal, home_disabled), 0)
+        self.assertGreater(_diff_pixels(letters_normal, fallback_normal), 0)
+        self.assertGreater(_diff_pixels(letters_normal, home_normal), 0)
+        self.assertGreater(_diff_pixels(letters_normal, letters_disabled), 0)
 
         export = navigation_icon("export")
         export_img = export.pixmap(20, 20).toImage()
@@ -379,6 +389,51 @@ class SkinTests(QtTestCase):
             fallback = ensure_readable_font(self.app, pixel_size=14)
             self.assertEqual(fallback.family(), "Liberation Sans")
             self.assertEqual(fallback.pixelSize(), 14)
+
+    def test_fixed_font_avoids_missing_monospace_alias_warning(self):
+        from PySide6.QtGui import QFont
+        from meetcute.events.script_drawer import RawCommandEditor, ScriptDrawer
+        from meetcute.routine.export_preview_drawer import ExportPreviewDrawer
+        from meetcute_core.projects import new_project
+        from meetcute_core.routine import new_routine_pack
+
+        apply_theme(self.app, content_root=None)
+        family = fixed_font_family()
+        self.assertTrue(family)
+        self.assertNotEqual(family.casefold(), "monospace")
+
+        mono = fixed_font(pixel_size=12)
+        self.assertEqual(mono.family(), family)
+        self.assertEqual(mono.pixelSize(), 12)
+
+        with (
+            patch("meetcute.theme.QFontDatabase.families", return_value=["Liberation Mono"]),
+            patch("meetcute.theme.QFontDatabase.systemFont", return_value=QFont("Monospace")),
+        ):
+            self.assertEqual(fixed_font_family(), "Liberation Mono")
+            fallback_font = fixed_font(point_size=11)
+            self.assertEqual(fallback_font.family(), "Liberation Mono")
+            self.assertEqual(fallback_font.pointSize(), 11)
+
+        warnings = []
+
+        def capture(mode, context, message):
+            if "Monospace" in message or "Populating font family aliases" in message:
+                warnings.append(message)
+
+        previous = qInstallMessageHandler(capture)
+        self.addCleanup(qInstallMessageHandler, previous)
+
+        raw_editor = RawCommandEditor()
+        script_drawer = ScriptDrawer()
+        export_drawer = ExportPreviewDrawer(new_project()["character"], new_routine_pack())
+        for widget in (raw_editor, script_drawer, export_drawer):
+            self.addCleanup(widget.deleteLater)
+            widget.show()
+        self.app.processEvents()
+        for widget in (raw_editor, script_drawer, export_drawer):
+            widget.close()
+        self.assertEqual(warnings, [], f"Unexpected font alias warnings: {warnings}")
 
     def test_pixel_title_fits_long_35_character_name_without_clipping(self):
         long_name = "Bartholomew Maximillian Featherston"
@@ -603,7 +658,11 @@ class ThemeNoticeTests(QtTestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.settings = QSettings(str(self.folder / "settings.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=self.settings))
-        self.enterContext(patch.dict(os.environ, {"MEETCUTE_CACHE_DIR": str(self.folder / "cache")}))
+        self.enterContext(patch.dict(os.environ, {
+            "MEETCUTE_CACHE_DIR": str(self.folder / "cache"),
+            "MEETCUTE_LIBRARY": str(self.folder / "library"),
+            "MEETCUTE_PROJECTS": str(self.folder / "projects"),
+        }))
 
     def window(self):
         from meetcute.app import MainWindow

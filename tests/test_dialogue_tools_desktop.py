@@ -467,3 +467,370 @@ class DialoguePageWiringTests(QtTestCase):
         self.assertEqual(rows[0]["trigger"], "Introduction")
         self.assertEqual(rows[-1]["trigger"], "AcceptGift_(O)395")
         self.assertEqual(rows[-1]["text"], "Just the thing!$h")
+
+
+class UnifiedCodecAndAboutThemTests(QtTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.widgets = []
+
+    def tearDown(self):
+        for w in reversed(self.widgets):
+            w.close()
+            w.deleteLater()
+        self.app.processEvents()
+
+    def keep(self, widget):
+        self.widgets.append(widget)
+        return widget
+
+    def test_emotion_bar_human_mode_tokens_tooltips_and_blank_frame_filtering(self):
+        from meetcute.dialogue_tools import DialogueToolsBar
+        from meetcute_core.dialogue_codec import FARMER_TOKEN, HEART_TOKEN, NEXT_TALK_MARKER, PAGE_BREAK_MARKER
+
+        self.assertIs(DialogueToolsBar, EmotionBar)
+        edit = self.keep(QPlainTextEdit())
+        bar = self.keep(EmotionBar(edit, human_mode=True, allow_next_talk=True))
+
+        bar.farmer.click()
+        bar.heart.click()
+        bar.new_box.click()
+        bar.next_talk.click()
+        self.assertEqual(
+            edit.toPlainText(),
+            f"{FARMER_TOKEN}{HEART_TOKEN}{PAGE_BREAK_MARKER}{NEXT_TALK_MARKER}",
+        )
+        # No raw Stardew codes leak into human-mode tooltips
+        for btn in (bar.new_box, bar.next_talk, bar.farmer, bar.heart, *bar.buttons.values()):
+            tip = btn.toolTip()
+            self.assertNotIn("#$b#", tip)
+            self.assertNotIn("#$e#", tip)
+            self.assertNotIn("$h", tip)
+
+        # Switching to raw mode restores raw Stardew insertion tokens
+        edit.clear()
+        bar.set_human_mode(False)
+        bar.farmer.click()
+        bar.heart.click()
+        bar.new_box.click()
+        bar.next_talk.click()
+        self.assertEqual(edit.toPlainText(), "@<#$b##$e#")
+
+        # Portrait sheet with blank trailing slot #7 hides frame #7 while keeping painted #6
+        sheet = self.root / "portraits_blank_tail.png"
+        img = Image.new("RGBA", (128, 256), (0, 0, 0, 0))
+        for idx in range(7):
+            row, col = divmod(idx, 2)
+            for y in range(row * 64 + 8, (row + 1) * 64 - 8):
+                for x in range(col * 64 + 8, (col + 1) * 64 - 8):
+                    img.putpixel((x, y), (180, 110, 90, 255))
+        img.save(sheet)
+        bar.set_human_mode(True)
+        bar.set_portraits(portrait_frames(sheet))
+        self.assertIn(6, bar._index_buttons)
+        self.assertNotIn(7, bar._index_buttons)
+
+    def test_identity_page_social_circle_subtabs_context_anchors_and_external_refresh(self):
+        from PySide6.QtTest import QSignalSpy
+        from meetcute.editors import IdentityPage
+        from meetcute_core.projects import new_project
+
+        page = self.keep(IdentityPage())
+        doc = new_project()
+        doc["character"].update(name="Maren", internal_name="Maren", season="fall", day=14)
+        doc["character"]["relationships"] = [
+            {"id": "rel-1", "name": "Wizard", "relation": "Mentor", "game_relation": "mentor", "export_to_game": True},
+            {"id": "rel-2", "name": "Elliott", "relation": "Friend", "game_relation": "", "export_to_game": True},
+        ]
+        changed_spy = QSignalSpy(page.changed)
+        ctx_spy = QSignalSpy(page.contextChanged)
+        designer_prompts = []
+        page.openDesignerRequested.connect(designer_prompts.append)
+
+        page.load_document(doc)
+        self.assertEqual(changed_spy.count(), 0)
+        self.assertEqual(page.subtabs.count(), 2)
+        self.assertEqual(page.subtabs.tabText(0), "Profile")
+        self.assertEqual(page.subtabs.tabText(1), "Social circle")
+        self.assertEqual(page.active_subtab(), "profile")
+
+        frag = page.workspace_context_fragment()
+        self.assertEqual(frag["birthday_summary"], "Fall 14")
+        self.assertEqual(frag["social_circle_count"], 2)
+        self.assertEqual(frag["selected_social_npc"], "Wizard")
+
+        # Anchor navigation: social:<npc> and social:profile:<field>
+        self.assertTrue(page.focus_anchor("social:Elliott"))
+        self.assertEqual(page.active_subtab(), "social")
+        self.assertEqual(page.workspace_context_fragment()["selected_social_npc"], "Elliott")
+        self.assertGreater(ctx_spy.count(), 0)
+
+        self.assertTrue(page.focus_anchor("social:profile:tagline"))
+        self.assertEqual(page.active_subtab(), "profile")
+
+        # Untouched social circle preserves legacy relationships without mutating dump()
+        self.assertNotIn("relationships", page.read_character())
+
+        # Adding a connection in Social circle marks dirty and includes relationships in dump()
+        page.set_active_subtab("social")
+        page.social_circle.add_connection("Gus", relation="Friend", game_relation="", export_to_game=True)
+        self.assertEqual(changed_spy.count(), 1)
+        dumped = page.read_character()
+        self.assertIn("relationships", dumped)
+        self.assertEqual(len(dumped["relationships"]), 3)
+
+        # Forwarded Ask AI signal
+        page.social_circle.ask_ai_btn.click()
+        self.assertEqual(len(designer_prompts), 1)
+
+        # refresh_from_external_edit preserves subtab & selection without emitting changed
+        before_changes = changed_spy.count()
+        updated_doc = {
+            "character": {
+                **doc["character"],
+                "name": "Alder",
+                "season": "winter",
+                "day": 8,
+                "relationships": [
+                    *doc["character"]["relationships"],
+                    {"id": "rel-3", "name": "Caroline", "relation": "Tea partner", "game_relation": "neighbor", "export_to_game": True},
+                ],
+            }
+        }
+        page.refresh_from_external_edit(updated_doc, receipt={"anchor": "social:Caroline"})
+        self.assertEqual(changed_spy.count(), before_changes)
+        self.assertEqual(page.active_subtab(), "social")
+        self.assertEqual(page.fields["name"].text(), "Alder")
+        self.assertEqual(page.workspace_context_fragment()["birthday_summary"], "Winter 8")
+        self.assertEqual(page.workspace_context_fragment()["selected_social_npc"], "Caroline")
+        self.assertEqual(page.workspace_context_fragment()["social_circle_count"], 4)
+
+    def test_dialogue_page_human_codec_context_anchors_and_external_refresh(self):
+        from PySide6.QtTest import QSignalSpy
+        from meetcute.editors import DialoguePage
+
+        page = self.keep(DialoguePage())
+        changed_spy = QSignalSpy(page.changed)
+        records = [
+            {"id": "d1", "trigger": "Introduction", "text": "Hello, @!<$h#$b#Nice to meet you.#$e#Still here?$l"},
+            {"id": "d2", "trigger": "Mon", "text": "Quiet Monday, @."},
+            {"id": "d3", "trigger": "Tue", "text": "$q 10/11 q#Coffee?#$r 10 20 a#Yes!"},
+        ]
+        page.load_dialogues(records)
+        self.assertEqual(changed_spy.count(), 0)
+
+        # Row 0 renders clean human prose with {Farmer}, heart glyph, Next box, and Next talk
+        human = page.fields["text"].toPlainText()
+        self.assertIn("{Farmer}", human)
+        self.assertIn("\u2665", human)
+        self.assertIn("--- Next box ---", human)
+        self.assertIn("--- Next talk ---", human)
+        self.assertNotIn("@", human)
+        self.assertNotIn("#$b#", human)
+        self.assertNotIn("#$e#", human)
+        self.assertNotIn("$h", human)
+        # Canonical storage remains 100% lossless
+        self.assertEqual(page.read_dialogues()[0]["text"], records[0]["text"])
+
+        # Toggling Show Stardew codes shows raw text without emitting changed
+        page.raw_code_toggle.setChecked(True)
+        self.assertEqual(page.fields["text"].toPlainText(), records[0]["text"])
+        page.raw_code_toggle.setChecked(False)
+        self.assertEqual(page.fields["text"].toPlainText(), human)
+        self.assertEqual(changed_spy.count(), 0)
+
+        # Branching $q/$r line automatically locks raw mode so nothing is corrupted
+        page.list.setCurrentRow(2)
+        self.assertTrue(page.raw_code_toggle.isChecked())
+        self.assertFalse(page.raw_code_toggle.isEnabled())
+        self.assertEqual(page.read_dialogues()[2]["text"], records[2]["text"])
+
+        # Context & anchor navigation
+        self.assertTrue(page.focus_anchor("dialogue:everyday:Mon"))
+        frag = page.workspace_context_fragment()
+        self.assertEqual(frag["selected_dialogue_key"], "Mon")
+        self.assertIn("Mondays", frag["selected_dialogue_label"])
+        self.assertIn("Weekdays 2/7", frag["dialogue_coverage"])
+
+        # External refresh preserves current record and focuses receipt anchor silently
+        page.refresh_from_external_edit(
+            {"character": {"dialogues": [
+                *records,
+                {"id": "d4", "trigger": "Fri", "text": "Happy Friday, @!$h"},
+            ]}},
+            receipt={"anchor": "dialogue:everyday:Fri"},
+        )
+        self.assertEqual(changed_spy.count(), 0)
+        self.assertEqual(page.workspace_context_fragment()["selected_dialogue_key"], "Fri")
+        self.assertEqual(page.fields["text"].toPlainText(), "Happy Friday, {Farmer}!")
+        self.assertEqual(page.canonical_text(), "Happy Friday, @!$h")
+
+    def test_codec_mood_summary_formats_custom_portraits_and_dialogue_list_elides_cleanly(self):
+        from PySide6.QtCore import Qt
+        from meetcute.editors import DialoguePage
+
+        page = self.keep(DialoguePage())
+        page.load_dialogues([
+            {"id": "c1", "trigger": "Introduction", "text": "Look up at the lantern.$7#$b#Stay warm, @."},
+            {"id": "c2", "trigger": "Wed2", "text": "Tea is ready.$8#$b#Have a cup!<$l#$e#See you tomorrow.$12"},
+        ])
+        page.list.setCurrentRow(0)
+        summary0 = page.dialogue_codec.box_mood_summary.text()
+        self.assertEqual(summary0, "Box 1: #7 · Box 2: Neutral")
+        self.assertNotIn("$7", summary0)
+
+        page.list.setCurrentRow(1)
+        summary1 = page.dialogue_codec.box_mood_summary.text()
+        self.assertEqual(summary1, "Box 1: #8 · Box 2: Love · Box 3: #12")
+        self.assertNotIn("$8", summary1)
+        self.assertNotIn("$12", summary1)
+        self.assertEqual(page.canonical_text(), "Tea is ready.$8#$b#Have a cup!<$l#$e#See you tomorrow.$12")
+
+        # Left trigger list elides long labels cleanly before the vertical scrollbar with full tooltips
+        self.assertEqual(page.list.textElideMode(), Qt.TextElideMode.ElideRight)
+        self.assertEqual(page.list.horizontalScrollBarPolicy(), Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.assertFalse(page.list.wordWrap())
+        self.assertEqual(page.list.item(0).toolTip(), "The first time they meet")
+        self.assertEqual(page.list.item(1).toolTip(), "Wednesdays · 2+ hearts")
+
+        # Every feeling and helper button on EmotionBar is parented to EmotionBar (zero orphan leaks)
+        for btn in (*page.emotion_bar._base_widgets, page.emotion_bar.new_box, page.emotion_bar.next_talk,
+                    page.emotion_bar.farmer, page.emotion_bar.heart):
+            self.assertIs(btn.parent(), page.emotion_bar)
+
+    def test_life_page_codec_engagement_dialogue_anchors_and_external_refresh(self):
+        from PySide6.QtTest import QSignalSpy
+        from meetcute.life_page import LifePage
+        from meetcute_core.life import new_life_record, normalize_life
+        from meetcute_core.projects import new_project
+
+        life = LifePage()
+        self.addCleanup(life.deleteLater)
+        for editor in life.editors.values():
+            self.keep(editor)
+
+        doc = new_project()
+        char = doc["character"]
+        char["name"] = "Clara"
+        char["life"] = normalize_life()
+        react = new_life_record("dialogues", char)
+        react.update(id="r1", name="Rainy morning", text="Stay dry, @!<$h#$b#Here is a towel.")
+        spouse_rec = new_life_record("spouse_dialogue", char)
+        spouse_rec.update(id="m1", name="Cozy breakfast", text="Good morning, @.$l")
+        char["life"]["dialogues"] = [react]
+        char["life"]["spouse_dialogue"] = [spouse_rec]
+        char["engagement_dialogue"] = ["Can't wait for the wedding, @!$l", "Counting down the days.<$h"]
+
+        changed_spy = QSignalSpy(life.changed)
+        life.load(char)
+        self.assertEqual(changed_spy.count(), 0)
+
+        # Story reactions uses human prose and clean list snippet without raw codes
+        reactions = life.editors["dialogues"]
+        self.assertEqual(reactions.fields["text"].toPlainText(), "Stay dry, {Farmer}!\u2665\n--- Next box ---\nHere is a towel.")
+        self.assertEqual(reactions.canonical_text(), react["text"])
+        self.assertNotIn("@", reactions.list.item(0).text())
+        self.assertNotIn("$h", reactions.list.item(0).text())
+        self.assertNotIn("#$b#", reactions.list.item(0).text())
+
+        # Marriage engagement dialogue loads losslessly & focuses via dialogue:engagement[:0|1]
+        marriage = life.editors["spouse_dialogue"]
+        self.assertTrue(life.focus_anchor("dialogue:engagement:1"))
+        self.assertFalse(marriage.engagement_card.isHidden())
+        self.assertEqual(marriage.engagement_composer.text_edit.toPlainText(), "Counting down the days.\u2665")
+        self.assertEqual(marriage.engagement_composer.canonical_text(), "Counting down the days.<$h")
+
+        # Editing engagement line updates canonical list & emits changed
+        marriage.engagement_composer.text_edit.setPlainText("Three mornings left, {Farmer}!\u2665")
+        self.assertGreater(changed_spy.count(), 0)
+        self.assertEqual(life.dump_engagement_dialogue()[1], "Three mornings left, @!<$h")
+
+        # Anchor jumps & context fragments for reactions and marriage
+        self.assertTrue(life.focus_anchor("dialogue:reactions:r1"))
+        self.assertEqual(life.workspace_context_fragment("dialogues")["selected_dialogue_key"], "r1")
+        self.assertTrue(life.focus_anchor("dialogue:marriage:m1"))
+        self.assertEqual(life.workspace_context_fragment("spouse_dialogue")["selected_dialogue_key"], "m1")
+
+        # External refresh preserves state silently
+        before = changed_spy.count()
+        updated = {
+            "character": {
+                **char,
+                "engagement_dialogue": ["See you at the square, @!$l", "Almost married.<$h"],
+            }
+        }
+        life.refresh_from_external_edit(updated, receipt={"anchor": "dialogue:engagement:0"})
+        self.assertEqual(changed_spy.count(), before)
+        self.assertEqual(marriage.engagement_composer.canonical_text(), "See you at the square, @!$l")
+
+    def test_responsive_layout_no_unescaped_ampersands_and_zero_raw_emojis_under_theme(self):
+        import re
+        from PySide6.QtWidgets import QAbstractButton, QLabel, QTabBar
+        from meetcute.editors import DialoguePage, IdentityPage
+        from meetcute.gift_reactions import GiftReactionsPage
+        from meetcute.gifts_page import GiftsPage
+        from meetcute.life_page import LifePage
+        from meetcute.theme import apply_theme
+        from meetcute_core.projects import new_project
+
+        prev_sheet = self.app.styleSheet()
+        prev_font = self.app.font()
+        self.addCleanup(lambda: (self.app.setStyleSheet(prev_sheet), self.app.setFont(prev_font)))
+        apply_theme(self.app, content_root=None)
+        emoji_re = re.compile("[\U0001F300-\U0001FAFF\U00002600-\U000026FF\U00002700-\U000027BF\uFE0F]")
+        allowed_ui_glyphs = {"\u2665", "\u2713", "\u25b6", "\u25c0", "\u25b8", "\u25be", "\u2605"}
+        single_amp_re = re.compile(r"(?<!&)&(?!&)")
+
+        doc = new_project()
+        doc["character"].update(name="Maren", internal_name="Maren")
+        doc["character"]["dialogues"] = [
+            {"id": "d1", "trigger": "Introduction", "text": "Hello, @!<$h#$b#Nice to meet you."}
+        ]
+
+        identity = self.keep(IdentityPage())
+        identity.load_document(doc)
+        dialogue = self.keep(DialoguePage())
+        dialogue.load(doc["character"]["dialogues"])
+        life = LifePage()
+        self.addCleanup(life.deleteLater)
+        for ed in life.editors.values():
+            self.keep(ed)
+        life.load(doc["character"])
+        gifts = self.keep(GiftsPage())
+        gifts.load_document(doc)
+        reactions = self.keep(GiftReactionsPage())
+        reactions.load({"reactions": {"love": "Wonderful, @!<$h"}}, [])
+
+        pages = [
+            ("identity", identity),
+            ("dialogue", dialogue),
+            ("life_dialogues", life.editors["dialogues"]),
+            ("life_marriage", life.editors["spouse_dialogue"]),
+            ("gifts", gifts),
+            ("gift_reactions", reactions),
+        ]
+        for label_name, widget in pages:
+            for width in (636, 758, 1068):
+                widget.resize(width, 680)
+                widget.show()
+                self.app.processEvents()
+                # Check tab bars for unescaped '&'
+                for bar in widget.findChildren(QTabBar):
+                    for idx in range(bar.count()):
+                        txt = bar.tabText(idx)
+                        self.assertIsNone(
+                            single_amp_re.search(txt),
+                            f"Unescaped & in {label_name} tab: {txt!r}",
+                        )
+                # Check visible buttons & labels for raw OS emojis
+                from PySide6.QtWidgets import QWidget
+                for child in widget.findChildren(QWidget):
+                    if not isinstance(child, (QLabel, QAbstractButton)) or not child.isVisible():
+                        continue
+                    txt = child.text() or ""
+                    bad = [ch for ch in emoji_re.findall(txt) if ch not in allowed_ui_glyphs]
+                    self.assertEqual(bad, [], f"Raw OS emoji {bad!r} in {label_name}: {txt!r}")

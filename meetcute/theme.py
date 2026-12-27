@@ -17,6 +17,16 @@ _READABLE_CANDIDATES = (
     "Arial",
     "Helvetica",
 )
+_FIXED_CANDIDATES = (
+    "Menlo",
+    "SF Mono",
+    "Monaco",
+    "Consolas",
+    "Cascadia Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Courier New",
+)
 
 
 _HEART_PATTERN = (
@@ -78,6 +88,33 @@ def _pick_readable_family(preferred: str) -> str:
         if candidate in installed:
             return candidate
     return preferred
+
+
+def fixed_font_family() -> str:
+    """Return an installed fixed-width font family, avoiding missing 'Monospace' aliases."""
+    installed_lower = {name.casefold(): name for name in QFontDatabase.families()}
+    fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family().strip()
+    if fixed and fixed.casefold() != "monospace" and fixed.casefold() in installed_lower:
+        return installed_lower[fixed.casefold()]
+    for candidate in _FIXED_CANDIDATES:
+        matched = installed_lower.get(candidate.casefold())
+        if matched:
+            return matched
+    if fixed and fixed.casefold() != "monospace":
+        return fixed
+    return _pick_readable_family("Courier New")
+
+
+def fixed_font(*, pixel_size: int | None = None, point_size: int | None = None) -> QFont:
+    """Build a monospace QFont backed by a real installed fixed-width font family."""
+    family = fixed_font_family()
+    font = QFont(family) if family else QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    font.setStyleHint(QFont.StyleHint.TypeWriter)
+    if pixel_size is not None:
+        font.setPixelSize(int(pixel_size))
+    elif point_size is not None:
+        font.setPointSize(int(point_size))
+    return font
 
 
 def ensure_readable_font(app: QApplication | None, *, pixel_size: int | None = None) -> QFont | None:

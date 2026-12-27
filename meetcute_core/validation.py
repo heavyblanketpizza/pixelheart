@@ -31,8 +31,10 @@ ENUM_FIELDS = {
 INT_FIELDS = {"day": (1, 28), "home_x": (0, 1000), "home_y": (0, 1000), "kiss_sprite_index": (0, 8191)}
 NESTED_FIELDS = {"dialogues", "schedule", "gifts", "events", "relationships"}
 BOOL_FIELDS = {"romanceable", "island_visits", "kiss_sprite_facing_right"}
-EDITABLE_FIELDS = (set(TEXT_FIELDS) | set(ENUM_FIELDS) | set(INT_FIELDS) | NESTED_FIELDS | BOOL_FIELDS
-                   | {"life", "storyline", "engagement_dialogue"})
+EDITABLE_FIELDS = (
+    set(TEXT_FIELDS) | set(ENUM_FIELDS) | set(INT_FIELDS) | NESTED_FIELDS | BOOL_FIELDS
+    | {"life", "storyline", "engagement_dialogue", "routine", "movies", "mail", "quests", "custom_items", "custom_recipes"}
+)
 READ_ONLY_FIELDS = {"id", "status", "created_at", "updated_at", "portrait_url", "sprite_url", "game_namespace"}
 MAX_GIFTS_PER_TASTE = 5000
 
@@ -125,6 +127,170 @@ def validate_draft(data):
                 cleaned["engagement_dialogue"] = dict(raw_eng)
         else:
             errors["engagement_dialogue"] = "Use up to two engagement dialogue lines."
+    if "routine" in data:
+        raw_routine = data["routine"]
+        if raw_routine is None:
+            cleaned["routine"] = None
+        else:
+            from .routine import is_v2_routine, parse_routine, routine_structure_issues, serialize_routine
+            routine_errors = [i for i in routine_structure_issues(raw_routine) if i.get("level") == "error"]
+            if routine_errors:
+                errors.update({issue["field"]: issue["message"] for issue in routine_errors})
+            elif is_v2_routine(raw_routine):
+                cleaned["routine"] = serialize_routine(parse_routine(raw_routine))
+            else:
+                cleaned["routine"] = dict(raw_routine)
+    if "movies" in data:
+        raw_movies = data["movies"]
+        if raw_movies is None:
+            cleaned["movies"] = None
+        else:
+            from .movies_festivals import movies_structure_issues, parse_movie_tastes, serialize_movie_tastes
+            movie_errors = [i for i in movies_structure_issues(raw_movies) if i.get("level") == "error"]
+            if movie_errors:
+                errors.update({issue["field"]: issue["message"] for issue in movie_errors})
+            else:
+                cleaned["movies"] = serialize_movie_tastes(parse_movie_tastes(raw_movies))
+    parsed_items = ()
+    parsed_recipes = ()
+    has_custom_items_field = "custom_items" in data
+    has_custom_recipes_field = "custom_recipes" in data
+    if has_custom_items_field or has_custom_recipes_field:
+        from .custom_items import (
+            parse_custom_items,
+            parse_custom_recipes,
+            serialize_custom_items,
+            serialize_custom_recipes,
+            validate_custom_items_and_recipes,
+        )
+        items_ok = True
+        if has_custom_items_field:
+            raw_items = data["custom_items"]
+            if raw_items is None:
+                cleaned["custom_items"] = []
+            elif not isinstance(raw_items, list) or len(raw_items) > 100:
+                errors["custom_items"] = "Use a list with up to 100 custom items."
+                items_ok = False
+            elif any(not isinstance(entry, dict) for entry in raw_items):
+                for idx, entry in enumerate(raw_items):
+                    if not isinstance(entry, dict):
+                        errors[f"custom_items.{idx}"] = "Each custom item must be an object."
+                items_ok = False
+            else:
+                parsed_items = parse_custom_items(raw_items)
+        recipes_ok = True
+        if has_custom_recipes_field:
+            raw_recipes = data["custom_recipes"]
+            if raw_recipes is None:
+                cleaned["custom_recipes"] = []
+            elif not isinstance(raw_recipes, list) or len(raw_recipes) > 100:
+                errors["custom_recipes"] = "Use a list with up to 100 custom recipes."
+                recipes_ok = False
+            elif any(not isinstance(entry, dict) for entry in raw_recipes):
+                for idx, entry in enumerate(raw_recipes):
+                    if not isinstance(entry, dict):
+                        errors[f"custom_recipes.{idx}"] = "Each custom recipe must be an object."
+                recipes_ok = False
+            else:
+                parsed_recipes = parse_custom_recipes(raw_recipes)
+        if items_ok or recipes_ok:
+            ci_issues = validate_custom_items_and_recipes(
+                parsed_items if items_ok else (),
+                parsed_recipes if recipes_ok else (),
+                project_root=None,
+                require_ready_art=False,
+            )
+            ci_errors = []
+            for issue in ci_issues:
+                if issue.get("level") != "error":
+                    continue
+                # Partial draft updates may validate custom_recipes without custom_items in the same payload.
+                if (
+                    not has_custom_items_field
+                    and issue.get("field", "").endswith(".item_id")
+                    and "unknown custom item" in issue.get("message", "").lower()
+                ):
+                    continue
+                ci_errors.append(issue)
+            if ci_errors:
+                errors.update({issue["field"]: issue["message"] for issue in ci_errors})
+            else:
+                if has_custom_items_field and data["custom_items"] is not None:
+                    cleaned["custom_items"] = serialize_custom_items(parsed_items)
+                if has_custom_recipes_field and data["custom_recipes"] is not None:
+                    cleaned["custom_recipes"] = serialize_custom_recipes(parsed_recipes)
+    has_mail_field = "mail" in data
+    has_quests_field = "quests" in data
+    if has_mail_field or has_quests_field:
+        from .mail_quests import (
+            parse_mail_letters,
+            parse_story_quests,
+            serialize_mail_letters,
+            serialize_story_quests,
+            validate_mail_and_quests,
+        )
+        mail_ok = True
+        parsed_mail = ()
+        if has_mail_field:
+            raw_mail = data["mail"]
+            if raw_mail is None:
+                cleaned["mail"] = []
+            elif not isinstance(raw_mail, list) or len(raw_mail) > 100:
+                errors["mail"] = "Use a list with up to 100 mail letters."
+                mail_ok = False
+            elif any(not isinstance(entry, dict) for entry in raw_mail):
+                for idx, entry in enumerate(raw_mail):
+                    if not isinstance(entry, dict):
+                        errors[f"mail.{idx}"] = "Each mail letter must be an object."
+                mail_ok = False
+            else:
+                parsed_mail = parse_mail_letters(raw_mail)
+        quests_ok = True
+        parsed_quests = ()
+        if has_quests_field:
+            raw_quests = data["quests"]
+            if raw_quests is None:
+                cleaned["quests"] = []
+            elif not isinstance(raw_quests, list) or len(raw_quests) > 100:
+                errors["quests"] = "Use a list with up to 100 quests."
+                quests_ok = False
+            elif any(not isinstance(entry, dict) for entry in raw_quests):
+                for idx, entry in enumerate(raw_quests):
+                    if not isinstance(entry, dict):
+                        errors[f"quests.{idx}"] = "Each quest must be an object."
+                quests_ok = False
+            else:
+                parsed_quests = parse_story_quests(raw_quests)
+        if mail_ok or quests_ok:
+            mq_issues = validate_mail_and_quests(
+                parsed_mail if mail_ok else (),
+                parsed_quests if quests_ok else (),
+                custom_items=parsed_items,
+                custom_recipes=parsed_recipes,
+                events=data.get("events", ()) if isinstance(data.get("events"), list) else (),
+            )
+            mq_errors = []
+            for issue in mq_issues:
+                if issue.get("level") != "error":
+                    continue
+                field_name = issue.get("field", "")
+                msg_lower = issue.get("message", "").lower()
+                if not has_quests_field and field_name.endswith(".attachment.quest_id") and "unknown quest" in msg_lower:
+                    continue
+                if not has_custom_items_field and (
+                    field_name.endswith(".attachment.item_id") or field_name.endswith(".target_item_id")
+                ) and "unknown custom item" in msg_lower:
+                    continue
+                if not has_custom_recipes_field and field_name.endswith(".attachment.recipe_name") and "unknown custom recipe" in msg_lower:
+                    continue
+                mq_errors.append(issue)
+            if mq_errors:
+                errors.update({issue["field"]: issue["message"] for issue in mq_errors})
+            else:
+                if has_mail_field and data["mail"] is not None:
+                    cleaned["mail"] = serialize_mail_letters(parsed_mail)
+                if has_quests_field and data["quests"] is not None:
+                    cleaned["quests"] = serialize_story_quests(parsed_quests)
     if errors:
         raise DraftValidationError(errors)
     return cleaned
@@ -167,14 +333,24 @@ def validate_nested(key, value):
     if not isinstance(value, list) or len(value) > limits[key]:
         fail(f"Use a list with up to {limits[key]} entries.")
     if key in {"events", "relationships"}:
-
-
         from .story import normalize_event, normalize_relationship, structure_issues
+        from .social_circle import social_circle_structure_issues
         normalize = normalize_event if key == "events" else normalize_relationship
         results = []
         seen = set()
         for index, entry in enumerate(value):
             issues = structure_issues(entry, key)
+            if key == "relationships" and not issues:
+                social_issues = social_circle_structure_issues([entry])
+                if social_issues:
+                    issues = [
+                        {
+                            "level": item["level"],
+                            "field": item["field"].removeprefix("relationships.0.").removeprefix("relationships.0"),
+                            "message": item["message"],
+                        }
+                        for item in social_issues
+                    ]
             if issues:
                 raise DraftValidationError({f"{key}.{index}" + ("." + issue["field"] if issue["field"] else ""): issue["message"] for issue in issues})
             result = normalize(entry)

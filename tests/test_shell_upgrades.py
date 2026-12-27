@@ -201,8 +201,8 @@ class ShellUpgradesTests(QtTestCase):
         self.assertEqual(window.save_state.property("state"), "saving")
         window._progress_timer.timeout.emit()
         self.assertIs(window.navigation.item(SECTION_INDEX["identity"]).data(PROGRESS_ROLE), True)
-        self.assertIn("1 of 8 steps complete", window.overview.steps_text.text())
-        self.assertEqual(window.sidebar_progress.text(), "1/8 steps")
+        self.assertIn("1 of 9 steps complete", window.overview.steps_text.text())
+        self.assertEqual(window.sidebar_progress.text(), "1/9 steps")
 
         # Manual Ctrl+S with default autosave saves and preserves undo history + shows status feedback
         self.assertTrue(window.save())
@@ -213,14 +213,14 @@ class ShellUpgradesTests(QtTestCase):
         # Undo immediately updates Overview and sidebar steps back to 0
         self.assertTrue(window.project_history.undo())
         self.assertIs(window.navigation.item(SECTION_INDEX["identity"]).data(PROGRESS_ROLE), False)
-        self.assertIn("0 of 8 steps complete", window.overview.steps_text.text())
-        self.assertEqual(window.sidebar_progress.text(), "0/8 steps")
+        self.assertIn("0 of 9 steps complete", window.overview.steps_text.text())
+        self.assertEqual(window.sidebar_progress.text(), "0/9 steps")
 
         # Redo brings them back immediately
         self.assertTrue(window.project_history.redo())
         self.assertIs(window.navigation.item(SECTION_INDEX["identity"]).data(PROGRESS_ROLE), True)
-        self.assertIn("1 of 8 steps complete", window.overview.steps_text.text())
-        self.assertEqual(window.sidebar_progress.text(), "1/8 steps")
+        self.assertIn("1 of 9 steps complete", window.overview.steps_text.text())
+        self.assertEqual(window.sidebar_progress.text(), "1/9 steps")
 
     def test_broken_artwork_does_not_complete_a_step_and_overview_blockers_stay_visible(self):
         window = self.make_window()
@@ -298,10 +298,10 @@ class ShellUpgradesTests(QtTestCase):
         self.assertIn("Daily routine · Stop #2", sched_item.text())
         window.export_page.list.itemClicked.emit(sched_item)
         self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["schedule"])
-        self.assertEqual(window.schedule_tabs.currentIndex(), 0)
+        self.assertEqual(window.routine.mode(), "daily")
         self.assertEqual(window.schedule.table.currentRow(), 1)
 
-        # life.routines.<idx> goes straight to schedule tab 1 without visiting dialogue
+        # life.routines.<idx> goes straight to schedule without visiting dialogue
         visited = []
         original_open = window.open_section
         def track_open(key):
@@ -314,7 +314,7 @@ class ShellUpgradesTests(QtTestCase):
             window.export_page.open_issue(item)
         self.assertNotIn("dialogue", visited)
         self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["schedule"])
-        self.assertEqual(window.schedule_tabs.currentIndex(), 1)
+        self.assertEqual(window.routine.mode(), "daily")
 
         # One-click export & install to connected Stardew Mods folder
         game_dir = fake_game(self.folder / "Stardew Valley")
@@ -692,6 +692,123 @@ class ShellUpgradesTests(QtTestCase):
         self.assertTrue(window.project_history.undo())
         reverted_ev = window.story.current_event()
         self.assertNotEqual(reverted_ev.scenes[0].beats[0].anchor.text, "Listen to the rain on the pier.")
+
+    def test_ten_section_shell_shortcuts_workspace_context_and_all_12_studio_anchors(self):
+        from meetcute_core.custom_items import CustomItem, serialize_custom_items
+        from meetcute_core.mail_quests import MailLetter, StoryQuest, serialize_mail_letters, serialize_story_quests
+        from tests.test_designer_artwork_session import scripted_images
+
+        window = self.make_window()
+        self.assertFalse(hasattr(window, "schedule_tabs"))
+        self.assertEqual(len(window._section_shortcuts), 10)
+        self.assertEqual(window._section_shortcuts[-1].key().toString(), QKeySequence("Ctrl+0").toString())
+        self.assertEqual(window.dialogue_tabs.count(), 5)
+        self.assertEqual(window.dialogue_tabs.tabText(window.movies_tab), "Movies")
+
+        doc = new_project()
+        char = doc["character"]
+        char["name"] = "Maren"
+        char["mail"] = serialize_mail_letters([
+            MailLetter(id="mail_tea", slug="silverleaf_tea", title="Silverleaf Tea", body="Dear {Farmer}, enjoy!"),
+        ])
+        char["quests"] = serialize_story_quests([
+            StoryQuest(id="quest_quartz", slug="polish_compass", title="Polishing the Compass",
+                       description="Bring quartz.", objective="Bring 1 Refined Quartz.",
+                       reaction_text="Thank you, @!$h"),
+        ])
+        char["custom_items"] = serialize_custom_items([
+            CustomItem(id="item_tea", slug="silverleaf_tea", display_name="Silverleaf Tea",
+                       placeholder=True, placeholder_description="A steaming porcelain teacup"),
+        ])
+        window.load_document(doc)
+
+        # WorkspaceContext covers all 10 sections including Movies and Letters & quests
+        window.open_section("dialogue")
+        window.dialogue_tabs.setCurrentIndex(window.movies_tab)
+        m_ctx = window.workspace_context()
+        self.assertEqual((m_ctx.section, m_ctx.subtab), ("dialogue", "movies"))
+
+        window.open_section("letters")
+        l_ctx = window.workspace_context()
+        self.assertEqual((l_ctx.section, l_ctx.subtab), ("letters", "mail"))
+        self.assertEqual((l_ctx.mail_count, l_ctx.quest_count), (1, 1))
+        self.assertEqual(l_ctx.selected_mail_id, "mail_tea")
+        window.letters.set_active_subtab("quests")
+        q_ctx = window.workspace_context()
+        self.assertEqual((q_ctx.section, q_ctx.subtab, q_ctx.selected_quest_id), ("letters", "quests", "quest_quartz"))
+
+        # All 12 canonical studio anchor schemes route cleanly via open_studio_anchor
+        ev = window.story.events()[0] if window.story.events() else None
+        if ev is not None:
+            self.assertTrue(window.open_studio_anchor(f"story:event:{ev.id}:step:2"))
+            self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["story"])
+        else:
+            self.assertTrue(window.open_studio_anchor("story:"))
+            self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["story"])
+
+        self.assertTrue(window.open_studio_anchor("routine:daily"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["schedule"])
+        self.assertEqual(window.routine.mode(), "daily")
+
+        self.assertTrue(window.open_studio_anchor("festival:spring24:year:2:phase:set_up"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["schedule"])
+        self.assertEqual(window.routine.mode(), "festivals")
+
+        self.assertTrue(window.open_studio_anchor("dialogue:marriage"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["dialogue"])
+        self.assertEqual(window.dialogue_tabs.currentIndex(), 2)
+
+        self.assertTrue(window.open_studio_anchor("movie:concessions"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["dialogue"])
+        self.assertEqual(window.dialogue_tabs.currentIndex(), window.movies_tab)
+        self.assertEqual(window.movies.active_section(), "concessions")
+
+        self.assertTrue(window.open_studio_anchor("gifts:taste:love"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["gifts"])
+
+        self.assertTrue(window.open_studio_anchor("gifts:reaction:love"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["dialogue"])
+        self.assertEqual(window.dialogue_tabs.currentIndex(), window.gift_reactions_tab)
+
+        self.assertTrue(window.open_studio_anchor("item:silverleaf_tea"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["gifts"])
+
+        # item:<id>:gen opens AI Designer pre-filled when artwork is enabled
+        window.designer.set_provider(scripted_images())
+        self.assertTrue(window.open_studio_anchor("item:silverleaf_tea:gen"))
+        self.assertIn("custom_item", window.designer.input.toPlainText())
+        self.assertIn("Silverleaf Tea", window.designer.input.toPlainText())
+
+        self.assertTrue(window.open_studio_anchor("mail:silverleaf_tea"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["letters"])
+        self.assertEqual(window.letters.active_subtab(), "mail")
+        self.assertEqual(window.letters.selected_mail().id, "mail_tea")
+
+        self.assertTrue(window.open_studio_anchor("quest:polish_compass"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["letters"])
+        self.assertEqual(window.letters.active_subtab(), "quests")
+        self.assertEqual(window.letters.selected_quest().id, "quest_quartz")
+
+        self.assertTrue(window.open_studio_anchor("social"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["identity"])
+
+        self.assertTrue(window.open_studio_anchor("artwork:winter:portrait"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["artwork"])
+        self.assertEqual(window.artwork.variant, "winter")
+        self.assertEqual(window.artwork.kind, "portrait")
+
+        self.assertTrue(window.open_studio_anchor("home:spouse"))
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["home"])
+        self.assertEqual(window.world.room_switch.currentIndex(), 1)
+
+        # Malformed anchor returns False cleanly
+        self.assertFalse(window.open_studio_anchor("unknown:foo"))
+
+        # create_unlock_letter helper jumps to letters and creates a cooking recipe letter
+        window._create_unlock_letter_for_recipe("Silverleaf Tea", "cooking")
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["letters"])
+        self.assertEqual(window.letters.active_subtab(), "mail")
+        self.assertEqual(len(window.letters._letters), 2)
 
 
 if __name__ == "__main__":

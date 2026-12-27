@@ -212,13 +212,16 @@ class TriggerPopover(QFrame):
         self.close_btn.setAccessibleName("Close triggers panel")
         header.addWidget(self.close_btn)
         if self._embedded:
+            self.heading_icon.setParent(self)
+            self.heading_label.setParent(self)
+            self.close_btn.setParent(self)
             self.heading_icon.setVisible(False)
             self.heading_label.setVisible(False)
             self.close_btn.setVisible(False)
         else:
             outer.addLayout(header)
 
-        self.scroll = QScrollArea()
+        self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)

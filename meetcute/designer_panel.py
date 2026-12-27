@@ -18,10 +18,17 @@ from PySide6.QtWidgets import (
 
 from meetcute_core.pixel_sheets import SheetError
 from meetcute_core.projects import ProjectError
-from meetcute_designer.artwork import EVENT_ARTWORK_KINDS, HOME_SIZES
+from meetcute_designer.artwork import EVENT_ARTWORK_KINDS, HOME_SIZES, ITEM_ARTWORK_KINDS
 from meetcute_designer.artwork_tool import ArtworkRequest, artwork_enabled
 from meetcute_designer.config import make_provider
-from meetcute_designer.context import WorkspaceContext, build_asset_anchor, parse_story_anchor
+from meetcute_designer.context import (
+    ANCHOR_SCHEMES,
+    WorkspaceContext,
+    build_asset_anchor,
+    build_studio_anchor,
+    parse_story_anchor,
+    parse_studio_anchor,
+)
 from meetcute_designer.google_provider import (
     DEFAULT_MODEL as GOOGLE_DEFAULT_MODEL,
     DEFAULT_THINKING_LEVEL as GOOGLE_DEFAULT_THINKING_LEVEL,
@@ -38,7 +45,7 @@ from .designer_artwork import (
     ImageControls,
     apply_preview,
     insert_preview,
-    resolve_event_asset_name,
+    resolve_artwork_asset_name,
     review_preview,
 )
 from .designer_config import PANEL_VISIBLE_KEY, load_designer_config, save_designer_config
@@ -70,6 +77,11 @@ TOOL_ACTIVITY = {
     "write_married_life": "Updating Marriage dialogue…",
     "write_conditional_lines": "Updating Story reactions…",
     "plan_conditional_routine": "Planning Conditional routine…",
+    "manage_movies_and_social": "Updating Movies & Social Circle…",
+    "manage_festivals": "Updating Festivals & Special Days…",
+    "manage_mail_and_quests": "Updating Letters & Quests…",
+    "manage_custom_items": "Updating Signature Items…",
+    "audit_character_voice": "Checking character voice…",
 }
 
 _LIFE_TITLES = {
@@ -89,6 +101,10 @@ _STARTER_PROMPTS = {
         "Give {name} a reason to move to the valley.",
         "Suggest a job and a surprising hobby for {name}.",
     ),
+    "social": (
+        "Suggest town relationships for {name} across Pelican Town.",
+        "Map {name}'s FriendsAndFamily links with natural gossip labels.",
+    ),
     "dialogue": (
         "Write a week of everyday dialogue for {name}.",
         "How would {name} greet the farmer for the first time?",
@@ -105,9 +121,21 @@ _STARTER_PROMPTS = {
         "Write a morning greeting for {name} after marriage.",
         "What would {name} say on a rainy day at the farm?",
     ),
+    "movies": (
+        "Set {name}'s tastes for all 8 Stardew Valley movies.",
+        "Pick theater snacks and screening reactions for {name}.",
+    ),
     "schedule": (
         "Plan a daily routine and a rainy day for {name}.",
         "Where could {name} go to unwind after work?",
+    ),
+    "festivals": (
+        "Stage {name} at seasonal Stardew Valley festivals with Year 1 and Year 2 lines.",
+        "Set {name}'s Flower Dance and Feast of the Winter Star dialogue.",
+    ),
+    "special": (
+        "Write Green Rain and Ginger Island Resort lines for {name}.",
+        "Write spouse patio dialogue for {name}.",
     ),
     "routines": (
         "Plan a winter routine for {name}.",
@@ -117,9 +145,25 @@ _STARTER_PROMPTS = {
         "Pick three gifts that {name} would love and tell me why.",
         "What gift would {name} secretly hate?",
     ),
+    "custom_items": (
+        "Design a signature 16x16 item and cozy cooking recipe for {name}.",
+        "Wire {name}'s signature item into their Loved gifts.",
+    ),
     "story": (
         "Plan a heart event where {name} shares a secret.",
         "Write a scene where {name} asks the farmer for help.",
+    ),
+    "letters": (
+        "Draft a 3-heart friendship mailbox letter from {name}.",
+        "Write a cozy delivery quest for {name} linked to a mailbox letter.",
+    ),
+    "mail": (
+        "Draft a 3-heart recipe letter from {name}.",
+        "Write a warm friendship letter from {name}.",
+    ),
+    "quests": (
+        "Design a cozy delivery quest for {name}.",
+        "Link {name}'s story quest to a mailbox letter.",
     ),
     "artwork": (
         "Suggest a color palette for {name}.",
@@ -428,31 +472,315 @@ def contextual_prompt_chips(
         return "Ideas · Step 5", chips
 
     section = workspace.section if workspace is not None else "overview"
-    subtab = workspace.subtab if workspace is not None else ""
+    subtab = (workspace.subtab or "").strip() if workspace is not None else ""
+
+    if section == "overview":
+        return "Ideas · Overview", [
+            (
+                "Check what my NPC still needs",
+                f"What does {name} still need before I can export?",
+            ),
+            (
+                "Audit character voice",
+                f"Run audit_character_voice for {name} and highlight voice gaps, missing coverage, or cross-tab links.",
+            ),
+            (
+                "Plan a 2 to 10 heart arc",
+                f"Plan a cohesive 2 to 10 heart story arc for {name} across heart events, mailbox letters, and valley life.",
+            ),
+        ]
+
+    if section == "identity":
+        if subtab == "social":
+            return "Ideas · Social circle", [
+                (
+                    "Suggest town relationships",
+                    f"Suggest fitting Stardew Valley town relationships for {name} based on their personality and daily life.",
+                ),
+                (
+                    "Map FriendsAndFamily links",
+                    f"Map {name}'s FriendsAndFamily links with natural Stardew gossip relation labels.",
+                ),
+                (
+                    "Draft cross-NPC banter",
+                    f"Draft dialogue lines where {name} mentions their friends and neighbors around the valley.",
+                ),
+            ]
+        return "Ideas · About them", [
+            (
+                "Tighten bio & personality",
+                f"Tighten {name}'s tagline, occupation, and bio so their personality shines clearly.",
+            ),
+            (
+                "Suggest town relationships",
+                f"Suggest fitting town relationships for {name}'s Social circle and FriendsAndFamily.",
+            ),
+            (
+                "Check birthday & home tile",
+                f"Review {name}'s birthday, home location, and romance settings for consistency.",
+            ),
+        ]
+
     if section == "dialogue":
-        key = subtab if subtab in ("reactions", "marriage", "gift_reactions") else "dialogue"
-    elif section == "schedule":
-        key = "routines" if subtab in ("festivals", "special", "routines") else "schedule"
-    else:
-        key = section
-
-    if key == "artwork" and artwork_on:
-        appearance = subtab or "default"
-        return "Ideas", [
-            (f"Generate {appearance} portrait", f"Generate a {appearance} portrait sheet for {name}."),
-            (f"Generate {appearance} sprite", f"Generate a {appearance} sprite sheet for {name}."),
-            ("Suggest color palette", f"Suggest a color palette for {name}."),
+        if subtab == "movies":
+            return "Ideas · Movies", [
+                (
+                    "Set tastes for all 8 movies",
+                    f"Set {name}'s tastes for all 8 Stardew Valley movies (love, like, dislike, or decline).",
+                ),
+                (
+                    "Write movie reactions",
+                    f"Write Before, During, and After movie screening reactions for {name} on their favorite and least favorite films.",
+                ),
+                (
+                    "Pick theater snacks",
+                    f"Pick loved, liked, and disliked movie theater concession snacks and flavor tags for {name}.",
+                ),
+            ]
+        if subtab == "reactions":
+            return "Ideas · Story reactions", [
+                (
+                    "Write post-event reactions",
+                    f"Write Story reactions for {name} responding to their heart events and valley milestones.",
+                ),
+                (
+                    "Add seasonal story chats",
+                    f"Add seasonal or friendship-gated Story reaction lines for {name}.",
+                ),
+                (
+                    "Audit character voice",
+                    f"Run audit_character_voice focused on dialogue to check {name}'s voice consistency.",
+                ),
+            ]
+        if subtab == "marriage":
+            return "Ideas · Marriage", [
+                (
+                    "Write morning & evening lines",
+                    f"Write warm morning and evening marriage dialogue lines for {name}.",
+                ),
+                (
+                    "Add rainy-day spouse chats",
+                    f"Write rainy-day and seasonal marriage dialogue lines for {name} at the farmhouse.",
+                ),
+                (
+                    "Write engagement lines",
+                    f"Draft {name}'s engagement dialogue after accepting the Mermaid's Pendant.",
+                ),
+            ]
+        if subtab == "gift_reactions":
+            return "Ideas · Gift reactions", [
+                (
+                    "Write all 5 gift taste replies",
+                    f"Write in-character gift replies for all 5 tastes (Love, Like, Neutral, Dislike, Hate) for {name}.",
+                ),
+                (
+                    "Add specific-item replies",
+                    f"Write bespoke gift reactions for 3 items tied to {name}'s story or hobbies.",
+                ),
+                (
+                    "Write birthday gift lines",
+                    f"Write special birthday gift reactions for {name}.",
+                ),
+            ]
+        return "Ideas · Everyday", [
+            (
+                "Write a week of everyday lines",
+                f"Write an Introduction and everyday dialogue lines for Mon through Sun in {name}'s voice.",
+            ),
+            (
+                "Add high-heart chats",
+                f"Add warmer 6-heart and 8-heart everyday conversations for {name}.",
+            ),
+            (
+                "Write rainy & seasonal lines",
+                f"Write seasonal and rainy-day everyday dialogue lines for {name}.",
+            ),
         ]
-    if key == "home" and artwork_on:
-        return "Ideas", [
-            ("Generate room finishes", f"Generate matching pixel art wallpaper and flooring for {name}’s home."),
-            ("Generate decorative furniture", f"Generate a decorative bookcase for {name}’s home."),
-            ("Room details", f"Suggest three details that would make the room feel like home for {name}."),
+
+    if section == "schedule":
+        if subtab == "festivals":
+            return "Ideas · Festivals", [
+                (
+                    "Stage all seasonal festivals",
+                    f"Check festival map walkability and stage {name} across seasonal Stardew Valley festivals.",
+                ),
+                (
+                    "Write Year 1 & Year 2 festival lines",
+                    f"Write distinct Year 1 and Year 2 festival dialogue lines (plus married lines) for {name}.",
+                ),
+                (
+                    "Set Flower Dance & Winter Star",
+                    f"Configure {name}'s Flower Dance and Feast of the Winter Star dialogue and preferences.",
+                ),
+            ]
+        if subtab == "special":
+            return "Ideas · Special days", [
+                (
+                    "Set Green Rain & Resort days",
+                    f"Write Green Rain (Year 1, Year 2, day after) and Ginger Island Resort dialogue for {name}.",
+                ),
+                (
+                    "Write spouse patio line",
+                    f"Write {name}'s spouse patio dialogue for sunny mornings on the farm.",
+                ),
+                (
+                    "Plan passive festival visits",
+                    f"Plan {name}'s Night Market, Desert Festival, Trout Derby, or SquidFest schedule and lines.",
+                ),
+            ]
+        return "Ideas · Daily routine", [
+            (
+                "Plan daily & rainy schedule",
+                f"Plan a daily routine and a rainy-day schedule for {name} on walkable tiles.",
+            ),
+            (
+                "Check stop walkability",
+                f"Inspect {name}'s daily routine stops and verify every tile is walkable.",
+            ),
+            (
+                "Add seasonal or marriage rules",
+                f"Add a seasonal or post-marriage conditional schedule rule for {name}.",
+            ),
         ]
 
-    prompts = _STARTER_PROMPTS.get(key, _STARTER_PROMPTS["overview"])
-    if name != "my NPC" and key == "overview":
-        prompts = prompts[1:]
+    if section == "gifts":
+        if subtab == "custom_items":
+            third = (
+                (
+                    "Generate 16x16 item icon",
+                    f"Generate a 16x16 custom_item icon for {name}'s signature item "
+                    f'"{workspace.selected_custom_item_name}" (asset_id: {workspace.selected_custom_item_id}).',
+                )
+                if (
+                    artwork_on
+                    and workspace is not None
+                    and workspace.selected_custom_item_id
+                    and workspace.selected_custom_item_name
+                )
+                else (
+                    "Wire item into Loved gifts",
+                    f"Wire {name}'s signature item into their Loved gifts and write a bespoke gift reaction.",
+                )
+            )
+            return "Ideas · Signature items", [
+                (
+                    "Design a signature 16x16 item",
+                    f"Design a signature 16x16 custom item for {name} with tooltip description, price, and gift taste.",
+                ),
+                (
+                    "Add a cozy cooking recipe",
+                    f"Add a cozy cooking or crafting recipe for {name}'s signature item unlocked via mailbox letter.",
+                ),
+                third,
+            ]
+        return "Ideas · Gift tastes", [
+            (
+                "Assign balanced gift tastes",
+                f"Assign balanced loved, liked, neutral, disliked, and hated Stardew gifts that fit {name}.",
+            ),
+            (
+                "Write bespoke gift reactions",
+                f"Write bespoke gift reactions for {name}'s favorite loved items.",
+            ),
+            (
+                "Design a signature 16x16 item",
+                f"Propose a custom 16x16 signature item that {name} would love.",
+            ),
+        ]
+
+    if section == "letters":
+        if subtab == "quests":
+            return "Ideas · Quests", [
+                (
+                    "Design a cozy delivery quest",
+                    f"Design a cozy ItemDelivery story quest for {name} with journal text, reward, and completion reply.",
+                ),
+                (
+                    "Link quest to a mailbox letter",
+                    f"Create a matching mailbox letter that starts {name}'s story quest cleanly.",
+                ),
+                (
+                    "Polish quest thank-you line",
+                    f"Polish the completion line {name} speaks when the farmer finishes their quest.",
+                ),
+            ]
+        return "Ideas · Mailbox letters", [
+            (
+                "Draft a 3-heart recipe letter",
+                f"Draft a warm 3-heart mailbox letter from {name} that encloses a recipe or cozy gift.",
+            ),
+            (
+                "Write a warm friendship letter",
+                f"Write an in-character friendship mailbox letter from {name} with fitting parchment and ink.",
+            ),
+            (
+                "Write a married morning note",
+                f"Write a sweet mailbox letter from {name} after marriage.",
+            ),
+        ]
+
+    if section == "artwork":
+        if artwork_on:
+            appearance = subtab or "default"
+            return "Ideas · Artwork", [
+                (f"Generate {appearance} portrait", f"Generate a {appearance} portrait sheet for {name}."),
+                (f"Generate {appearance} sprite", f"Generate a {appearance} sprite sheet for {name}."),
+                ("Suggest seasonal outfits", f"Suggest cohesive seasonal and beach outfits for {name}."),
+            ]
+        return "Ideas · Artwork", [
+            (
+                "Review portrait & sprite prompts",
+                f"Review {name}'s appearance and suggest detailed portrait and walking sprite art prompts.",
+            ),
+            (
+                "Suggest seasonal outfits",
+                f"Suggest cohesive seasonal and beach outfit palettes for {name}.",
+            ),
+        ]
+
+    if section == "home":
+        if artwork_on:
+            return "Ideas · Home", [
+                ("Generate room finishes", f"Generate matching pixel art wallpaper and flooring for {name}’s home."),
+                ("Generate decorative furniture", f"Generate a decorative bookcase for {name}’s home."),
+                ("Suggest room layout & decor", f"Suggest a cozy room layout and decor details for {name}’s home."),
+            ]
+        return "Ideas · Home", [
+            (
+                "Suggest room layout & decor",
+                f"Suggest a cozy room layout and decor details for {name}'s home and spouse room.",
+            ),
+            (
+                "Draft wallpaper & furniture ideas",
+                f"Draft wallpaper, flooring, and decorative furniture ideas that fit {name}'s home.",
+            ),
+        ]
+
+    if section == "export":
+        if subtab == "playtest" and workspace is not None and workspace.smapi_error_count > 0:
+            err_word = "error" if workspace.smapi_error_count == 1 else "errors"
+            return "Ideas · Playtest", [
+                (
+                    f"Diagnose {workspace.smapi_error_count} SMAPI {err_word}",
+                    f"Help me diagnose and fix the {workspace.smapi_error_count} SMAPI log {err_word} for {name}.",
+                ),
+                (
+                    "Review readiness before playtest",
+                    f"Run audit_character_voice and check_character to review {name}'s readiness before playtest.",
+                ),
+            ]
+        return "Ideas · Play in Stardew", [
+            (
+                "Fix validation warnings",
+                f"Run check_character for {name} and help fix any export blockers or warnings.",
+            ),
+            (
+                "Review readiness before playtest",
+                f"Run audit_character_voice and check_character to review {name}'s readiness before playtest.",
+            ),
+        ]
+
+    prompts = _STARTER_PROMPTS.get(section, _STARTER_PROMPTS["overview"])
     chips = []
     for raw in prompts[:3]:
         full = raw.format(name=name)
@@ -464,6 +792,9 @@ def contextual_prompt_chips(
 
 
 def _receipt_href(receipt: dict) -> str:
+    anchor = str(receipt.get("anchor") or "").strip()
+    if anchor and parse_studio_anchor(anchor) is not None:
+        return anchor
     if receipt.get("gift_record"):
         return "gift-record:" + quote(receipt["gift_record"], safe="")
     if receipt.get("gift_taste"):
@@ -473,9 +804,6 @@ def _receipt_href(receipt: dict) -> str:
     life_kind = receipt.get("life_kind") or _LIFE_TITLES.get(receipt.get("title", ""))
     if life_kind:
         return f"life:{life_kind}"
-    anchor = str(receipt.get("anchor") or "").strip()
-    if anchor.startswith("story:"):
-        return anchor
     if receipt.get("section") == "story" and receipt.get("hearts") is not None:
         event_id = receipt.get("event_id") or ""
         beat_id = receipt.get("beat_id") or ""
@@ -533,6 +861,45 @@ def _receipt_html(receipt: dict, *, artwork_on: bool = False) -> str:
                 actions.append(_receipt_action_link(view_href, "View"))
             else:
                 actions.append(_receipt_action_link(view_href, "View →"))
+        else:
+            actions.append(_receipt_action_link(view_href, "View →"))
+        action_bar = "&nbsp;&nbsp;&middot;&nbsp;&nbsp;".join(actions)
+        return (
+            f'<table width="100%" cellspacing="0" cellpadding="8" '
+            f'style="margin-top:5px; margin-bottom:7px; background-color:{COLORS["gold_soft"]}; '
+            f'border:1px solid {COLORS["gold_rule"]}; line-height:140%;">'
+            f'<tr><td style="border:none;">'
+            f'<span style="color:{COLORS["accent"]};">&#9670;</span> '
+            f'<a href="{escaped_view}" style="color:{COLORS["link"]}; font-weight:600; text-decoration:none;">{title}</a> '
+            f'<span style="color:{COLORS["muted"]};">&middot; {detail}</span>'
+            f'<div style="margin-top:4px;">{action_bar}</div>'
+            f'</td></tr></table>'
+        )
+
+    item_ref = str(receipt.get("item_slug") or receipt.get("item_id") or "").strip()
+    if item_ref:
+        try:
+            view_href = build_studio_anchor("item", item_ref)
+        except ValueError:
+            view_href = _receipt_href(receipt)
+        escaped_view = html.escape(view_href, quote=True)
+        is_placeholder = bool(receipt.get("placeholder", False))
+        actions = []
+        if is_placeholder:
+            try:
+                paint_href = build_studio_anchor("item", item_ref, "paint")
+            except ValueError:
+                paint_href = ""
+            if paint_href:
+                actions.append(_receipt_action_link(paint_href, "Paint 16×16", primary=True))
+            if artwork_on and receipt.get("can_generate_art", True):
+                try:
+                    gen_href = build_studio_anchor("item", item_ref, "gen")
+                except ValueError:
+                    gen_href = ""
+                if gen_href:
+                    actions.append(_receipt_action_link(gen_href, "Generate with AI", primary=True))
+            actions.append(_receipt_action_link(view_href, "View"))
         else:
             actions.append(_receipt_action_link(view_href, "View →"))
         action_bar = "&nbsp;&nbsp;&middot;&nbsp;&nbsp;".join(actions)
@@ -1128,7 +1495,7 @@ class DesignerPanel(QDockWidget):
         for pages in (
             getattr(self.window, "stack", None),
             getattr(self.window, "dialogue_tabs", None),
-            getattr(self.window, "schedule_tabs", None),
+            getattr(getattr(self.window, "letters", None), "tabs", None),
             getattr(getattr(self.window, "artwork", None), "appearance_tabs", None),
         ):
             if pages is not None and hasattr(pages, "currentChanged"):
@@ -1219,9 +1586,17 @@ class DesignerPanel(QDockWidget):
         return bool(self.session is not None and artwork_enabled(self.session.provider))
 
     def _sync_story_artwork_enabled(self) -> None:
+        sync_fn = getattr(self.window, "sync_artwork_enabled", None)
+        if callable(sync_fn):
+            sync_fn()
+            return
+        enabled = self.is_artwork_enabled()
         story = getattr(self.window, "story", None)
         if story is not None and hasattr(story, "set_artwork_enabled"):
-            story.set_artwork_enabled(self.is_artwork_enabled())
+            story.set_artwork_enabled(enabled)
+        gifts = getattr(self.window, "gifts", None)
+        if gifts is not None and hasattr(gifts, "set_artwork_enabled"):
+            gifts.set_artwork_enabled(enabled)
 
     def _toggle_chips(self):
         self._chips_collapsed = not self._chips_collapsed
@@ -1330,14 +1705,30 @@ class DesignerPanel(QDockWidget):
 
         page = self.window.stack.currentWidget()
         section = next((key for key, widget in self.window.section_pages.items() if widget is page), "overview")
-        if section == "dialogue":
-            section = {1: "reactions", 2: "marriage", 3: "gift_reactions"}.get(self.window.dialogue_tabs.currentIndex(), section)
+        if section == "identity":
+            identity = getattr(self.window, "identity", None)
+            if identity is not None and hasattr(identity, "active_subtab") and identity.active_subtab() == "social":
+                section = "social"
+        elif section == "dialogue":
+            section = {
+                1: "reactions",
+                2: "marriage",
+                3: "gift_reactions",
+                4: "movies",
+            }.get(self.window.dialogue_tabs.currentIndex(), section)
         elif section == "schedule":
-            sched_tabs = getattr(self.window, "schedule_tabs", None)
             routine = getattr(self.window, "routine", None)
             routine_mode = routine.mode() if (routine is not None and hasattr(routine, "mode")) else "daily"
-            if (sched_tabs is not None and sched_tabs.currentIndex() == 1) or routine_mode in ("festivals", "special"):
-                section = "routines"
+            if routine_mode in ("festivals", "special"):
+                section = routine_mode
+        elif section == "gifts":
+            gifts = getattr(self.window, "gifts", None)
+            if gifts is not None and hasattr(gifts, "active_subtab") and gifts.active_subtab() == "custom_items":
+                section = "custom_items"
+        elif section == "letters":
+            letters = getattr(self.window, "letters", None)
+            if letters is not None and hasattr(letters, "active_subtab"):
+                section = letters.active_subtab() or "mail"
         name = self.window.identity.fields["name"].text().strip()
         if name == "New character":
             name = ""
@@ -1587,7 +1978,7 @@ class DesignerPanel(QDockWidget):
                 key = uuid.uuid4().hex
                 follow = self._is_near_bottom()
                 self._artwork_previews[key] = payload
-                asset_name = resolve_event_asset_name(self.window.document, payload.request)
+                asset_name = resolve_artwork_asset_name(self.window.document, payload.request)
                 self.entries.append(("artwork", payload.request.title))
                 insert_preview(self.transcript, key, payload, asset_name=asset_name)
                 if follow:
@@ -1776,7 +2167,7 @@ class DesignerPanel(QDockWidget):
             if self.input.toPlainText().strip():
                 self._append("notice", "Send or clear the current draft before editing this prompt.")
                 return
-            if request.kind in EVENT_ARTWORK_KINDS and request.asset_id:
+            if (request.kind in EVENT_ARTWORK_KINDS or request.kind in ITEM_ARTWORK_KINDS) and request.asset_id:
                 self.input.setPlainText(
                     f"Generate {request.kind} for asset_id '{request.asset_id}' using this description.\n{request.prompt}"
                 )
@@ -1793,8 +2184,8 @@ class DesignerPanel(QDockWidget):
         elif action in ("review", "apply"):
             try:
                 kind = preview.request.kind
-                asset_name = resolve_event_asset_name(self.window.document, preview.request) if kind in EVENT_ARTWORK_KINDS else ""
-                if kind not in HOME_SIZES and kind not in EVENT_ARTWORK_KINDS:
+                asset_name = resolve_artwork_asset_name(self.window.document, preview.request)
+                if kind not in HOME_SIZES and kind not in EVENT_ARTWORK_KINDS and kind not in ITEM_ARTWORK_KINDS:
                     accepted = review_preview(self, preview, apply=action == "apply")
                     if action == "review" or not accepted:
                         return
@@ -1807,6 +2198,7 @@ class DesignerPanel(QDockWidget):
                 self._append("notice", f"Couldn’t use the preview. {exc}")
 
     def _anchor_clicked(self, url: QUrl):
+        raw_uri = url.toString().strip()
         scheme = url.scheme()
         target = url.path()
         if scheme == "gift-record":
@@ -1816,8 +2208,12 @@ class DesignerPanel(QDockWidget):
             self.window.open_gift_reactions(taste=target)
             return
         if scheme == "artwork":
-            self._artwork_action(target)
-            return
+            if target.startswith(("review:", "apply:", "regenerate:", "edit:")):
+                self._artwork_action(target)
+                return
+            if hasattr(self.window, "open_studio_anchor"):
+                self.window.open_studio_anchor(raw_uri)
+                return
         if scheme == "appearance":
             self.window.artwork.select_appearance(None if target == "default" else target)
             self.window.open_section("artwork")
@@ -1838,6 +2234,9 @@ class DesignerPanel(QDockWidget):
             else:
                 self.window.open_section("schedule" if target == "routines" else "dialogue")
             return
+        if (scheme in ANCHOR_SCHEMES or raw_uri == "social") and hasattr(self.window, "open_studio_anchor"):
+            if self.window.open_studio_anchor(raw_uri):
+                return
         if scheme == "story":
             anchor = f"story:{target}"
             if hasattr(self.window, "focus_receipt"):
@@ -1860,8 +2259,8 @@ class DesignerPanel(QDockWidget):
             self.window.open_section(target)
             if target == "dialogue" and hasattr(self.window, "dialogue_tabs"):
                 self.window.dialogue_tabs.setCurrentIndex(0)
-            elif target == "schedule" and hasattr(self.window, "schedule_tabs"):
-                self.window.schedule_tabs.setCurrentIndex(0)
+            elif target == "schedule" and hasattr(self.window, "routine") and hasattr(self.window.routine, "set_mode"):
+                self.window.routine.set_mode("daily")
 
     def seed_prompt(self, prompt: str):
         """Pre-fill the AI designer input with a suggested prompt and focus it."""

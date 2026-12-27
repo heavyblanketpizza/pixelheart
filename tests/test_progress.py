@@ -12,21 +12,26 @@ def by_key(document, **options):
 
 
 class ProgressTests(unittest.TestCase):
-    def test_a_new_character_has_eight_unfinished_steps(self):
+    def test_a_new_character_has_nine_unfinished_steps_with_optional_letters_and_home(self):
         steps = project_progress(new_project())
         self.assertEqual([step["key"] for step in steps], list(STEP_KEYS))
+        self.assertEqual(len(STEP_KEYS), 9)
+        self.assertIn("letters", STEP_KEYS)
         self.assertEqual(completed_steps(steps), 0)
         self.assertEqual(next_step(steps)["key"], "identity")
         status = {step["key"]: step["status"] for step in steps}
         self.assertEqual(status["dialogue"], "1 of 8 everyday lines")
         self.assertEqual(status["schedule"], "1 stop so far")
+        self.assertEqual(status["letters"], "Optional · not started")
         self.assertEqual(status["home"], "Optional · not started")
-        self.assertTrue(by_key(new_project())["home"]["optional"])
+        mapped = by_key(new_project())
+        self.assertTrue(mapped["letters"]["optional"])
+        self.assertTrue(mapped["home"]["optional"])
 
     def test_each_step_completes_from_authored_content(self):
         document = new_project()
         character = document["character"]
-        character["name"] = "Mira"
+        character["name"] = "Maren"
         character["dialogues"] += [{"id": str(uuid.uuid4()), "trigger": day, "text": "Hi."}
                                    for day in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")]
         character["schedule"].append(dict(character["schedule"][0], id=str(uuid.uuid4()), time="900"))
@@ -37,9 +42,34 @@ class ProgressTests(unittest.TestCase):
         steps = by_key(document)
         for key in ("identity", "dialogue", "schedule", "gifts", "story", "artwork", "home"):
             self.assertTrue(steps[key]["done"], key)
+        self.assertFalse(steps["letters"]["done"])
         self.assertEqual(steps["story"]["status"], "1 draft, 1 ready")
         self.assertFalse(steps["export"]["done"])
+        # Optional 'letters' does not block next_step from advancing to 'export'
         self.assertEqual(next_step(list(steps.values()))["key"], "export")
+
+    def test_letters_movies_and_custom_items_progress_status(self):
+        document = new_project()
+        character = document["character"]
+        character["gifts"]["love"] = ["(O)421"]
+        character["custom_items"] = [{"id": "ci1", "slug": "frost_tea", "display_name": "Frost Tea"}]
+        character["movies"] = {
+            "version": 1,
+            "reactions": [{"id": "r1", "tag": "fall_movie_0", "response": "love"}],
+            "concessions": {"loved": ["Jasmine Tea"], "liked": [], "disliked": []},
+        }
+        character["mail"] = [
+            {"id": "m1", "slug": "hello_mail", "title": "Hello", "body": "Hi!", "enabled": True},
+            {"id": "m2", "slug": "draft_mail", "title": "Draft", "body": "WIP", "enabled": False},
+        ]
+        character["quests"] = [
+            {"id": "q1", "slug": "tea_delivery", "quest_type": "ItemDelivery", "title": "Tea", "enabled": True},
+        ]
+        steps = by_key(document)
+        self.assertTrue(steps["letters"]["done"])
+        self.assertEqual(steps["letters"]["status"], "1 letter · 1 quest")
+        self.assertIn("1 movie", steps["dialogue"]["status"])
+        self.assertIn("1 signature item", steps["gifts"]["status"])
 
     def test_blank_lines_do_not_count(self):
         document = new_project()

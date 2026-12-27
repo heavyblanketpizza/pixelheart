@@ -926,6 +926,9 @@ class HeartEventsStudioPage(QWidget):
         self._focus_stage_active: bool = False
         self._loaded_map_key: tuple[str, str, str, float | None] | None = None
         self._loaded_artwork_sig: tuple[Any, ...] | None = None
+        self._deferred_map_ref: MapRef | None = None
+        self._deferred_artwork_load: bool = False
+        self._defer_map_sync: bool = False
         self._last_installed_text: str = ""
         self._picking_end_tile: bool = False
         self._picking_end_tile_target: Any = None
@@ -1632,6 +1635,11 @@ class HeartEventsStudioPage(QWidget):
             self._emit_context_changed()
             return
 
+        if self._deferred_artwork_load:
+            self._deferred_artwork_load = False
+            self._load_studio_artwork()
+            self._sync_inspector_context(ev)
+
         if idx == 1:
             self.playback.pause()
             self._playback_paused_on_choice = False
@@ -1802,6 +1810,36 @@ class HeartEventsStudioPage(QWidget):
         super().resizeEvent(event)
         self.update_responsive_layout(event.size().width())
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.ensure_map_loaded()
+
+    def ensure_map_loaded(self) -> bool:
+        """Flush any deferred live stage artwork and map decode."""
+        loaded_any = False
+        had_deferred_map = self._deferred_map_ref is not None
+        if self._deferred_artwork_load:
+            self._deferred_artwork_load = False
+            self._load_studio_artwork()
+            ev = self.current_event()
+            if ev is not None:
+                self._sync_inspector_context(ev)
+                if self._current_step == 1:
+                    self._refresh_cast_stage_step(ev)
+                elif self._current_step == 2:
+                    self._refresh_dialogue_step(ev)
+            loaded_any = True
+        map_ref = self._deferred_map_ref
+        if map_ref is not None:
+            self._deferred_map_ref = None
+            self._ensure_stage_map_loaded(map_ref)
+            loaded_any = True
+        if had_deferred_map and self._current_step == 0:
+            ev = self.current_event()
+            if ev is not None:
+                self._refresh_when_where_step(ev)
+        return loaded_any
+
     def open_script_inspector(self) -> None:
         """Open the detached Stardew Script & Content Patcher Patches dialog."""
         ev = self.current_event()
@@ -1845,6 +1883,7 @@ class HeartEventsStudioPage(QWidget):
         project_file: Path | str | None = None,
         game_root: Path | str | None = None,
         from_history: bool = False,
+        defer_map: bool = False,
     ) -> None:
         """Load a full Meetcute project document (auto-migrating v1 events -> v2 live!)."""
         if from_history:
@@ -1857,6 +1896,8 @@ class HeartEventsStudioPage(QWidget):
 
         prev_project_file = self._project_file
         self._loading = True
+        self._deferred_map_ref = None
+        self._deferred_artwork_load = False
         try:
             self._document_ref = document if isinstance(document, dict) else {}
             self._project_file = Path(project_file) if project_file else None
@@ -1917,9 +1958,25 @@ class HeartEventsStudioPage(QWidget):
 
         if not self._is_romanceable() and self._selected_hearts in (10, 14) and not self._milestone_events(self._selected_hearts):
             self._selected_hearts = 2
-        self._load_studio_artwork()
-        self._recompute_all_readiness()
-        self._sync_ui_full(reset_playback=True)
+        if defer_map:
+            self._deferred_artwork_load = True
+            self._loaded_artwork_sig = None
+            self._recompute_all_readiness()
+            self._defer_map_sync = True
+            try:
+                self._sync_ui_full(reset_playback=True, reload_map=False)
+            finally:
+                self._defer_map_sync = False
+            active_ev = self.current_event()
+            if active_ev is not None:
+                active_cut = self._resolve_scene_at(active_ev, self._selected_cut) or (
+                    active_ev.scenes[0] if active_ev.scenes else None
+                )
+                self._deferred_map_ref = active_cut.map_ref if active_cut is not None else None
+        else:
+            self._load_studio_artwork()
+            self._recompute_all_readiness()
+            self._sync_ui_full(reset_playback=True)
 
     def load(self, character: dict[str, Any], *, from_history: bool | None = None) -> None:
         """Backward-compatible RomancePage.load(character) entry point for MainWindow."""
@@ -1965,6 +2022,8 @@ class HeartEventsStudioPage(QWidget):
                 self._character.update(self.window.identity.dump())
             if hasattr(self.window, "life"):
                 self._character["life"] = self.window.life.dump()
+        self._deferred_artwork_load = False
+        self._deferred_map_ref = None
         self._load_studio_artwork()
         self._recompute_all_readiness()
         self._sync_ui_full(reset_playback=False, reload_map=refresh_scene)
@@ -2284,10 +2343,17 @@ class HeartEventsStudioPage(QWidget):
         if not self._is_romanceable() and self._selected_hearts in (10, 14) and not self._milestone_events(self._selected_hearts):
             self._selected_hearts = 2
 
+        keep_deferred = not self.isVisible() and (
+            self._deferred_artwork_load or self._deferred_map_ref is not None
+        )
         clear_stage_sim_cache()
-        new_art_sig = self._artwork_signature()
-        if new_art_sig != self._loaded_artwork_sig:
-            self._load_studio_artwork()
+        if keep_deferred:
+            self._deferred_artwork_load = True
+            self._loaded_artwork_sig = None
+        else:
+            new_art_sig = self._artwork_signature()
+            if new_art_sig != self._loaded_artwork_sig:
+                self._load_studio_artwork()
         self._recompute_all_readiness()
 
         active_ev = self.current_event()
@@ -2321,32 +2387,41 @@ class HeartEventsStudioPage(QWidget):
         self._refresh_inspector(active_ev)
         self._sync_action_poses_chrome(active_ev)
 
-        self.playback.set_event(
-            active_ev,
-            self._assets,
-            npc_name=self._npc_display_name(),
-            reset_cursor=False,
-        )
-        if self._current_step == 0:
-            self._refresh_when_where_step(active_ev)
-        elif self._current_step == 1:
-            self._refresh_cast_stage_step(active_ev)
-            if not self._branch_stack:
-                self.playback.set_cursor(self._selected_cut, -1, 0, choice_path=())
-        elif self._current_step == 2:
-            self._refresh_dialogue_step(active_ev)
-        elif self._current_step == 3:
-            if not self._branch_stack:
-                self.playback.set_cursor(self._selected_cut, max(-1, self._selected_beat), 0)
-        elif self._current_step == 4:
-            self._refresh_watch_finish_step(active_ev)
-            self.watch_finish_step.set_active_tab(prev_watch_tab, emit=False)
+        self._defer_map_sync = keep_deferred
+        try:
+            self.playback.set_event(
+                active_ev,
+                self._assets,
+                npc_name=self._npc_display_name(),
+                reset_cursor=False,
+            )
+            if self._current_step == 0:
+                self._refresh_when_where_step(active_ev)
+            elif self._current_step == 1:
+                self._refresh_cast_stage_step(active_ev)
+                if not self._branch_stack:
+                    self.playback.set_cursor(self._selected_cut, -1, 0, choice_path=())
+            elif self._current_step == 2:
+                self._refresh_dialogue_step(active_ev)
+            elif self._current_step == 3:
+                if not self._branch_stack:
+                    self.playback.set_cursor(self._selected_cut, max(-1, self._selected_beat), 0)
+            elif self._current_step == 4:
+                self._refresh_watch_finish_step(active_ev)
+                self.watch_finish_step.set_active_tab(prev_watch_tab, emit=False)
+        finally:
+            self._defer_map_sync = False
 
         active_cut = self._active_scene_cut(active_ev)
         if active_cut is not None:
-            new_key = self._map_cache_key(active_cut.map_ref, active_ev)
-            if new_key != prev_map_key:
-                self._ensure_stage_map_loaded(active_cut.map_ref)
+            if keep_deferred:
+                self._deferred_map_ref = active_cut.map_ref
+            else:
+                new_key = self._map_cache_key(active_cut.map_ref, active_ev)
+                if new_key != prev_map_key:
+                    self._ensure_stage_map_loaded(active_cut.map_ref)
+        elif keep_deferred:
+            self._deferred_map_ref = None
 
         self.script_drawer.update_event(active_ev, self._assets, character=self._character, world=self._world)
         self._emit_context_changed()
@@ -2382,6 +2457,7 @@ class HeartEventsStudioPage(QWidget):
         target = parse_story_anchor((anchor or "").strip())
         if target is None:
             return False
+        self.ensure_map_loaded()
 
         if target.kind == "milestone":
             if target.hearts is not None and target.hearts in ROMANCE_HEARTS:
@@ -2685,6 +2761,15 @@ class HeartEventsStudioPage(QWidget):
             return []
         return [e for e in self._events if is_standard_milestone_event(e) and e.hearts == hearts]
 
+    def show_gallery(self) -> None:
+        """Switch out of any open event into the Heart Events gallery overview."""
+        self._selected_event_id = ""
+        self._branch_stack = []
+        self._aftermath_branch_id = None
+        self.storyboard.set_highlighted_beat("")
+        self.playback.set_event(None)
+        self._sync_ui_full(reset_playback=True)
+
     def select_heart(self, hearts: int) -> None:
         if hearts not in ROMANCE_HEARTS:
             return
@@ -2724,6 +2809,8 @@ class HeartEventsStudioPage(QWidget):
         self._loaded_map_key = None
         self._current_step = max(0, min(4, int(step))) if step is not None else 0
         self.storyboard.set_highlighted_beat("")
+        self._deferred_artwork_load = False
+        self._deferred_map_ref = None
         self._load_studio_artwork()
         self._sync_ui_full(reset_playback=True, reload_map=True)
         return True
@@ -6108,6 +6195,9 @@ class HeartEventsStudioPage(QWidget):
         if ev is None:
             return
         self._sync_step_playback_counters(frame)
+        if self._defer_map_sync or (not self.isVisible() and self._deferred_map_ref is not None):
+            self._deferred_map_ref = frame.map_ref
+            return
         self._ensure_stage_map_loaded(frame.map_ref)
 
     def _on_playback_cursor_changed(self, cut_idx: int, beat_idx: int, _choice_path: Any) -> None:
@@ -6205,13 +6295,14 @@ class HeartEventsStudioPage(QWidget):
         return name or None
 
     def _refresh_when_where_step(self, ev: StoryEvent) -> None:
+        defer_thumb = self._defer_map_sync or (not self.isVisible() and self._deferred_map_ref is not None)
         self.when_where_step.load_event(
             ev,
             self._assets,
             character={**self._character, "events": [serialize_event(e) for e in self._events]},
             project_document={**self._document_ref, "character": self._character, "world": self._world},
-            project_file=self._project_file,
-            game_root=self._game_root,
+            project_file=None if defer_thumb else self._project_file,
+            game_root=None if defer_thumb else self._game_root,
         )
 
     def _refresh_cast_stage_step(self, ev: StoryEvent) -> None:
@@ -6894,6 +6985,7 @@ class HeartEventsStudioPage(QWidget):
         return (effective_ref.kind, effective_ref.target_id, season, self._map_asset_mtime(effective_ref))
 
     def _ensure_stage_map_loaded(self, map_ref: MapRef) -> None:
+        self._deferred_map_ref = None
         effective_ref = self._effective_map_ref(map_ref)
         ev = self.current_event()
         key = self._map_cache_key(map_ref, ev)

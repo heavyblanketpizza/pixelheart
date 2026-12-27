@@ -226,3 +226,46 @@ class ArtworkSessionTests(unittest.TestCase):
             [c.kwargs["aspect_ratio"] for c in good_provider.generate_image.call_args_list],
             ["1:2", "2:3", "1:1", "1:1"],
         )
+
+    def test_custom_item_16x16_artwork_validates_pre_billing_and_pixelates_cleanly(self):
+        from meetcute_core.custom_items import CustomItem, serialize_custom_items
+
+        self.port.document["character"]["custom_items"] = serialize_custom_items([
+            CustomItem(
+                id="item-frost-tea",
+                slug="frost_tea",
+                display_name="Herbal Frost Tea",
+                placeholder=True,
+                placeholder_description="Steaming pale blue teacup with mint leaf",
+            )
+        ])
+
+        # Missing or unknown custom_item asset_id or non-default variant must fail BEFORE billing!
+        bad_calls = [
+            art_call("custom_item", prompt="Tea cup", asset_id=None, call_id="ci1"),
+            art_call("custom_item", prompt="Tea cup", asset_id="unknown_slug", call_id="ci2"),
+            art_call("custom_item", variant="winter", prompt="Tea cup", asset_id="frost_tea", call_id="ci3"),
+        ]
+        bad_provider = scripted_images(tool_reply(*bad_calls), text_reply("Fixed."))
+        bad_session = DesignerSession(bad_provider, self.port)
+        events_of(bad_session, "Draw bad custom item")
+        bad_provider.generate_image.assert_not_called()
+        results = bad_session.turns[-2].content
+        self.assertTrue(all(r.is_error for r in results))
+        self.assertIn("manage_custom_items", results[1].content)
+
+        # Valid custom_item lookup by slug produces crisp transparent 16x16 RGBA PNG!
+        good_provider = scripted_images(
+            tool_reply(art_call("custom_item", prompt="Steaming pale blue ceramic teacup", asset_id="frost_tea", call_id="ci_ok")),
+            text_reply("Icon ready."),
+        )
+        good_provider.generate_image.side_effect = [encode_png(gradient(grid(2, 1)))]
+        events = events_of(DesignerSession(good_provider, self.port), "Draw frost tea icon")
+        previews = [payload for kind, payload in events if kind == "artwork"]
+        self.assertEqual(len(previews), 1)
+        self.assertEqual((previews[0].request.kind, previews[0].request.asset_id, previews[0].request.title),
+                         ("custom_item", "frost_tea", "Signature item icon"))
+        self.assertEqual(good_provider.generate_image.call_args.kwargs, {"aspect_ratio": "1:1", "opaque": False})
+        with open_png(previews[0].png) as im:
+            self.assertEqual(im.size, (16, 16))
+            self.assertEqual(set(im.getchannel("A").get_flattened_data()), {0, 255})

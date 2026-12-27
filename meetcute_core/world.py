@@ -408,14 +408,15 @@ def import_map(source, project_file):
     return prefix + "/" + bundle["entry"]
 
 
-def world_asset_references(world):
-    world = normalize_world(world)
-    for entry in world["characters"]:
+def world_asset_references(world, *, normalized: bool = False):
+    if not normalized:
+        world = normalize_world(world)
+    for entry in world.get("characters", ()):
         for reference in entry.get("artwork", {}).values():
             if isinstance(reference, str):
                 yield reference
-    for location in world["locations"]:
-        if location["map"]:
+    for location in world.get("locations", ()):
+        if location.get("map"):
             yield location["map"]
         if "interior" in location:
             from .interiors import interior_asset_references
@@ -427,7 +428,11 @@ def world_asset_references(world):
 
 def copy_world_assets(world, source_root, destination_root):
     """Copy the complete world closure with stable project-relative references."""
+    seen: set[str] = set()
     for reference in world_asset_references(world):
+        if reference in seen:
+            continue
+        seen.add(reference)
         source = asset_path(reference, source_root)
         if source.suffix.lower() == ".tmx":
             bundle = map_bundle(source)

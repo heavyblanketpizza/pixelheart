@@ -117,7 +117,7 @@ class SidebarToggleTests(QtTestCase):
         self.assertEqual(window.new_button.geometry().y(), window.open_button.geometry().y())
         self.assertIs(window.character_badge.parentWidget(), window.sidebar)
         self.assertEqual(window.character_badge.objectName(), "panel")
-        self.assertEqual(window.sidebar_progress.text(), "0/8 steps")
+        self.assertEqual(window.sidebar_progress.text(), "0/9 steps")
 
         # &View menu preserves existing actions and inserts &Show sidebar right after &AI designer
         view_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "&View")
@@ -238,7 +238,7 @@ class SidebarToggleTests(QtTestCase):
         self.assertEqual(window.section_jump_button.text(), "Overview")
         self.assertFalse(window.section_jump_button.icon().isNull())
 
-        # Populate menu via aboutToShow and verify all 9 sections + separator + All characters
+        # Populate menu via aboutToShow and verify all 10 sections + separator + All characters
         window.section_jump_menu.aboutToShow.emit()
         actions = window.section_jump_menu.actions()
         non_sep = [action for action in actions if not action.isSeparator()]

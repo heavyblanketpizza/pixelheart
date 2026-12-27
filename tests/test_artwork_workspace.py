@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from PIL import Image
-from PySide6.QtWidgets import QApplication, QDialog, QSpinBox
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton, QSpinBox
 
 from meetcute.app import MainWindow
 from meetcute.artwork_changes import ChangeDialog, confirm_changes
@@ -212,4 +212,30 @@ class WorkspaceTests(QtTestCase):
         self.assertEqual(self.window.playtest.current_test, "artwork")
         self.assertTrue(self.window.save())
         self.assertEqual(load_project(self.project)["character"]["kiss_sprite_index"], 35)
+        self.errors.assert_not_called()
+
+    def test_single_primary_cta_across_partial_and_complete_artwork_states(self):
+        page = self.page
+        # 1. Partial state (sprite loaded, portrait missing): at most 1 visible primary CTA on either tab
+        for kind in ("sprite", "portrait"):
+            page.select_kind(kind)
+            self.app.processEvents()
+            visible_primaries = [
+                b.text() for b in page.findChildren(QPushButton)
+                if b.isVisible() and b.objectName() == "primary"
+            ]
+            self.assertEqual(len(visible_primaries), 1, f"kind={kind}: {visible_primaries}")
+
+        # 2. Complete state (both sprite and portrait loaded): ONLY review_button is primary
+        self.assertTrue(page.import_sheet_file("portrait", self.png("portrait-primary", (128, 192))))
+        for kind in ("sprite", "portrait"):
+            page.select_kind(kind)
+            self.app.processEvents()
+            visible_primaries = [
+                b.text() for b in page.findChildren(QPushButton)
+                if b.isVisible() and b.objectName() == "primary"
+            ]
+            self.assertEqual(page.review_button.objectName(), "primary")
+            self.assertNotEqual(page.studio.paint_button.objectName(), "primary")
+            self.assertEqual(len(visible_primaries), 1, f"complete kind={kind}: {visible_primaries}")
         self.errors.assert_not_called()

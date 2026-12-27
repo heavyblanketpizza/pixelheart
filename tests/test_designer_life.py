@@ -1,8 +1,9 @@
 """The designer's married life, conditional lines and conditional routines: daily-life rules written through the core validators."""
 import unittest
 
-from meetcute_core.life import life_issues
 from meetcute_core.projects import new_project
+from meetcute_core.routine import parse_routine
+from meetcute_core.routine_compiler import compile_routine_pack
 from meetcute_designer.prompts import SYSTEM_PROMPT
 from meetcute_designer.summary import summarize
 from meetcute_designer.tools import ToolContext, ToolError, run_tool, tool_specs
@@ -31,8 +32,10 @@ def routine(*stops, **when):
 
 
 class RegistryTests(unittest.TestCase):
-    def test_life_tools_follow_the_heart_event_tools(self):
+    def test_life_and_social_world_tools_follow_the_heart_event_tools(self):
         names = [spec.name for spec in tool_specs()]
+        self.assertIn("plan_conditional_routine", names)
+        self.assertEqual(names.index("plan_conditional_routine"), names.index("plan_routine") + 1)
         self.assertEqual(
             names[names.index("inspect_heart_event"):],
             [
@@ -45,7 +48,11 @@ class RegistryTests(unittest.TestCase):
                 "manage_event_asset",
                 "write_married_life",
                 "write_conditional_lines",
-                "plan_conditional_routine",
+                "manage_movies_and_social",
+                "manage_festivals",
+                "manage_mail_and_quests",
+                "manage_custom_items",
+                "audit_character_voice",
             ],
         )
 
@@ -297,28 +304,39 @@ class EdgeCaseTests(unittest.TestCase):
 
 
 class ConditionalRoutineTests(unittest.TestCase):
-    def test_writes_an_enabled_routine_named_from_its_conditions(self):
+    def _conditional_rules(self, document):
+        pack = parse_routine(document["character"]["routine"])
+        return [r for r in pack.rules if r.resolved_schedule_key() != "spring"]
+
+    def test_writes_an_enabled_v2_routine_and_never_populates_legacy_life_routines(self):
         document = new_project()
         outcome = run_tool("plan_conditional_routine", document,
                            routine(stop("9:00", "ArchaeologyHouse", "reads by the window"), stop("1700", "Saloon"), weather="rainy"))
-        records = outcome.document["character"]["life"]["routines"]
-        self.assertEqual([(row["name"], row["enabled"]) for row in records], [("Routine · rainy", True)])
-        self.assertEqual(records[0]["conditions"], {"season": "any", "weather": "rainy", "weekday": "any", "min_hearts": 0,
-                                                    "relationship": "any", "after_event_id": "", "min_house_upgrade": 0})
-        self.assertEqual([(s["time"], s["location"], s["x"], s["y"], s["facing"], s["activity"]) for s in records[0]["stops"]],
-                         [("900", "ArchaeologyHouse", 14, 11, "down", "reads by the window"), ("1700", "Saloon", 16, 18, "down", "")])
-        self.assertTrue(all(isinstance(s["id"], str) and s["id"] for s in records[0]["stops"]))
-        self.assertEqual(outcome.receipt, {"section": "schedule", "title": "Updated Conditional routines", "detail": "2 stops · place them on the map", "life_kind": "routines"})
-        self.assertIn("Conditional routines", outcome.message)
+        self.assertIsNone(outcome.document["character"].get("life"))
+        rules = self._conditional_rules(outcome.document)
+        self.assertEqual(len(rules), 1)
+        rule_obj = rules[0]
+        self.assertEqual((rule_obj.trigger_kind, rule_obj.resolved_schedule_key(), rule_obj.enabled), ("rain", "rain", True))
+        self.assertEqual(
+            [(s.time, s.location, s.x, s.y, s.facing, s.note) for s in rule_obj.stops],
+            [(900, "ArchaeologyHouse", 14, 11, "down", "reads by the window"), (1700, "Saloon", 16, 18, "down", "")],
+        )
+        self.assertEqual(outcome.receipt, {
+            "section": "schedule",
+            "title": "Updated Daily routine",
+            "detail": "2 stops · place them on the map",
+            "anchor": "routine:rule:rain",
+        })
         self.assertEqual(outcome.document["character"]["schedule"], document["character"]["schedule"])
-        self.assertIsNone(document["character"].get("life"))
 
     def test_borrows_tiles_from_the_everyday_routine_and_the_home_tile(self):
         document = new_project()
         document["character"].update(home_map="Forest", home_x=5, home_y=7)
         document["character"]["schedule"] = [{"id": "a", "time": "600", "location": "Saloon", "x": 10, "y": 20, "facing": "left", "activity": ""}]
         outcome = run_tool("plan_conditional_routine", document, routine(stop("900", "Saloon"), stop("1200", "Forest"), stop("1500", "Beach"), season="winter"))
-        self.assertEqual([(s["location"], s["x"], s["y"], s["facing"]) for s in outcome.document["character"]["life"]["routines"][0]["stops"]],
+        winter_rule = parse_routine(outcome.document["character"]["routine"]).rule_by_key("winter")
+        self.assertIsNotNone(winter_rule)
+        self.assertEqual([(s.location, s.x, s.y, s.facing) for s in winter_rule.stops],
                          [("Saloon", 10, 20, "left"), ("Forest", 5, 7, "down"), ("Beach", 28, 22, "down")])
 
     def test_needs_a_condition(self):
@@ -344,22 +362,30 @@ class ConditionalRoutineTests(unittest.TestCase):
 
     def test_season_weekday_hearts_and_dating_conditions_are_kept(self):
         outcome = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "Town"), season="fall", weekday="Mon", min_hearts=8, relationship="dating"))
-        row = outcome.document["character"]["life"]["routines"][0]
-        self.assertEqual({key: row["conditions"][key] for key in ("season", "weekday", "min_hearts", "relationship")},
-                         {"season": "fall", "weekday": "Mon", "min_hearts": 8, "relationship": "dating"})
-        self.assertEqual((row["name"], row["enabled"]), ("Routine · fall, Mon, 8+ hearts, dating", True))
+        row = self._conditional_rules(outcome.document)[0]
+        self.assertEqual(row.trigger_kind, "conditional_cp")
+        self.assertEqual(
+            {key: row.cp_conditions[key] for key in ("season", "weekday", "min_hearts", "relationship")},
+            {"season": "fall", "weekday": "Mon", "min_hearts": 8, "relationship": "dating"},
+        )
+        self.assertEqual((row.name, row.enabled), ("Routine · fall, Mon, 8+ hearts, dating", True))
         self.assertEqual(outcome.receipt["detail"], "1 stop · place it on the map")
 
     def test_rewrites_the_routine_with_the_same_conditions_and_keeps_placed_tiles(self):
         first = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "ArchaeologyHouse"), weather="rainy"))
-        first.document["character"]["life"]["routines"][0]["stops"][0].update(x=5, y=6, facing="up")
+        # Simulate creator moving the stop tile manually in Daily routine v2
+        rain_dict = next(r for r in first.document["character"]["routine"]["rules"] if r["trigger_kind"] == "rain")
+        rain_dict["stops"][0].update(x=5, y=6, facing="up")
         winter = run_tool("plan_conditional_routine", first.document, routine(stop("900", "Beach"), season="winter"))
         second = run_tool("plan_conditional_routine", winter.document,
                           routine(stop("1000", "Town"), stop("1300", "ArchaeologyHouse", "shelters from the rain"), weather="rainy"))
-        before, after = winter.document["character"]["life"]["routines"], second.document["character"]["life"]["routines"]
-        self.assertEqual([(row["id"], row["name"]) for row in after], [(before[0]["id"], "Routine · rainy"), (before[1]["id"], "Routine · winter")])
-        self.assertEqual([(s["time"], s["location"], s["x"], s["y"], s["facing"]) for s in after[0]["stops"]],
-                         [("1000", "Town", 32, 62, "down"), ("1300", "ArchaeologyHouse", 5, 6, "up")])
+        before_rain = parse_routine(winter.document["character"]["routine"]).rule_by_key("rain")
+        after_pack = parse_routine(second.document["character"]["routine"])
+        after_rain = after_pack.rule_by_key("rain")
+        self.assertEqual(after_rain.id, before_rain.id)
+        self.assertIsNotNone(after_pack.rule_by_key("winter"))
+        self.assertEqual([(s.time, s.location, s.x, s.y, s.facing) for s in after_rain.stops],
+                         [(1000, "Town", 32, 62, "down"), (1300, "ArchaeologyHouse", 5, 6, "up")])
         self.assertEqual(second.receipt["detail"], "2 stops · place them on the map")
         self.assertIn("same conditions", second.message)
         self.assertNotIn("same conditions", winter.message)
@@ -367,31 +393,31 @@ class ConditionalRoutineTests(unittest.TestCase):
     def test_a_married_routine_returns_to_the_farmhouse(self):
         outcome = run_tool("plan_conditional_routine", new_project(),
                            routine(stop("900", "Town", "market"), stop("1700", "Saloon", "a drink with friends"), relationship="married"))
-        row = outcome.document["character"]["life"]["routines"][0]
-        self.assertEqual((row["name"], row["enabled"]), ("Routine · married", True))
-        self.assertEqual([(s["time"], s["location"], s["x"], s["y"], s["facing"], s["activity"]) for s in row["stops"]],
-                         [("900", "Town", 32, 62, "down", "market"), ("1700", "Saloon", 16, 18, "down", "a drink with friends"),
-                          ("2200", "bed", 0, 0, "down", "Return to the spouse's home")])
+        row = self._conditional_rules(outcome.document)[0]
+        self.assertTrue(row.married)
+        self.assertTrue(row.enabled)
+        self.assertEqual([(s.time, s.location, s.x, s.y, s.facing, s.note) for s in row.stops],
+                         [(900, "Town", 32, 62, "down", "market"), (1700, "Saloon", 16, 18, "down", "a drink with friends"),
+                          (2200, "bed", 0, 0, "down", "Return to the spouse's home")])
         self.assertEqual(outcome.receipt["detail"], "3 stops · place them on the map")
         self.assertIn("10:00 PM", outcome.message)
-        self.assertEqual([issue["message"] for issue in life_issues(outcome.document["character"]) if "finish at home" in issue["message"]], [])
 
     def test_a_late_married_routine_returns_an_hour_after_its_last_stop(self):
         outcome = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "Town"), stop("2400", "Saloon"), relationship="married"))
-        self.assertEqual([(s["time"], s["location"]) for s in outcome.document["character"]["life"]["routines"][0]["stops"][-2:]],
-                         [("2400", "Saloon"), ("2500", "bed")])
+        row = self._conditional_rules(outcome.document)[0]
+        self.assertEqual([(s.time, s.location) for s in row.stops[-2:]], [(2400, "Saloon"), (2500, "bed")])
 
     def test_a_married_routine_already_at_two_am_cannot_return_home(self):
         outcome = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "Town"), stop("2600", "Saloon"), relationship="married"))
-        row = outcome.document["character"]["life"]["routines"][0]
-        self.assertEqual([s["location"] for s in row["stops"]], ["Town", "Saloon"])
-        self.assertTrue(row["enabled"])
+        row = self._conditional_rules(outcome.document)[0]
+        self.assertEqual([s.location for s in row.stops], ["Town", "Saloon"])
+        self.assertTrue(row.enabled)
         self.assertIn("2:00 AM", outcome.message)
         self.assertIn("finish at home", outcome.message)
 
     def test_an_unmarried_routine_does_not_go_to_the_farmhouse(self):
         outcome = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "Town"), relationship="dating"))
-        self.assertEqual([s["location"] for s in outcome.document["character"]["life"]["routines"][0]["stops"]], ["Town"])
+        self.assertEqual([s.location for s in self._conditional_rules(outcome.document)[0].stops], ["Town"])
 
     def test_a_married_routine_needs_romance(self):
         document = new_project()
@@ -404,8 +430,8 @@ class ConditionalRoutineTests(unittest.TestCase):
         document = new_project(story_starter="friendship")
         event = document["character"]["events"][0]
         outcome = run_tool("plan_conditional_routine", document, routine(stop("900", "Beach"), stop("1400", "Town"), after_event_hearts=2))
-        row = outcome.document["character"]["life"]["routines"][0]
-        self.assertEqual((row["enabled"], row["conditions"]["after_event_id"], row["name"]),
+        row = self._conditional_rules(outcome.document)[0]
+        self.assertEqual((row.enabled, row.cp_conditions["after_event_id"], row.name),
                          (False, event["id"], "Routine · after A shared interest (2 hearts)"))
         self.assertEqual(outcome.receipt["detail"], "2 stops · place them on the map · draft until its event is ready")
         self.assertIn("marks the 2-heart event ready", outcome.message)
@@ -414,26 +440,37 @@ class ConditionalRoutineTests(unittest.TestCase):
         document = new_project(story_starter="friendship")
         document["character"]["events"][0]["story"]["stage"] = "ready"
         outcome = run_tool("plan_conditional_routine", document, routine(stop("900", "Beach"), after_event_hearts=2))
-        self.assertTrue(outcome.document["character"]["life"]["routines"][0]["enabled"])
+        self.assertTrue(self._conditional_rules(outcome.document)[0].enabled)
         self.assertEqual(outcome.receipt["detail"], "1 stop · place it on the map")
         self.assertNotIn("draft", outcome.message)
 
     def test_the_routine_shows_up_in_the_summary(self):
         outcome = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "Town"), stop("1200", "Saloon"), weather="rainy"))
-        self.assertIn("  routine · Routine · rainy · in mod · rainy · 2 stops", summarize(outcome.document))
+        text = summarize(outcome.document)
+        self.assertIn("Daily routine v2", text)
+        self.assertIn("[rain] Rainy day · 2 stops", text)
 
     def test_the_routine_compiles_for_export(self):
-        from meetcute_core.life import compile_life
         rainy = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "ArchaeologyHouse"), stop("1700", "Saloon"), weather="rainy"))
-        patch = compile_life(rainy.document["character"])["patches"][-1]
-        self.assertTrue(patch["Target"].startswith("Characters/schedules/"))
-        self.assertEqual(patch["When"], {"Weather |locationContext=Default": "Rain, Storm, GreenRain"})
-        self.assertEqual(patch["Entries"]["rain"], "900 ArchaeologyHouse 14 11 2/1700 Saloon 16 18 2")
+        compiled_rain = compile_routine_pack(
+            rainy.document["character"],
+            parse_routine(rainy.document["character"]["routine"]),
+            npc_id="NewCharacter",
+            mod_id="Test.Mod",
+        )
+        self.assertEqual(compiled_rain.schedule_entries["rain"], "900 ArchaeologyHouse 14 11 2/1700 Saloon 16 18 2")
+
         married = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "Town"), relationship="married"))
-        patch = compile_life(married.document["character"])["patches"][-1]
+        compiled_married = compile_routine_pack(
+            married.document["character"],
+            parse_routine(married.document["character"]["routine"]),
+            npc_id="NewCharacter",
+            mod_id="Test.Mod",
+        )
+        patch = compiled_married.patches[-1]
         self.assertEqual(patch["Entries"]["marriage_spring_1"], "900 Town 32 62 2/2200 bed")
 
-    def test_can_remove_life_rules(self):
+    def test_can_remove_life_and_v2_routine_rules(self):
         married = run_tool("write_married_life", new_project(), {"lines": married_lines(("morning", "Hi."), ("evening", "Night."))})
         removed_married = run_tool("write_married_life", married.document,
                                    {"lines": [{"moment": "morning", "text": None, "when": None, "remove": True}]})
@@ -450,9 +487,9 @@ class ConditionalRoutineTests(unittest.TestCase):
         rainy = run_tool("plan_conditional_routine", new_project(), routine(stop("900", "Saloon"), weather="rainy"))
         removed_routine = run_tool("plan_conditional_routine", rainy.document,
                                    {"when": {**NULL_WHEN, "weather": "rainy"}, "stops": [], "remove": True})
-        self.assertEqual(removed_routine.document["character"]["life"]["routines"], [])
+        self.assertIsNone(parse_routine(removed_routine.document["character"]["routine"]).rule_by_key("rain"))
         self.assertIn("Removed", removed_routine.receipt["detail"])
-        self.assertEqual(removed_routine.receipt["life_kind"], "routines")
+        self.assertEqual(removed_routine.receipt["anchor"], "routine:daily")
 
 
 if __name__ == "__main__":

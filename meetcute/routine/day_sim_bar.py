@@ -341,8 +341,11 @@ class CascadeExplainerDialog(QDialog):
         return wrapper
 
 
+_COMPACT_BREAKPOINT = 740
+
+
 class DaySimBar(QFrame):
-    """Single-row (38px) live Day Simulator bar with Play Day, time scrubber, clickable winner pill & 'Why?'."""
+    """Responsive live Day Simulator bar (1-row >= 740px, 2-row < 740px) with Play Day, time scrubber, winner pill & 'Why?'."""
 
     queryChanged = Signal(object)       # DayQuery
     timeScrubbed = Signal(int)          # Stardew int clock (600..2600)
@@ -358,6 +361,7 @@ class DaySimBar(QFrame):
         self._loading = False
         self._last_result: DaySimulationResult | None = None
         self._winner_target: tuple[str, str] = ("", "")
+        self._compact_two_row: bool | None = None
 
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(260)
@@ -377,55 +381,63 @@ class DaySimBar(QFrame):
             f"QFrame#daySimBar QComboBox:focus, QFrame#daySimBar QSpinBox:focus {{ border: 1.5px solid {COLORS['cedar_dark']}; }}"
             "QFrame#daySimBar QToolButton#painterToggle { min-height: 22px; max-height: 28px; padding: 2px 7px; }"
         )
-        row = QHBoxLayout(self)
-        row.setContentsMargins(6, 3, 6, 3)
-        row.setSpacing(5)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 3, 6, 3)
+        root.setSpacing(4)
 
-        self.season_combo = QComboBox()
+        self._row1_layout = QHBoxLayout()
+        self._row1_layout.setContentsMargins(0, 0, 0, 0)
+        self._row1_layout.setSpacing(5)
+        root.addLayout(self._row1_layout)
+
+        self._row2_host = QWidget(self)
+        self._row2_layout = QHBoxLayout(self._row2_host)
+        self._row2_layout.setContentsMargins(0, 0, 0, 0)
+        self._row2_layout.setSpacing(5)
+        self._row2_host.hide()
+        root.addWidget(self._row2_host)
+
+        self.season_combo = QComboBox(self)
         self.season_combo.setAccessibleName("Simulated season")
         for s in SEASONS:
             self.season_combo.addItem(s.title(), s)
-        self.season_combo.setFixedWidth(90)
+        self.season_combo.setFixedWidth(88)
         install_wheel_guard(self.season_combo)
         self.season_combo.currentIndexChanged.connect(self._emit_query)
-        row.addWidget(self.season_combo)
 
-        self.day_spin = QSpinBox()
+        self.day_spin = QSpinBox(self)
         self.day_spin.setRange(1, 28)
         self.day_spin.setValue(1)
         self.day_spin.setPrefix("Day ")
-        self.day_spin.setFixedWidth(82)
+        self.day_spin.setFixedWidth(80)
         self.day_spin.setToolTip("Day of month (1–28)")
         self.day_spin.setAccessibleName("Simulated day of month")
         install_wheel_guard(self.day_spin)
         self.day_spin.valueChanged.connect(self._on_day_changed)
-        row.addWidget(self.day_spin)
 
         self.weekday_label = label("Mon", "muted")
+        self.weekday_label.setParent(self)
         self.weekday_label.setFixedWidth(28)
         self.weekday_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(self.weekday_label)
 
-        self.year_btn = QToolButton()
+        self.year_btn = QToolButton(self)
         self.year_btn.setObjectName("painterToggle")
         self.year_btn.setCheckable(True)
         self.year_btn.setText("Y1")
-        self.year_btn.setFixedWidth(42)
+        self.year_btn.setFixedWidth(40)
         self.year_btn.setToolTip("Toggle Odd Year (Year 1) vs Even Year (Year 2) festival maps and Green Rain")
         self.year_btn.setAccessibleName("Toggle simulated Year 1 or Year 2")
         self.year_btn.toggled.connect(self._on_year_toggled)
-        row.addWidget(self.year_btn)
 
-        self.weather_combo = QComboBox()
+        self.weather_combo = QComboBox(self)
         self.weather_combo.setAccessibleName("Simulated weather")
         for caption, key in _WEATHER_OPTIONS:
             self.weather_combo.addItem(caption, key)
-        self.weather_combo.setFixedWidth(94)
+        self.weather_combo.setFixedWidth(100)
         install_wheel_guard(self.weather_combo)
         self.weather_combo.currentIndexChanged.connect(self._emit_query)
-        row.addWidget(self.weather_combo)
 
-        self.married_btn = QToolButton()
+        self.married_btn = QToolButton(self)
         self.married_btn.setObjectName("painterToggle")
         self.married_btn.setCheckable(True)
         self.married_btn.setText("Single")
@@ -433,21 +445,19 @@ class DaySimBar(QFrame):
         self.married_btn.setToolTip("Toggle unmarried vs married schedule branch")
         self.married_btn.setAccessibleName("Toggle simulated married state")
         self.married_btn.toggled.connect(self._on_married_toggled)
-        row.addWidget(self.married_btn)
 
-        self.hearts_spin = QSpinBox()
+        self.hearts_spin = QSpinBox(self)
         self.hearts_spin.setRange(0, 14)
         self.hearts_spin.setValue(0)
         self.hearts_spin.setSuffix(" ♥")
-        self.hearts_spin.setFixedWidth(76)
+        self.hearts_spin.setFixedWidth(74)
         self.hearts_spin.setToolTip("Simulated friendship hearts (0–14)")
         self.hearts_spin.setAccessibleName("Simulated friendship hearts")
         install_wheel_guard(self.hearts_spin)
         self.hearts_spin.valueChanged.connect(self._emit_query)
-        row.addWidget(self.hearts_spin)
 
         # Play Day toggle + Time scrubber (6:00 AM .. 2:00 AM)
-        self.play_day_btn = QToolButton()
+        self.play_day_btn = QToolButton(self)
         self.play_day_btn.setObjectName("painterToggle")
         self.play_day_btn.setCheckable(True)
         self.play_day_btn.setText("▶")
@@ -455,49 +465,95 @@ class DaySimBar(QFrame):
         self.play_day_btn.setToolTip("Play through the simulated day from 6:00 AM to 2:00 AM")
         self.play_day_btn.setAccessibleName("Play or pause simulated day clock")
         self.play_day_btn.toggled.connect(self._on_play_day_toggled)
-        row.addWidget(self.play_day_btn)
 
-        self.time_slider = QSlider(Qt.Orientation.Horizontal)
+        self.time_slider = QSlider(Qt.Orientation.Horizontal, self)
         self.time_slider.setRange(0, 120)
         self.time_slider.setValue(_clock_int_to_slider_index(900))
-        self.time_slider.setMinimumWidth(44)
+        self.time_slider.setMinimumWidth(48)
         self.time_slider.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.time_slider.setToolTip("Scrub time of day (6:00 AM to 2:00 AM)")
         self.time_slider.setAccessibleName("Simulated time of day scrubber")
         self.time_slider.valueChanged.connect(self._on_slider_changed)
-        row.addWidget(self.time_slider, 1)
 
         self.clock_readout = label(_short_clock_label(900), "fieldLabel")
-        self.clock_readout.setFixedWidth(56)
+        self.clock_readout.setParent(self)
+        self.clock_readout.setFixedWidth(60)
         self.clock_readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        row.addWidget(self.clock_readout)
 
-        self.winner_pill = QToolButton()
+        self.winner_pill = QToolButton(self)
         self.winner_pill.setText("No rule")
         self.winner_pill.setObjectName("painterToggle")
         self.winner_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.winner_pill.setMaximumWidth(180)
         self.winner_pill.setAccessibleName("Winning schedule rule for simulated day")
         self.winner_pill.clicked.connect(self._on_winner_clicked)
-        row.addWidget(self.winner_pill)
 
-        self.why_btn = QToolButton()
+        self.why_btn = QToolButton(self)
         self.why_btn.setObjectName("painterToggle")
         self.why_btn.setText("Why?")
         self.why_btn.setToolTip("See why this schedule won today")
         self.why_btn.setAccessibleName("Open why this rule won cascade explainer")
         self.why_btn.clicked.connect(self.whyRequested.emit)
-        row.addWidget(self.why_btn)
+
+        self._row1_widgets: tuple[QWidget, ...] = (
+            self.season_combo,
+            self.day_spin,
+            self.weekday_label,
+            self.year_btn,
+            self.weather_combo,
+            self.married_btn,
+            self.hearts_spin,
+        )
+        self._row2_widgets: tuple[tuple[QWidget, int], ...] = (
+            (self.play_day_btn, 0),
+            (self.time_slider, 1),
+            (self.clock_readout, 0),
+            (self.winner_pill, 0),
+            (self.why_btn, 0),
+        )
+        self._apply_responsive_mode(max(self.width(), _COMPACT_BREAKPOINT))
+
+    def _apply_responsive_mode(self, width: int) -> None:
+        compact = width < _COMPACT_BREAKPOINT
+        if compact != self._compact_two_row:
+            while self._row1_layout.count():
+                self._row1_layout.takeAt(0)
+            while self._row2_layout.count():
+                self._row2_layout.takeAt(0)
+
+            for widget in self._row1_widgets:
+                self._row1_layout.addWidget(widget)
+
+            if compact:
+                self._row1_layout.addStretch(1)
+                for widget, stretch in self._row2_widgets:
+                    self._row2_layout.addWidget(widget, stretch)
+                self._row2_host.setVisible(True)
+                self.setFixedHeight(70)
+            else:
+                for widget, stretch in self._row2_widgets:
+                    self._row1_layout.addWidget(widget, stretch)
+                self._row2_host.setVisible(False)
+                self.setFixedHeight(38)
+
+            self._compact_two_row = compact
+            self.updateGeometry()
+
+        if self._compact_two_row:
+            self.weekday_label.setVisible(width >= 530)
+            self.winner_pill.setVisible(width >= 420)
+            self.winner_pill.setMaximumWidth(150 if width < 620 else 180)
+        else:
+            self.weekday_label.setVisible(width >= 960)
+            self.winner_pill.setVisible(width >= 850)
+            self.winner_pill.setMaximumWidth(120 if width < 1000 else 180)
 
     def minimumSizeHint(self) -> QSize:
-        return QSize(420, 38)
+        return QSize(420, 70 if self._compact_two_row else 38)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        w = self.width()
-        self.weekday_label.setVisible(w >= 900)
-        self.winner_pill.setVisible(w >= 780)
-        self.winner_pill.setMaximumWidth(120 if w < 980 else 180)
+        self._apply_responsive_mode(self.width())
 
     def stop_playback(self) -> None:
         self._play_timer.stop()

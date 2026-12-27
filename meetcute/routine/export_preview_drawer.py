@@ -6,7 +6,6 @@ import json
 from typing import Any
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -25,6 +24,7 @@ from meetcute_core.routine import RoutinePack
 from meetcute_core.routine_compiler import CompiledRoutine, compile_routine_pack
 from meetcute_core.routine_sim import validate_routine_pack
 from meetcute_core.story import exported_mod_id, exported_npc_id
+from ..theme import fixed_font
 from ..widgets import button, label
 
 
@@ -100,7 +100,7 @@ class ExportPreviewDrawer(QDialog):
         self.tabs.setAccessibleName("Compiled routine export tabs")
         root.addWidget(self.tabs, 1)
 
-        mono = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        mono = fixed_font()
         mono.setPointSize(max(10, mono.pointSize()))
 
         self.schedule_view = QPlainTextEdit()

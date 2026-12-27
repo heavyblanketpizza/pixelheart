@@ -10,14 +10,14 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import NamedTuple
+from typing import Any, NamedTuple
 import zipfile
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem,
-    QPlainTextEdit, QScrollArea, QSplitter, QFileDialog, QStyle, QStyledItemDelegate,
+    QAbstractItemView, QApplication, QFrame, QSizePolicy, QToolButton, QWidget, QVBoxLayout, QHBoxLayout,
+    QListWidget, QListWidgetItem, QPlainTextEdit, QScrollArea, QSplitter, QFileDialog, QStyle, QStyledItemDelegate,
 )
 from shiboken6 import isValid
 
@@ -27,9 +27,16 @@ from meetcute_core.installation import _compare_semver, _parse_semver, dependenc
 from meetcute_core.interior_runtime import INTERIORS_MIN_VERSION, INTERIORS_MOD_ID
 from meetcute_core.playtesting import (
     playtest_cases, record_playtest, record_install, content_fingerprint,
-    export_is_current,
+    export_is_current, locate_smapi_latest_log,
+)
+from meetcute_core.smapi_log_parser import (
+    ParsedSmapiLog,
+    SmapiDiagnostic,
+    analyze_latest_smapi_log,
+    parse_smapi_log_for_mod,
 )
 from meetcute_core.story import StoryValidationError, exported_mod_id, exported_npc_id, story_repeat_events
+from .dialogue_composer import WrapFlowLayout
 from .game_connection import (
     CONTENT_PATCHER_MIN_VERSION, content_patcher_status, game_connection,
     interiors_runtime_status, open_find_game,
@@ -496,7 +503,165 @@ class PlaytestCheckDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+_SMAPI_CATEGORY_TITLES: dict[str, str] = {
+    "event": "Heart events",
+    "schedule": "Daily routine",
+    "festival": "Festivals",
+    "dialogue": "Conversations",
+    "movie": "Movies",
+    "gifts": "Gifts",
+    "item": "Signature items",
+    "mail": "Mailbox",
+    "quest": "Quests",
+    "social": "Social circle",
+    "artwork": "Portraits & sprites",
+    "home": "Home",
+    "json": "Pack JSON",
+    "content_patcher": "Content Patcher",
+    "asset": "Mod assets",
+    "smapi": "SMAPI",
+}
+
+
+def _smapi_category_caption(diagnostic: SmapiDiagnostic) -> str:
+    base = _SMAPI_CATEGORY_TITLES.get(diagnostic.category, "SMAPI")
+    patch = (diagnostic.patch_name or "").strip()
+    if patch:
+        if len(patch) > 48:
+            patch = patch[:47].rstrip() + "\u2026"
+        return f"{base} · {patch}"
+    target = (diagnostic.target_asset or "").strip()
+    if target and target.casefold() != base.casefold():
+        return f"{base} · {target}"
+    return base
+
+
+def _format_log_age(path: Path | None) -> str:
+    if path is None:
+        return ""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return path.name
+    now = datetime.now(timezone.utc).timestamp()
+    delta = max(0, int(now - mtime))
+    if delta < 60:
+        age = "just now"
+    elif delta < 3600:
+        mins = delta // 60
+        age = f"{mins} min ago"
+    elif delta < 86400:
+        hrs = delta // 3600
+        age = f"{hrs} hr ago"
+    else:
+        age = datetime.fromtimestamp(mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+    return f"{path.name} · {age}"
+
+
+class SmapiDiagnosticCard(QFrame):
+    """Warm diagnostic card for one parsed SMAPI error or warning with optional studio jump."""
+
+    def __init__(self, diagnostic: SmapiDiagnostic, on_jump, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.diagnostic = diagnostic
+        self._on_jump = on_jump
+        self.setObjectName("smapiDiagnosticCard")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.setMinimumWidth(0)
+
+        severity = diagnostic.severity
+        if severity == "error":
+            accent = COLORS["danger"]
+            border = COLORS["danger_rule"]
+            bg = COLORS["paper"]
+            sev_label, tone = "Error", "error"
+        elif severity == "warning":
+            accent = COLORS["gold"]
+            border = COLORS["warning_rule"]
+            bg = COLORS["paper"]
+            sev_label, tone = "Warning", "warning"
+        else:
+            accent = COLORS["cedar_button"]
+            border = COLORS["rule"]
+            bg = COLORS["paper"]
+            sev_label, tone = "Note", "info"
+
+        self.setStyleSheet(
+            f"QFrame#smapiDiagnosticCard {{ border-image: none; background: {bg}; "
+            f"border: 1px solid {border}; border-left: 4px solid {accent}; border-radius: 5px; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(6)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
+
+        self.severity_badge = label(sev_label, "badge")
+        _set_tone(self.severity_badge, tone)
+        header.addWidget(self.severity_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.location_label = label(_smapi_category_caption(diagnostic), "muted", True)
+        self.location_label.setMinimumWidth(0)
+        header.addWidget(self.location_label, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self.fix_button = None
+        anchor = (diagnostic.studio_anchor or "").strip()
+        if anchor:
+            self.fix_button = button("Fix in studio →", lambda _=False, uri=anchor: self._on_jump(uri))
+            self.fix_button.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+            self.fix_button.setAccessibleName(f"Fix in studio for {diagnostic.summary}")
+            self.fix_button.setToolTip(f"Open {anchor} directly in MEETC#TE")
+            header.addWidget(self.fix_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(header)
+
+        self.summary_label = label(diagnostic.summary or "SMAPI diagnostic", "fieldLabel", True)
+        self.summary_label.setMinimumWidth(0)
+        root.addWidget(self.summary_label)
+
+        self.explanation_label = label(diagnostic.explanation or "", "muted", True)
+        self.explanation_label.setMinimumWidth(0)
+        self.explanation_label.setVisible(bool((diagnostic.explanation or "").strip()))
+        root.addWidget(self.explanation_label)
+
+        self.raw_toggle_button = QToolButton()
+        self.raw_toggle_button.setText("▸ Show raw log line")
+        self.raw_toggle_button.setCheckable(True)
+        self.raw_toggle_button.setChecked(False)
+        self.raw_toggle_button.setAccessibleName("Toggle raw SMAPI log line")
+        self.raw_toggle_button.setStyleSheet(
+            f"QToolButton {{ border-image: none; background: transparent; border: none; "
+            f"padding: 2px 0px; color: {COLORS['muted']}; font-size: 11px; font-weight: 600; text-align: left; }}"
+            f"QToolButton:hover {{ color: {COLORS['text']}; }}"
+        )
+        self.raw_toggle_button.toggled.connect(self._toggle_raw)
+        root.addWidget(self.raw_toggle_button, 0, Qt.AlignmentFlag.AlignLeft)
+
+        self.raw_line_view = QPlainTextEdit()
+        self.raw_line_view.setMinimumWidth(0)
+        self.raw_line_view.setReadOnly(True)
+        self.raw_line_view.setPlainText(diagnostic.raw_line or "")
+        mono = _monospace_family()
+        if mono:
+            self.raw_line_view.setFont(QFont(mono, 11))
+            escaped = mono.replace('"', '\\"')
+            self.raw_line_view.setStyleSheet(f'QPlainTextEdit {{ font-family: "{escaped}"; font-size: 11px; }}')
+        self.raw_line_view.setMinimumHeight(46)
+        self.raw_line_view.setMaximumHeight(84)
+        self.raw_line_view.setVisible(False)
+        root.addWidget(self.raw_line_view)
+
+    def _toggle_raw(self, expanded: bool) -> None:
+        self.raw_line_view.setVisible(expanded)
+        self.raw_toggle_button.setText("▾ Hide raw log line" if expanded else "▸ Show raw log line")
+
+
 class PlaytestPage(QWidget):
+    jumpToAnchorRequested = Signal(str)
+    contextChanged = Signal()
+
     def __init__(self, window):
         super().__init__()
         self.window = window
@@ -504,6 +669,15 @@ class PlaytestPage(QWidget):
         self.current_test = ""
         self.cases = []
         self._pending_note = None
+        self._last_smapi_result: ParsedSmapiLog | None = None
+        self._smapi_cards: list[SmapiDiagnosticCard] = []
+        self._export_error_count = 0
+        self._export_warning_count = 0
+        self._last_context_snapshot: dict[str, Any] | None = None
+        self._auto_scanned_fingerprint = ""
+        self._custom_log_override = False
+        self._last_scanned_mtime: float | None = None
+        self._stacked_checklist: bool | None = None
         self._notes_timer = QTimer(self)
         self._notes_timer.setSingleShot(True)
         self._notes_timer.setInterval(_NOTES_DEBOUNCE_MS)
@@ -514,14 +688,19 @@ class PlaytestPage(QWidget):
         layout.setSpacing(16)
 
         setup, content = card("Set up the game once", "These tools let Stardew Valley load your character.")
-        content.addWidget(label(
+        setup.setMinimumWidth(0)
+        setup_steps = label(
             "1. Install SMAPI for your operating system.\n"
             f"2. Extract Content Patcher {CONTENT_PATCHER_MIN_VERSION}+ into your Mods folder.\n"
             "3. Install any extra mods your pack needs (such as MEETC#TE Interiors for designed rooms or Event Repeater for daily scenes).\n"
             "4. Launch Stardew Valley through SMAPI using a test save.",
             "muted", True,
-        ))
-        links = QHBoxLayout()
+        )
+        setup_steps.setMinimumWidth(0)
+        content.addWidget(setup_steps)
+        links_host = QWidget(setup)
+        links_host.setMinimumWidth(0)
+        links = WrapFlowLayout(links_host, h_spacing=8, v_spacing=6)
         self.find_game_button = button("Find Stardew Valley…", lambda: open_find_game(self.window))
         links.addWidget(self.find_game_button)
         for title, url in (
@@ -530,8 +709,7 @@ class PlaytestPage(QWidget):
             ("Modding guide", "https://stardewvalleywiki.com/Modding:Player_Guide/Getting_Started"),
         ):
             links.addWidget(button(title, lambda checked=False, address=url: QDesktopServices.openUrl(QUrl(address)), "quiet"))
-        links.addStretch()
-        content.addLayout(links)
+        content.addWidget(links_host)
         self.setup_panel = setup
         self.setup_panel.hide()
         self.setup_toggle = button("▸ Game setup && required tools", lambda: None, "quiet")
@@ -540,20 +718,26 @@ class PlaytestPage(QWidget):
         self.setup_toggle.toggled.connect(self.toggle_setup)
 
         export, content = card("Put this version in your game", "Export and install into your Mods folder, then launch Stardew Valley through SMAPI.")
+        export.setMinimumWidth(0)
         self.export_status = label("No version exported yet.", "muted", True)
+        self.export_status.setMinimumWidth(0)
         content.addWidget(self.export_status)
         self.duplicate_warning = label("", "notice", True)
+        self.duplicate_warning.setMinimumWidth(0)
         _set_tone(self.duplicate_warning, "warning")
         self.duplicate_warning.hide()
         content.addWidget(self.duplicate_warning)
         self.dependency_status = label("", "notice", True)
+        self.dependency_status.setMinimumWidth(0)
         self.dependency_status.hide()
         content.addWidget(self.dependency_status)
         self.get_scale_up = button("Get Scale Up Unofficial for HD portraits…",
                                    lambda: QDesktopServices.openUrl(QUrl(SCALE_UP_URL)), "quiet")
         self.get_scale_up.hide()
         content.addWidget(self.get_scale_up, 0, Qt.AlignmentFlag.AlignLeft)
-        actions = QHBoxLayout()
+        self._actions_host = QWidget(export)
+        self._actions_host.setMinimumWidth(0)
+        actions = WrapFlowLayout(self._actions_host, h_spacing=8, v_spacing=6)
         self.export_install_button = button("Export && install to Stardew", self.export_and_install, "primary")
         self.export_install_button.hide()
         actions.addWidget(self.export_install_button)
@@ -563,22 +747,25 @@ class PlaytestPage(QWidget):
         actions.addWidget(self.install_button)
         self.open_mods_button = button("Open Mods folder", self.open_mods, "quiet")
         actions.addWidget(self.open_mods_button)
-        actions.addStretch()
-        content.addLayout(actions)
+        content.addWidget(self._actions_host)
         self.install_hint = label("Only a previous copy of this character's pack is replaced; other mods stay untouched.", "hint", True)
+        self.install_hint.setMinimumWidth(0)
         content.addWidget(self.install_hint)
         layout.addWidget(export)
         layout.addWidget(self.setup_toggle, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.setup_panel)
 
         tests, content = card("Try the story as a player", "Work through each check in a test save and record what you find.")
+        tests.setMinimumWidth(0)
         summary_row = QHBoxLayout()
         self.progress_summary = label("0 of 0 checks passed", "badge")
         summary_row.addWidget(self.progress_summary)
         summary_row.addStretch()
         content.addLayout(summary_row)
 
-        split = QSplitter()
+        split = QSplitter(tests)
+        split.setMinimumWidth(0)
+        self._tests_splitter = split
         self.tests = QListWidget()
         self.tests.setWordWrap(False)
         self.tests.setResizeMode(QListWidget.ResizeMode.Adjust)
@@ -591,52 +778,111 @@ class PlaytestPage(QWidget):
             f"QListWidget::item {{ border: none; padding: 0; background: transparent; }}"
         )
         self.tests.setAccessibleName("In-game playtest cases")
-        self.tests.setMinimumWidth(240)
-        self.tests.setMinimumHeight(210)
+        self.tests.setMinimumWidth(180)
+        self.tests.setMinimumHeight(200)
         split.addWidget(self.tests)
-        detail = QWidget()
+        detail = QWidget(split)
+        detail.setMinimumWidth(0)
         detail_layout = QVBoxLayout(detail)
         detail_layout.setContentsMargins(12, 4, 4, 4)
         detail_layout.setSpacing(10)
+        self._detail_layout = detail_layout
         self.test_title = label("Select a playtest check", "sectionTitle", True)
+        self.test_title.setMinimumWidth(0)
         self.test_title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.test_state_badge = label("", "badge")
         self.test_state_badge.hide()
         detail_layout.addWidget(self.test_title)
         detail_layout.addWidget(self.test_state_badge, 0, Qt.AlignmentFlag.AlignLeft)
         self.test_instruction = label("", "muted", True)
+        self.test_instruction.setMinimumWidth(0)
         self.test_notes = prose("What happened? Record a blocked path, an awkward line, a missing expression, or a note to keep.", 90)
+        self.test_notes.setMinimumWidth(0)
         self.test_notes.setAccessibleName("Playtest observations")
         self.test_notes.installEventFilter(self)
         detail_layout.addWidget(self.test_instruction)
         detail_layout.addWidget(self.test_notes)
-        row = QHBoxLayout()
-        self.pass_button = button("Worked as intended", lambda: self.save_test("passed"), "primary")
+        detail_actions_host = QWidget(detail)
+        detail_actions_host.setMinimumWidth(0)
+        row = WrapFlowLayout(detail_actions_host, h_spacing=8, v_spacing=6)
+        self.pass_button = button("Worked as intended", lambda: self.save_test("passed"))
         self.fail_button = button("Needs a fix", lambda: self.save_test("failed"))
         row.addWidget(self.pass_button)
         row.addWidget(self.fail_button)
-        detail_layout.addLayout(row)
+        detail_layout.addWidget(detail_actions_host)
         self.fix_button = button("Open related editor →", self.fix_test, "quiet")
-        detail_layout.addWidget(self.fix_button)
+        detail_layout.addWidget(self.fix_button, 0, Qt.AlignmentFlag.AlignLeft)
         detail_layout.addStretch()
         split.addWidget(detail)
         split.setCollapsible(0, False)
         split.setCollapsible(1, False)
-        split.setSizes([345, 475])
+        split.setSizes([320, 460])
         content.addWidget(split)
         layout.addWidget(tests)
 
-        log, content = card("Check a SMAPI log", "Read your local SMAPI log to spot errors for this character.")
-        log_actions = QHBoxLayout()
-        log_actions.setSpacing(8)
-        log_actions.addWidget(button("Read a SMAPI log…", self.read_log))
+        log, content = card(
+            "Smart SMAPI Log Analyzer",
+            "Automatically reads SMAPI-latest.txt for this character's mod issues with one-click studio fixes.",
+        )
+        log.setMinimumWidth(0)
+        smapi_header = QHBoxLayout()
+        smapi_header.setSpacing(8)
+        self.smapi_status_badge = label("No SMAPI log yet", "badge")
+        _set_tone(self.smapi_status_badge, "info")
+        self.smapi_status_badge.setAccessibleName("SMAPI log status")
+        smapi_header.addWidget(self.smapi_status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.smapi_meta_label = label("Launch Stardew Valley through SMAPI once, or open a log file.", "muted", True)
+        self.smapi_meta_label.setMinimumWidth(0)
+        smapi_header.addWidget(self.smapi_meta_label, 1)
+        content.addLayout(smapi_header)
+
+        log_actions_host = QWidget(log)
+        log_actions_host.setMinimumWidth(0)
+        log_actions = WrapFlowLayout(log_actions_host, h_spacing=8, v_spacing=6)
+        self.check_smapi_log_button = button("Check latest SMAPI log", lambda: self.scan_latest_smapi_log())
+        self.check_smapi_log_button.setToolTip("Automatically scan your latest SMAPI-latest.txt for this character's issues.")
+        log_actions.addWidget(self.check_smapi_log_button)
+        self.open_log_file_button = button("Open log file…", self.read_log, "quiet")
+        self.open_log_file_button.setToolTip("Choose a local SMAPI log file manually.")
+        log_actions.addWidget(self.open_log_file_button)
         self.copy_log_button = button("Copy log summary", self.copy_log_summary, "quiet")
         self.copy_log_button.setEnabled(False)
         self.copy_log_button.setToolTip("Copy the filtered SMAPI log summary to your clipboard.")
         log_actions.addWidget(self.copy_log_button)
-        log_actions.addStretch()
-        content.addLayout(log_actions)
+        content.addWidget(log_actions_host)
+
+        self.smapi_empty_notice = label(
+            "No SMAPI log checked yet. Launch Stardew through SMAPI, then click Check latest SMAPI log.",
+            "notice",
+            True,
+        )
+        self.smapi_empty_notice.setMinimumWidth(0)
+        _set_tone(self.smapi_empty_notice, "info")
+        content.addWidget(self.smapi_empty_notice)
+
+        self.smapi_cards_host = QWidget(log)
+        self.smapi_cards_host.setMinimumWidth(0)
+        self.smapi_cards_layout = QVBoxLayout(self.smapi_cards_host)
+        self.smapi_cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.smapi_cards_layout.setSpacing(8)
+        self.smapi_cards_host.setVisible(False)
+        content.addWidget(self.smapi_cards_host)
+
+        self.raw_log_toggle = QToolButton()
+        self.raw_log_toggle.setText("▸ Filtered log lines")
+        self.raw_log_toggle.setCheckable(True)
+        self.raw_log_toggle.setChecked(False)
+        self.raw_log_toggle.setAccessibleName("Toggle filtered SMAPI log lines")
+        self.raw_log_toggle.setStyleSheet(
+            f"QToolButton {{ border-image: none; background: transparent; border: none; "
+            f"padding: 2px 0px; color: {COLORS['muted']}; font-size: 12px; font-weight: 600; text-align: left; }}"
+            f"QToolButton:hover {{ color: {COLORS['text']}; }}"
+        )
+        self.raw_log_toggle.toggled.connect(self._toggle_raw_log_summary)
+        content.addWidget(self.raw_log_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+
         self.log_summary = QPlainTextEdit()
+        self.log_summary.setMinimumWidth(0)
         self.log_summary.setReadOnly(True)
         mono_family = _monospace_family()
         if mono_family:
@@ -646,11 +892,13 @@ class PlaytestPage(QWidget):
         self.log_summary.setPlaceholderText("Relevant log messages appear here. Logs stay on your computer.")
         self.log_summary.setMinimumHeight(110)
         self.log_summary.setMaximumHeight(180)
+        self.log_summary.setVisible(False)
         self.log_summary.textChanged.connect(self._sync_copy_log_button)
         content.addWidget(self.log_summary)
         layout.addWidget(log)
 
         self.release_status = label("", "notice", True)
+        self.release_status.setMinimumWidth(0)
         layout.addWidget(self.release_status)
         layout.addStretch()
 
@@ -667,6 +915,63 @@ class PlaytestPage(QWidget):
             self.flush_notes()
         return super().eventFilter(watched, event)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_responsive_layout(self.width())
+
+    def _update_responsive_layout(self, width: int) -> None:
+        stacked = width < 640
+        if stacked == self._stacked_checklist:
+            return
+        self._stacked_checklist = stacked
+        if stacked:
+            self._tests_splitter.setOrientation(Qt.Orientation.Vertical)
+            self.tests.setMinimumWidth(0)
+            self._detail_layout.setContentsMargins(0, 8, 0, 4)
+        else:
+            self._tests_splitter.setOrientation(Qt.Orientation.Horizontal)
+            self.tests.setMinimumWidth(180)
+            self._detail_layout.setContentsMargins(12, 4, 4, 4)
+            self._tests_splitter.setSizes([320, 460])
+        self._fit_tests_height()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_responsive_layout(self.width())
+        if isValid(self) and hasattr(self.window, "document"):
+            fp = self._current_doc_fingerprint()
+            if self._last_smapi_result is None or (fp and fp != self._auto_scanned_fingerprint):
+                self._auto_scanned_fingerprint = fp
+                self.scan_latest_smapi_log(emit_context=True)
+
+    def _current_doc_fingerprint(self) -> str:
+        doc = getattr(self.window, "document", None)
+        if not isinstance(doc, dict):
+            return ""
+        try:
+            return content_fingerprint(doc)
+        except Exception:
+            return ""
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.ActivationChange
+            and self.isVisible()
+            and self.isActiveWindow()
+            and not self._custom_log_override
+            and hasattr(self.window, "document")
+        ):
+            latest = locate_smapi_latest_log()
+            latest_mtime = None
+            if latest is not None:
+                try:
+                    latest_mtime = latest.stat().st_mtime
+                except OSError:
+                    latest_mtime = None
+            if self._last_smapi_result is None or latest_mtime != self._last_scanned_mtime:
+                self.scan_latest_smapi_log(emit_context=True)
+
     def hideEvent(self, event):
         self.flush_notes()
         super().hideEvent(event)
@@ -674,6 +979,63 @@ class PlaytestPage(QWidget):
     def toggle_setup(self, expanded):
         self.setup_panel.setVisible(expanded)
         self.setup_toggle.setText(("▾ " if expanded else "▸ ") + "Game setup && required tools")
+
+    def _toggle_raw_log_summary(self, expanded: bool) -> None:
+        self.log_summary.setVisible(expanded)
+        self.raw_log_toggle.setText("▾ Filtered log lines" if expanded else "▸ Filtered log lines")
+
+    @property
+    def smapi_error_count(self) -> int:
+        return int(self._last_smapi_result.error_count) if self._last_smapi_result is not None else 0
+
+    @property
+    def smapi_warning_count(self) -> int:
+        return int(self._last_smapi_result.warning_count) if self._last_smapi_result is not None else 0
+
+    def last_smapi_result(self) -> ParsedSmapiLog | None:
+        return self._last_smapi_result
+
+    def diagnostic_cards(self) -> list[SmapiDiagnosticCard]:
+        return list(self._smapi_cards)
+
+    def set_export_issue_counts(self, error_count: int, warning_count: int) -> None:
+        self._export_error_count = max(0, int(error_count))
+        self._export_warning_count = max(0, int(warning_count))
+        self._emit_context_if_changed()
+
+    def workspace_context_fragment(self) -> dict[str, Any]:
+        export_errors = self._export_error_count
+        export_warnings = self._export_warning_count
+        export_page = getattr(self.window, "export_page", None)
+        issues = getattr(export_page, "issues", None)
+        if isinstance(issues, (list, tuple)):
+            export_errors = sum(1 for item in issues if isinstance(item, dict) and item.get("level") == "error")
+            export_warnings = sum(1 for item in issues if isinstance(item, dict) and item.get("level") == "warning")
+        return {
+            "export_error_count": int(export_errors),
+            "export_warning_count": int(export_warnings),
+            "smapi_error_count": self.smapi_error_count,
+            "selected_playtest_id": self.current_test or "",
+        }
+
+    def _emit_context_if_changed(self, *, force: bool = False) -> None:
+        snap = self.workspace_context_fragment()
+        if force or snap != self._last_context_snapshot:
+            self._last_context_snapshot = dict(snap)
+            self.contextChanged.emit()
+
+    def refresh_from_external_edit(
+        self,
+        document: dict[str, Any],
+        *,
+        project_file: Path | str | None = None,
+        game_root: Path | str | None = None,
+        receipt: dict[str, Any] | None = None,
+    ) -> None:
+        _ = (project_file, game_root, receipt)
+        if isinstance(document, dict) and hasattr(self.window, "document"):
+            self.window.document = document
+        self.refresh_testing()
 
     def refresh(self):
         self.refresh_testing()
@@ -816,17 +1178,19 @@ class PlaytestPage(QWidget):
             )
         else:
             self.install_button.setToolTip(f"Install {Path(path).name} into a Stardew Valley Mods folder.")
+        self._actions_host.updateGeometry()
 
     def _fit_tests_height(self):
         count = self.tests.count()
         row_h = self.tests.sizeHintForRow(0) if count else 40
         if row_h <= 0:
             row_h = 40
-        visible_rows = max(5, min(count, 10))
+        max_rows = 5 if self._stacked_checklist else 10
+        visible_rows = max(4 if self._stacked_checklist else 5, min(count, max_rows))
         chrome = self.tests.frameWidth() * 2 + 8
         target = visible_rows * row_h + chrome
         self.tests.setMinimumHeight(target)
-        self.tests.setMaximumHeight(max(target, 10 * row_h + chrome))
+        self.tests.setMaximumHeight(max(target, max_rows * row_h + chrome))
 
     def _tools_need_setup(self, *, _fingerprint=None) -> bool:
         document = getattr(self.window, "document", None)
@@ -848,16 +1212,197 @@ class PlaytestPage(QWidget):
             parent = parent.parentWidget()
 
     def _sync_copy_log_button(self):
-        self.copy_log_button.setEnabled(bool(self.log_summary.toPlainText().strip()))
+        has_raw = bool(self.log_summary.toPlainText().strip())
+        has_diags = bool(self._last_smapi_result and self._last_smapi_result.diagnostics)
+        self.copy_log_button.setEnabled(has_raw or has_diags)
+
+    def _formatted_diagnostics_summary(self) -> str:
+        if self._last_smapi_result is None or not self._last_smapi_result.diagnostics:
+            return ""
+        lines = []
+        for diag in self._last_smapi_result.diagnostics:
+            tag = diag.severity.upper()
+            anchor = f" [{diag.studio_anchor}]" if diag.studio_anchor else ""
+            lines.append(f"[{tag}] {diag.summary}{anchor}")
+            if diag.explanation:
+                lines.append(f"  {diag.explanation}")
+        return "\n".join(lines)
 
     def copy_log_summary(self):
-        text = self.log_summary.toPlainText().strip()
+        text = self.log_summary.toPlainText().strip() or self._formatted_diagnostics_summary().strip()
         if not text:
             return
         clipboard = QApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(text)
             self.window.statusBar().showMessage("Copied SMAPI log summary to clipboard.", 5000)
+
+    def _clear_smapi_cards(self) -> None:
+        self._smapi_cards.clear()
+        while self.smapi_cards_layout.count():
+            item = self.smapi_cards_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _render_smapi_result(
+        self,
+        result: ParsedSmapiLog,
+        *,
+        update_raw_summary: bool = True,
+        emit_context: bool = True,
+    ) -> ParsedSmapiLog:
+        self._last_smapi_result = result
+        self._auto_scanned_fingerprint = self._current_doc_fingerprint()
+        if result.found and result.log_path is not None:
+            try:
+                self._last_scanned_mtime = result.log_path.stat().st_mtime
+            except OSError:
+                self._last_scanned_mtime = None
+        else:
+            self._last_scanned_mtime = None
+        self._clear_smapi_cards()
+
+        if not result.found:
+            self.smapi_status_badge.setText("No SMAPI log yet")
+            _set_tone(self.smapi_status_badge, "info")
+            self.smapi_meta_label.setText("Launch Stardew Valley through SMAPI once, or open a log file.")
+            self.smapi_empty_notice.setText(
+                "No SMAPI-latest.txt log found yet. Launch Stardew through SMAPI once, or use Open log file…"
+            )
+            _set_tone(self.smapi_empty_notice, "info")
+            self.smapi_empty_notice.setVisible(True)
+            self.smapi_cards_host.setVisible(False)
+            if update_raw_summary:
+                self.log_summary.clear()
+        else:
+            errors = result.error_count
+            warnings = result.warning_count
+            age_meta = _format_log_age(result.log_path)
+            if errors > 0:
+                err_word = "error" if errors == 1 else "errors"
+                if warnings > 0:
+                    warn_word = "warning" if warnings == 1 else "warnings"
+                    self.smapi_status_badge.setText(f"{errors} {err_word} · {warnings} {warn_word}")
+                else:
+                    self.smapi_status_badge.setText(f"{errors} {err_word}")
+                _set_tone(self.smapi_status_badge, "error")
+            elif warnings > 0:
+                warn_word = "warning" if warnings == 1 else "warnings"
+                self.smapi_status_badge.setText(f"{warnings} {warn_word}")
+                _set_tone(self.smapi_status_badge, "warning")
+            else:
+                self.smapi_status_badge.setText("0 mod issues")
+                _set_tone(self.smapi_status_badge, "success")
+
+            self.smapi_meta_label.setText(f"Checked {age_meta}" if age_meta else "Checked SMAPI log")
+
+            if result.diagnostics:
+                self.smapi_empty_notice.setVisible(False)
+                for diag in result.diagnostics:
+                    diag_card = SmapiDiagnosticCard(diag, self._on_diagnostic_jump, self.smapi_cards_host)
+                    self.smapi_cards_layout.addWidget(diag_card)
+                    self._smapi_cards.append(diag_card)
+                self.smapi_cards_host.setVisible(True)
+            else:
+                self.smapi_empty_notice.setText(
+                    "0 errors or warnings for this character in the checked SMAPI log."
+                )
+                _set_tone(self.smapi_empty_notice, "success")
+                self.smapi_empty_notice.setVisible(True)
+                self.smapi_cards_host.setVisible(False)
+
+            if update_raw_summary:
+                if result.raw_lines:
+                    self.log_summary.setPlainText("\n".join(result.raw_lines))
+                elif result.diagnostics:
+                    self.log_summary.setPlainText("\n".join(d.raw_line for d in result.diagnostics if d.raw_line))
+                else:
+                    self.log_summary.clear()
+
+        self._sync_copy_log_button()
+        if emit_context:
+            self._emit_context_if_changed()
+        return result
+
+    def _on_diagnostic_jump(self, anchor: str) -> None:
+        clean = (anchor or "").strip()
+        if clean:
+            self.jumpToAnchorRequested.emit(clean)
+
+    def _character_mod_identity(self) -> tuple[dict[str, Any], str, str, str]:
+        document = getattr(self.window, "document", {}) if self.window is not None else {}
+        character = document.get("character", {}) if isinstance(document, dict) else {}
+        if not isinstance(character, dict):
+            character = {}
+        internal_name = str(character.get("internal_name", "") or "").strip()
+        mod_id = exported_mod_id(character) if character else ""
+        npc_id = exported_npc_id(character) if character else ""
+        return character, mod_id, internal_name, npc_id
+
+    def scan_latest_smapi_log(
+        self,
+        *,
+        log_path: str | Path | None = None,
+        emit_context: bool = True,
+    ) -> ParsedSmapiLog:
+        """Scan the latest SMAPI log via ``analyze_latest_smapi_log`` and render diagnostic cards."""
+        self._custom_log_override = log_path is not None
+        character, mod_id, internal_name, npc_id = self._character_mod_identity()
+        install = game_connection().install()
+        game_root = getattr(install, "root", None) if install is not None else None
+        if not mod_id:
+            result = ParsedSmapiLog(log_path=Path(log_path) if log_path else None, found=False)
+            return self._render_smapi_result(result, update_raw_summary=True, emit_context=emit_context)
+        try:
+            result = analyze_latest_smapi_log(
+                game_root,
+                mod_id,
+                npc_internal_name=internal_name,
+                npc_id=npc_id,
+                log_path=log_path,
+                character=character,
+            )
+        except Exception:
+            result = ParsedSmapiLog(log_path=Path(log_path) if log_path else None, found=False)
+        return self._render_smapi_result(result, update_raw_summary=True, emit_context=emit_context)
+
+    def analyze_log_text(
+        self,
+        text: str,
+        *,
+        log_path: str | Path | None = None,
+        emit_context: bool = True,
+        update_raw_summary: bool = True,
+    ) -> ParsedSmapiLog:
+        """Analyze raw SMAPI log text for the current character and render diagnostic cards."""
+        self._custom_log_override = True
+        character, mod_id, internal_name, npc_id = self._character_mod_identity()
+        diagnostics = parse_smapi_log_for_mod(
+            text or "",
+            mod_id=mod_id,
+            npc_internal_name=internal_name,
+            npc_id=npc_id,
+            character=character,
+        )
+        errors = sum(1 for item in diagnostics if item.severity == "error")
+        warnings = sum(1 for item in diagnostics if item.severity == "warning")
+        filtered = tuple(filter_smapi_log(text or "", character))
+        result = ParsedSmapiLog(
+            log_path=Path(log_path) if log_path is not None else None,
+            found=True,
+            diagnostics=diagnostics,
+            error_count=errors,
+            warning_count=warnings,
+            raw_lines=filtered,
+        )
+        return self._render_smapi_result(
+            result,
+            update_raw_summary=update_raw_summary,
+            emit_context=emit_context,
+        )
 
     def refresh_testing(self):
         self.flush_notes()
@@ -950,6 +1495,8 @@ class PlaytestPage(QWidget):
             self.release_status.setText(f"{passed} of {total} checks passed for the current version.")
             _set_tone(self.release_status, "info")
 
+        self._emit_context_if_changed()
+
     def select_test(self, index, *, _fingerprint=None):
         if self.loading:
             return
@@ -999,6 +1546,7 @@ class PlaytestPage(QWidget):
             self.fix_button.setText("Open related editor →")
             self.fix_button.setToolTip("")
         self.loading = False
+        self._emit_context_if_changed()
 
     def save_test(self, status):
         if self.current_test:
@@ -1224,5 +1772,15 @@ class PlaytestPage(QWidget):
                 "\n".join(matches)
                 or "No entries for this character or SMAPI errors were found in the last 2 MB of this log."
             )
+            self.analyze_log_text(
+                text,
+                log_path=Path(filename),
+                emit_context=True,
+                update_raw_summary=False,
+            )
         except OSError as exc:
             self.log_summary.setPlainText(str(exc))
+            self.smapi_status_badge.setText("Could not read log")
+            _set_tone(self.smapi_status_badge, "error")
+            self.smapi_meta_label.setText(str(exc))
+            self._sync_copy_log_button()

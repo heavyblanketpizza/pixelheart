@@ -10,6 +10,7 @@ from unittest.mock import patch
 import zipfile
 
 from PIL import Image
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
 from meetcute.app import MainWindow
@@ -29,6 +30,14 @@ class PlaytestDesktopTests(QtTestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='meetcute-playtest-test-')
         self.root = Path(self.temporary.name)
+        settings = QSettings(str(self.root / 'settings.ini'), QSettings.Format.IniFormat)
+        self._settings_patch = patch('meetcute.game_import.game_import_settings', return_value=settings)
+        self._settings_patch.start()
+        self._env_patch = patch.dict(os.environ, {
+            'MEETCUTE_LIBRARY': str(self.root / 'library'),
+            'MEETCUTE_PROJECTS': str(self.root / 'projects'),
+        })
+        self._env_patch.start()
         self.project_file = self.root / 'project' / 'character.json'
         self.windows = []
         self.errors_patch = patch.object(MainWindow, 'show_error')
@@ -47,6 +56,8 @@ class PlaytestDesktopTests(QtTestCase):
             window.deleteLater()
         self.application.processEvents()
         self.errors_patch.stop()
+        self._env_patch.stop()
+        self._settings_patch.stop()
         self.temporary.cleanup()
 
     def create(self):
@@ -161,6 +172,56 @@ class PlaytestDesktopTests(QtTestCase):
         with patch.object(self.window, 'open_life_editor', wraps=self.window.open_life_editor) as open_life:
             page.fix_test()
             open_life.assert_called_once_with('spouse_dialogue')
+        self.errors.assert_not_called()
+
+    def test_smapi_analyzer_jump_to_anchor_routes_via_open_studio_anchor(self):
+        from meetcute.app import SECTION_INDEX
+        from meetcute_core.mail_quests import MailLetter, serialize_mail_letters
+
+        page = self.create()
+        doc = self.window.project_snapshot()
+        doc['character']['mail'] = serialize_mail_letters([
+            MailLetter(id='mail_welcome', slug='welcome_tea', title='Welcome Tea', body='Dear {Farmer}, hello!'),
+        ])
+        self.window.load_document(doc)
+
+        page.jumpToAnchorRequested.emit('mail:welcome_tea')
+        self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX['letters'])
+        self.assertEqual(self.window.letters.active_subtab(), 'mail')
+        self.assertEqual(self.window.letters.selected_mail().id, 'mail_welcome')
+
+        page.jumpToAnchorRequested.emit('festival:spring24')
+        self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX['schedule'])
+        self.assertEqual(self.window.routine.mode(), 'festivals')
+        self.errors.assert_not_called()
+
+    def test_playtest_page_zero_horizontal_overflow_and_single_primary_cta_in_mainwindow(self):
+        from PySide6.QtWidgets import QPushButton, QScrollArea
+
+        page = self.create()
+        self.window.show_workspace()
+        self.window.open_section('export')
+        self.window.export_page.tabs.setCurrentIndex(1)
+        self.window.designer.setVisible(True)
+        self.window.resize(1280, 860)
+        self.window.show()
+        self.application.processEvents()
+
+        self.assertLessEqual(page.minimumSizeHint().width(), 560)
+        scroll = page.parentWidget().parentWidget()
+        self.assertIsInstance(scroll, QScrollArea)
+        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
+        self.assertNotEqual(page.pass_button.objectName(), 'primary')
+        visible_primaries = [
+            b.text() for b in page.findChildren(QPushButton)
+            if b.isVisible() and b.objectName() == 'primary'
+        ]
+        self.assertLessEqual(len(visible_primaries), 1, visible_primaries)
+
+        self.window.designer.setVisible(False)
+        self.window.resize(1120, 860)
+        self.application.processEvents()
+        self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
         self.errors.assert_not_called()
 
 

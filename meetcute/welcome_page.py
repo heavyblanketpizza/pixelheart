@@ -155,7 +155,7 @@ class CharacterCard(QFrame):
 
 
 class WelcomePage(QWidget):
-    def __init__(self, window):
+    def __init__(self, window, *, defer_refresh: bool = False):
         super().__init__()
         self.setObjectName("welcome")
         self.window = window
@@ -164,6 +164,7 @@ class WelcomePage(QWidget):
         self._show_all = False
         self._columns = 2
         self._status_seal_state = "todo"
+        self._needs_refresh = bool(defer_refresh)
         self._global_connections = []
 
         outer = QVBoxLayout(self)
@@ -266,7 +267,10 @@ class WelcomePage(QWidget):
         root.addStretch(1)
         root.addWidget(label("Your characters stay on your computer · An unofficial fan tool for Stardew Valley", "hint", True))
         self._global_connections.append(game_connection().changed.connect(self.refresh_game))
-        self.refresh()
+        if self._needs_refresh:
+            self.refresh_game()
+        else:
+            self.refresh()
 
     def disconnect_signals(self):
         """Disconnect global signal hooks cleanly and idempotently."""
@@ -403,6 +407,8 @@ class WelcomePage(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        if self._needs_refresh:
+            self.refresh()
         if self.cards and self._desired_columns(len(self.cards), width=self.width()) != self._columns:
             self._place_cards(width=self.width())
 
@@ -450,6 +456,7 @@ class WelcomePage(QWidget):
             )
 
     def refresh(self):
+        self._needs_refresh = False
         self.refresh_game()
         summaries = [project_card(path) for path in self.paths()]
         indexed = list(enumerate(summaries))

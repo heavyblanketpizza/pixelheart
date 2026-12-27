@@ -262,6 +262,51 @@ class GiftIconUITests(QtTestCase):
         expected_mod = "Cmd-click" if sys.platform == "darwin" else "Ctrl-click"
         self.assertIn(expected_mod, self.page.keyboard_hint.text())
 
+    def test_signature_item_tile_subtitle_never_elides(self):
+        from meetcute.gifts_page import SIGNATURE_ROLE, _tile_display_lines
+        from meetcute_core.projects import new_project
+
+        doc = new_project()
+        doc["character"]["name"] = "Maren"
+        doc["character"]["custom_items"] = [
+            {
+                "id": "ci-tea",
+                "slug": "silverleaf_tea",
+                "display_name": "Silverleaf Frost Tea",
+                "description": "Steeped with winter pine.",
+                "category": -7,
+                "item_type": "Cooking",
+                "price": 240,
+                "edibility": 30,
+                "is_drink": True,
+                "placeholder": True,
+                "gift_taste": "love",
+            }
+        ]
+        doc["character"]["gifts"] = {
+            "love": ["{{ModId}}_silverleaf_tea"],
+            "like": [],
+            "dislike": [],
+            "hate": [],
+        }
+        self.page.load_document(doc)
+        love_list = self.page.groups["love"]
+        tile = next(
+            love_list.item(i)
+            for i in range(love_list.count())
+            if self.page.key(love_list.item(i).data(Qt.ItemDataRole.UserRole)) == "{{ModId}}_silverleaf_tea"
+        )
+        self.assertTrue(bool(tile.data(SIGNATURE_ROLE)))
+        metrics = love_list.fontMetrics()
+        for tile_width in (74, 80, 84):
+            text_w = tile_width - 6
+            lines = _tile_display_lines(tile.text(), metrics, text_w, is_signature=True)
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(lines[1], "Signature")
+            self.assertNotIn("…", lines[1])
+            self.assertNotIn("...", lines[1])
+            self.assertLessEqual(metrics.horizontalAdvance(lines[1]), text_w)
+
 
 if __name__ == "__main__":
     unittest.main()

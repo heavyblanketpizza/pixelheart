@@ -36,7 +36,7 @@ class ToolOutcome:
 
 
 
-_MODULES = ("read", "identity", "dialogue", "gifts", "routine", "events", "life")
+_MODULES = ("read", "identity", "dialogue", "gifts", "routine", "events", "life", "social_world")
 
 
 @cache

@@ -5,13 +5,13 @@ import re
 import tempfile
 
 from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QTabWidget, QListWidget,
     QSplitter, QCheckBox, QFileDialog, QScrollArea, QSizePolicy,
     QStackedWidget, QLabel, QDialog, QTabBar,
 )
 
+from meetcute_core.anchors import parse_studio_anchor
 from meetcute_core.world import (
     WorldError, new_world, new_location, normalize_world,
     import_map, asset_path, exported_location_id, _read_asset, _write_new_file,
@@ -158,19 +158,98 @@ def _translate_character_rooms(character, maps, translations):
             for stop in routine.get("stops", []):
                 if isinstance(stop, dict) and stop.get("location") in maps:
                     move(stop)
+    def move_v2_beat(beat):
+        moved = False
+        if not isinstance(beat, dict):
+            return False
+        for cue in beat.get("cues", []) if isinstance(beat.get("cues"), list) else []:
+            if not isinstance(cue, dict):
+                continue
+            kind = cue.get("kind")
+            if kind == "walk":
+                for wp in cue.get("waypoints", []) if isinstance(cue.get("waypoints"), list) else []:
+                    if isinstance(wp, dict):
+                        moved = move(wp) or moved
+            elif kind == "actor_motion" and cue.get("mode") == "warp" and not cue.get("offstage"):
+                moved = move(cue) or moved
+            elif kind == "camera" and cue.get("mode") in ("pan_to_tile", "snap_to_tile"):
+                moved = move(cue) or moved
+            elif kind == "prop" and cue.get("mode") in ("spawn_item", "spawn_prop", "add_lantern"):
+                moved = move(cue) or moved
+        anchor = beat.get("anchor")
+        if isinstance(anchor, dict):
+            if anchor.get("kind") == "walk":
+                for wp in anchor.get("waypoints", []) if isinstance(anchor.get("waypoints"), list) else []:
+                    if isinstance(wp, dict):
+                        moved = move(wp) or moved
+            elif anchor.get("kind") == "choice":
+                for opt in anchor.get("quick_options", []) if isinstance(anchor.get("quick_options"), list) else []:
+                    if isinstance(opt, dict):
+                        for sub in opt.get("beats", []) if isinstance(opt.get("beats"), list) else []:
+                            moved = move_v2_beat(sub) or moved
+        return moved
+
+    def move_v2_cut(cut):
+        moved = False
+        if not isinstance(cut, dict):
+            return False
+        mr = cut.get("map_ref", {})
+        if not (isinstance(mr, dict) and mr.get("kind") != "cutscene_map" and mr.get("target_id") in maps):
+            return False
+        cam = cut.get("camera_start")
+        if isinstance(cam, dict):
+            moved = move(cam) or moved
+        for actor in cut.get("actors", []) if isinstance(cut.get("actors"), list) else []:
+            if isinstance(actor, dict) and not actor.get("offstage"):
+                moved = move(actor) or moved
+        for prop in cut.get("initial_props", []) if isinstance(cut.get("initial_props"), list) else []:
+            if isinstance(prop, dict):
+                moved = move(prop) or moved
+        for beat in cut.get("beats", []) if isinstance(cut.get("beats"), list) else []:
+            moved = move_v2_beat(beat) or moved
+        return moved
+
     scenes_moved = False
     for event in character.get("events", []):
         if not isinstance(event, dict):
             continue
         if event.get("schema_version") == 2:
-            for cut in event.get("scenes", []) if isinstance(event.get("scenes"), list) else []:
-                if not isinstance(cut, dict):
+            scenes = event.get("scenes", []) if isinstance(event.get("scenes"), list) else []
+            last_map_in_room = False
+            for cut in scenes:
+                if move_v2_cut(cut):
+                    scenes_moved = True
+                if isinstance(cut, dict):
+                    mr = cut.get("map_ref", {})
+                    last_map_in_room = bool(
+                        isinstance(mr, dict) and mr.get("kind") != "cutscene_map" and mr.get("target_id") in maps
+                    )
+            for branch in (event.get("branches") or {}).values() if isinstance(event.get("branches"), dict) else []:
+                if not isinstance(branch, dict):
                     continue
-                mr = cut.get("map_ref", {})
-                if isinstance(mr, dict) and mr.get("kind") != "cutscene_map" and mr.get("target_id") in maps:
-                    for actor in cut.get("actors", []) if isinstance(cut.get("actors"), list) else []:
-                        if isinstance(actor, dict) and not actor.get("offstage"):
-                            scenes_moved = move(actor) or scenes_moved
+                branch_in_room = last_map_in_room
+                for seg in branch.get("segments", []) if isinstance(branch.get("segments"), list) else []:
+                    if not isinstance(seg, dict):
+                        continue
+                    if seg.get("segment_kind") == "scene_cut" or "map_ref" in seg:
+                        if move_v2_cut(seg):
+                            scenes_moved = True
+                        mr = seg.get("map_ref", {})
+                        branch_in_room = bool(
+                            isinstance(mr, dict) and mr.get("kind") != "cutscene_map" and mr.get("target_id") in maps
+                        )
+                    elif branch_in_room:
+                        scenes_moved = move_v2_beat(seg) or scenes_moved
+                eb = branch.get("end_behavior")
+                if isinstance(eb, dict) and eb.get("kind") == "position":
+                    ret = eb.get("return_location")
+                    if (ret in maps) or (not ret and branch_in_room):
+                        scenes_moved = move(eb) or scenes_moved
+            eb = event.get("end_behavior")
+            if isinstance(eb, dict) and eb.get("kind") == "position":
+                ret = eb.get("return_location")
+                if (ret in maps) or (not ret and last_map_in_room):
+                    scenes_moved = move(eb) or scenes_moved
         elif event.get("location") in maps:
             for actor in event.get("story", {}).get("actors", []):
                 if isinstance(actor, dict):
@@ -184,6 +263,7 @@ ROOM_KINDS = ("residence", "spouse", "patio")
 class WorldPage(QWidget):
     changed = Signal()
     draft_changed = Signal()
+    contextChanged = Signal()
 
     def __init__(self, window):
         super().__init__()
@@ -546,6 +626,7 @@ class WorldPage(QWidget):
             self._editor_initial_design = initial
             self._editor_baseline = editor.draft.snapshot()
             editor.draft_changed.connect(self.draft_changed)
+            editor.draft_changed.connect(self.contextChanged)
             self.editor_layout.addWidget(editor, 1)
             view = self._room_views.get(self._room_kind)
             if view:
@@ -595,6 +676,7 @@ class WorldPage(QWidget):
         else:
             self.world["spouse_patio"] = patio
         self.changed.emit()
+        self.contextChanged.emit()
 
     def _reset_patio(self):
         self.world.pop("spouse_patio", None)
@@ -612,6 +694,7 @@ class WorldPage(QWidget):
         self.home_stack.setCurrentIndex(index)
         self._sync_room_actions()
         self.activate_workspace()
+        self.contextChanged.emit()
 
     def switch_room(self, index):
         if not self.flush_editor():
@@ -622,6 +705,7 @@ class WorldPage(QWidget):
         self.dispose_editor()
         self._room_kind = ROOM_KINDS[index]
         self.activate_workspace()
+        self.contextChanged.emit()
 
     def flush_editor(self, *, force=False):
         """Apply the visible draft once before saving or changing context."""
@@ -910,6 +994,7 @@ class WorldPage(QWidget):
         self.select_dependency(self.dependency_list.currentRow())
         self.refresh_home_actions()
         self.legacy_characters_button.setVisible(self.place_advanced_toggle.isChecked() and bool(self.world["characters"]))
+        self.contextChanged.emit()
 
     def dump(self):
         return deepcopy(self.world)
@@ -1661,3 +1746,199 @@ class WorldPage(QWidget):
             widget = self.dependency_fields.get(parts[-1])
             if widget:
                 widget.setFocus()
+
+    def _active_room_record(self):
+        if self.home_stack.currentIndex() == 1 or self._room_kind == "patio":
+            return None
+        role_idx = self._role_index()
+        if role_idx is not None and 0 <= role_idx < len(self.world["locations"]):
+            return self.world["locations"][role_idx]
+        if 0 <= self.location_index < len(self.world["locations"]):
+            return self.world["locations"][self.location_index]
+        return None
+
+    def workspace_context_fragment(self) -> dict:
+        if self.home_stack.currentIndex() == 1:
+            return {
+                "subtab": "catalogue",
+                "active_location_id": "",
+                "active_room_name": "Furniture catalogue",
+                "placed_furniture_count": None,
+            }
+        if self._room_kind == "patio":
+            return {
+                "subtab": "spouse_patio",
+                "active_location_id": "spouse_patio",
+                "active_room_name": "Spouse patio",
+                "placed_furniture_count": 0,
+            }
+        subtab = "spouse_room" if self._room_kind == "spouse" else "home"
+        record = self._active_room_record()
+        loc_id = ""
+        room_name = "Spouse room" if self._room_kind == "spouse" else "Their home"
+        furniture_count = 0
+        if record is not None:
+            loc_id = str(record.get("internal_name") or record.get("id") or "")
+            room_name = str(record.get("name") or room_name)
+        if self.interior_editor is not None:
+            furniture = self.interior_editor.draft.data.get("furniture", [])
+            furniture_count = len(furniture) if isinstance(furniture, list) else 0
+        elif record is not None and isinstance(record.get("interior"), dict):
+            furniture = record["interior"].get("furniture", [])
+            furniture_count = len(furniture) if isinstance(furniture, list) else 0
+        return {
+            "subtab": subtab,
+            "active_location_id": loc_id,
+            "active_room_name": room_name,
+            "placed_furniture_count": furniture_count,
+        }
+
+    def focus_anchor(self, anchor) -> bool:
+        parsed = parse_studio_anchor(anchor) if isinstance(anchor, str) else anchor
+        if parsed is None or parsed.scheme != "home":
+            return False
+        action = (parsed.action or "").strip()
+        target = (parsed.target_id or "").strip()
+
+        if action == "catalogue":
+            if not self.flush_editor():
+                return False
+            self.settings_dialog.hide()
+            self.home_switch.setVisible(True)
+            self.home_switch.blockSignals(True)
+            self.home_switch.setCurrentIndex(1)
+            self.home_switch.blockSignals(False)
+            self.home_stack.setCurrentIndex(1)
+            self._sync_room_actions()
+            self.activate_workspace()
+            self.contextChanged.emit()
+            return True
+
+        if action in ("", "residence", "spouse", "patio"):
+            room_kind = "residence" if action in ("", "residence") else action
+            if not self.flush_editor():
+                return False
+            self.catalogue_workshop.stop()
+            self.settings_dialog.hide()
+            self.home_switch.blockSignals(True)
+            self.home_switch.setCurrentIndex(0)
+            self.home_switch.blockSignals(False)
+            self.home_stack.setCurrentIndex(0)
+            self._room_kind = room_kind
+            self.room_switch.blockSignals(True)
+            self.room_switch.setCurrentIndex(ROOM_KINDS.index(room_kind))
+            self.room_switch.blockSignals(False)
+            self.dispose_editor()
+            self._sync_room_actions()
+            self.activate_workspace()
+            self.contextChanged.emit()
+            return True
+
+        if action == "location":
+            if not target:
+                return False
+            character = self._character()
+            folded = target.casefold()
+            found_idx = -1
+            for idx, rec in enumerate(self.world["locations"]):
+                candidates = {
+                    str(rec.get("id", "")).strip().casefold(),
+                    str(rec.get("internal_name", "")).strip().casefold(),
+                    str(exported_location_id(rec, character)).strip().casefold(),
+                }
+                if folded in candidates:
+                    found_idx = idx
+                    break
+            if found_idx < 0 and target.isdigit():
+                num = int(target)
+                if 0 <= num < len(self.world["locations"]):
+                    found_idx = num
+            if found_idx < 0:
+                return False
+            if not self.flush_editor():
+                return False
+            self.catalogue_workshop.stop()
+            self.home_switch.blockSignals(True)
+            self.home_switch.setCurrentIndex(0)
+            self.home_switch.blockSignals(False)
+            self.home_stack.setCurrentIndex(0)
+            self.location_list.setCurrentRow(found_idx)
+            self.select_location(found_idx)
+            rec = self.world["locations"][found_idx]
+            if (rec.get("spouse_room") or self._is_residence(rec)) and rec.get("interior"):
+                room_kind = "spouse" if rec.get("spouse_room") else "residence"
+                self._room_kind = room_kind
+                self.room_switch.blockSignals(True)
+                self.room_switch.setCurrentIndex(ROOM_KINDS.index(room_kind))
+                self.room_switch.blockSignals(False)
+                self.settings_dialog.hide()
+                self.dispose_editor()
+                self._sync_room_actions()
+                self.activate_workspace()
+            else:
+                self._sync_room_actions()
+                self.tabs.setCurrentIndex(0)
+                self.settings_dialog.show()
+                self.settings_dialog.raise_()
+            self.contextChanged.emit()
+            return True
+
+        if action == "dependency":
+            if not target:
+                return False
+            folded = target.casefold()
+            dep_idx = -1
+            for idx, dep in enumerate(self.world["dependencies"]):
+                if str(dep.get("id", "")).strip().casefold() == folded:
+                    dep_idx = idx
+                    break
+            if dep_idx < 0 and target.isdigit():
+                num = int(target)
+                if 0 <= num < len(self.world["dependencies"]):
+                    dep_idx = num
+            if dep_idx < 0:
+                return False
+            if not self.flush_editor():
+                return False
+            self.place_advanced_toggle.setChecked(True)
+            self.tabs.setCurrentIndex(1)
+            self.dependency_list.setCurrentRow(dep_idx)
+            self.select_dependency(dep_idx)
+            self.settings_dialog.show()
+            self.settings_dialog.raise_()
+            self.dependency_fields["id"].setFocus()
+            self.contextChanged.emit()
+            return True
+
+        return False
+
+    def refresh_from_external_edit(self, document, *, project_file=None, game_root=None, receipt=None) -> None:
+        """Refresh Home workspace from an external/AI edit preserving active room and subtab."""
+        del project_file, game_root
+        prev_home_idx = self.home_stack.currentIndex()
+        prev_room_kind = self._room_kind
+        prev_settings_open = self.settings_dialog.isVisible()
+
+        world = document.get("world", {}) if isinstance(document, dict) else {}
+        self.load(world, preserve_history=True, from_history=True)
+
+        self.home_switch.blockSignals(True)
+        self.home_switch.setCurrentIndex(prev_home_idx)
+        self.home_switch.blockSignals(False)
+        self.home_stack.setCurrentIndex(prev_home_idx)
+
+        self._room_kind = prev_room_kind if prev_room_kind in ROOM_KINDS else "residence"
+        self.room_switch.blockSignals(True)
+        self.room_switch.setCurrentIndex(ROOM_KINDS.index(self._room_kind))
+        self.room_switch.blockSignals(False)
+        self._sync_room_actions()
+
+        if isinstance(receipt, dict) and receipt.get("anchor"):
+            parsed = parse_studio_anchor(str(receipt["anchor"]))
+            if parsed is not None and parsed.scheme == "home":
+                self.focus_anchor(parsed)
+                return
+
+        if self.isVisible() and not prev_settings_open:
+            self.activate_workspace()
+        self.contextChanged.emit()

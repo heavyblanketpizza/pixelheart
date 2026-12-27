@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
-    QPlainTextEdit,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -54,9 +53,8 @@ from meetcute_core.routine import (
     STAGING_ACTION_KINDS,
 )
 from meetcute_core.routine_sim import WINTER_STAR_CUTSCENE_WALKWAY
-from .daily_panel import RoutineAnimationDialog
+from .daily_panel import CodecDialogueEdit, RoutineAnimationDialog
 from .sprite_preview import AnimatedSpritePreview, QuickPoseStrip
-from ..dialogue_tools import EmotionBar
 from ..schedule_time import install_wheel_guard
 from ..skin import COLORS
 from ..widgets import card, label
@@ -518,6 +516,12 @@ class FestivalInspector(QWidget):
             with QSignalBlocker(b):
                 b.setChecked(i == idx)
 
+    def active_subtab_index(self) -> int:
+        return self.active_body.currentIndex()
+
+    def select_subtab(self, idx: int) -> None:
+        self._select_fest_tab(max(0, min(2, int(idx))))
+
     def _build_staging_tab(self) -> QWidget:
         host = QWidget()
         host.setMinimumWidth(0)
@@ -850,47 +854,106 @@ class FestivalInspector(QWidget):
         top.addWidget(self.fest_preview_dlg_btn)
         dl.addLayout(top)
 
-        dl.addWidget(label("Year 1 (odd years):", "muted", True))
-        self.dlg_y1_edit = QPlainTextEdit()
-        self.dlg_y1_edit.setFixedHeight(64)
-        self.dlg_y1_edit.setMinimumWidth(0)
-        self.dlg_y1_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.dlg_y1_edit.setPlaceholderText("What they say in Year 1, 3, 5…")
-        self.dlg_y1_edit.textChanged.connect(self._on_dialogue_edited)
-        self.fest_emotion_bar = EmotionBar(self.dlg_y1_edit, compact=True)
-        dl.addWidget(self.fest_emotion_bar)
-        dl.addWidget(self.dlg_y1_edit)
+        occ_row = QHBoxLayout()
+        occ_row.setContentsMargins(0, 0, 0, 0)
+        occ_row.setSpacing(4)
+        self._dlg_occ_group = QButtonGroup(self)
+        self._dlg_occ_btns: list[QToolButton] = []
+        for idx, caption in enumerate(("Year 1", "Year 2", "Married", "Roommate")):
+            btn = QToolButton()
+            btn.setText(caption)
+            btn.setCheckable(True)
+            btn.setChecked(idx == 0)
+            btn.setObjectName("painterToggle")
+            btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            btn.setStyleSheet(
+                "QToolButton#painterToggle { min-height: 20px; max-height: 24px; padding: 1px 4px; font-size: 11px; }"
+            )
+            btn.clicked.connect(lambda _=False, i=idx: self._select_dialogue_occasion(i))
+            self._dlg_occ_group.addButton(btn)
+            self._dlg_occ_btns.append(btn)
+            occ_row.addWidget(btn, 1)
+        dl.addLayout(occ_row)
 
-        dl.addWidget(label("Year 2 (leave blank to match Year 1):", "muted", True))
-        self.dlg_y2_edit = QPlainTextEdit()
-        self.dlg_y2_edit.setFixedHeight(60)
-        self.dlg_y2_edit.setMinimumWidth(0)
-        self.dlg_y2_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.dlg_y2_edit.setPlaceholderText("Leave blank to match Year 1…")
-        self.dlg_y2_edit.textChanged.connect(self._on_dialogue_edited)
-        dl.addWidget(self.dlg_y2_edit)
+        self.dlg_occ_hint = label("What they say in odd years (Year 1, 3, 5…).", "hint", True)
+        dl.addWidget(self.dlg_occ_hint)
 
-        dl.addWidget(label("Married (spouse):", "muted", True))
-        self.dlg_spouse_edit = QPlainTextEdit()
-        self.dlg_spouse_edit.setFixedHeight(54)
-        self.dlg_spouse_edit.setMinimumWidth(0)
-        self.dlg_spouse_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.dlg_spouse_edit.setPlaceholderText("Optional spouse festival line…")
-        self.dlg_spouse_edit.textChanged.connect(self._on_dialogue_edited)
-        dl.addWidget(self.dlg_spouse_edit)
+        self.dlg_occ_stack = QStackedWidget()
+        self.dlg_occ_stack.setMinimumWidth(0)
 
-        dl.addWidget(label("Roommate:", "muted", True))
-        self.dlg_roommate_edit = QPlainTextEdit()
-        self.dlg_roommate_edit.setFixedHeight(50)
-        self.dlg_roommate_edit.setMinimumWidth(0)
-        self.dlg_roommate_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.dlg_roommate_edit.setPlaceholderText("Optional roommate festival line…")
-        self.dlg_roommate_edit.textChanged.connect(self._on_dialogue_edited)
-        dl.addWidget(self.dlg_roommate_edit)
+        self.dlg_y1_composer = CodecDialogueEdit(
+            "What they say in Year 1, 3, 5…",
+            height=78,
+            accessible_name="Festival Year 1 dialogue",
+        )
+        self.dlg_y1_composer.canonicalChanged.connect(self._on_dialogue_edited)
+        self.dlg_y1_edit = self.dlg_y1_composer.editor
+        self.fest_emotion_bar = self.dlg_y1_composer
+
+        self.dlg_y2_composer = CodecDialogueEdit(
+            "Leave blank to match Year 1…",
+            height=78,
+            accessible_name="Festival Year 2 dialogue",
+        )
+        self.dlg_y2_composer.canonicalChanged.connect(self._on_dialogue_edited)
+        self.dlg_y2_edit = self.dlg_y2_composer.editor
+
+        self.dlg_spouse_composer = CodecDialogueEdit(
+            "Optional spouse festival line…",
+            height=78,
+            accessible_name="Festival married dialogue",
+        )
+        self.dlg_spouse_composer.canonicalChanged.connect(self._on_dialogue_edited)
+        self.dlg_spouse_edit = self.dlg_spouse_composer.editor
+
+        self.dlg_roommate_composer = CodecDialogueEdit(
+            "Optional roommate festival line…",
+            height=78,
+            accessible_name="Festival roommate dialogue",
+        )
+        self.dlg_roommate_composer.canonicalChanged.connect(self._on_dialogue_edited)
+        self.dlg_roommate_edit = self.dlg_roommate_composer.editor
+
+        for comp in (
+            self.dlg_y1_composer,
+            self.dlg_y2_composer,
+            self.dlg_spouse_composer,
+            self.dlg_roommate_composer,
+        ):
+            self.dlg_occ_stack.addWidget(comp)
+        dl.addWidget(self.dlg_occ_stack)
 
         root.addWidget(dlg_card)
         root.addStretch(1)
         return host
+
+    def _select_dialogue_occasion(self, idx: int) -> None:
+        clamped = max(0, min(3, int(idx)))
+        self.dlg_occ_stack.setCurrentIndex(clamped)
+        for i, btn in enumerate(self._dlg_occ_btns):
+            with QSignalBlocker(btn):
+                btn.setChecked(i == clamped)
+        hints = (
+            "What they say in odd years (Year 1, 3, 5…).",
+            "Optional even-year line (leave blank to reuse Year 1).",
+            "Optional line spoken when married to the Farmer.",
+            "Optional line spoken when living as roommates.",
+        )
+        self.dlg_occ_hint.setText(hints[clamped])
+        if self.fest_preview_dlg_btn.isChecked():
+            self._on_fest_dialogue_preview_toggled(True)
+
+    def _sync_dialogue_occasion_dots(self) -> None:
+        base_labels = ("Year 1", "Year 2", "Married", "Roommate")
+        composers = (
+            self.dlg_y1_composer,
+            self.dlg_y2_composer,
+            self.dlg_spouse_composer,
+            self.dlg_roommate_composer,
+        )
+        for btn, base, comp in zip(self._dlg_occ_btns, base_labels, composers):
+            authored = bool(comp.canonical_text().strip())
+            btn.setText(f"{base} ·" if authored else base)
 
     def _build_special_tab(self) -> QWidget:
         host = QWidget()
@@ -906,7 +969,7 @@ class FestivalInspector(QWidget):
         fdl.setSpacing(6)
         fdl.addWidget(label("Can dance with Farmer:", "fieldLabel", True))
         self.fd_mode_combo = _shrinkable_combo(QComboBox())
-        self.fd_mode_combo.addItem("Auto (matches romanceable)", None)
+        self.fd_mode_combo.addItem("Auto → Yes (romanceable)", None)
         self.fd_mode_combo.addItem("Yes — dance partner", True)
         self.fd_mode_combo.addItem("No — spectator only", False)
         install_wheel_guard(self.fd_mode_combo)
@@ -922,22 +985,34 @@ class FestivalInspector(QWidget):
         fdl.addWidget(fd_spr_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
         fdl.addWidget(label("Accept dance (Farmer asks):", "muted", True))
-        self.fd_accept_edit = _shrinkable_edit(QLineEdit())
-        self.fd_accept_edit.setPlaceholderText("Accept dance line")
-        self.fd_accept_edit.textChanged.connect(self._on_special_festival_edited)
-        fdl.addWidget(self.fd_accept_edit)
+        self.fd_accept_composer = CodecDialogueEdit(
+            "Accept dance line",
+            height=52,
+            accessible_name="Flower Dance accept line",
+        )
+        self.fd_accept_composer.canonicalChanged.connect(self._on_special_festival_edited)
+        self.fd_accept_edit = self.fd_accept_composer.editor
+        fdl.addWidget(self.fd_accept_composer)
 
         fdl.addWidget(label("Accept dance (Spouse):", "muted", True))
-        self.fd_accept_spouse_edit = _shrinkable_edit(QLineEdit())
-        self.fd_accept_spouse_edit.setPlaceholderText("Spouse accept dance line")
-        self.fd_accept_spouse_edit.textChanged.connect(self._on_special_festival_edited)
-        fdl.addWidget(self.fd_accept_spouse_edit)
+        self.fd_accept_spouse_composer = CodecDialogueEdit(
+            "Spouse accept dance line",
+            height=52,
+            accessible_name="Flower Dance spouse accept line",
+        )
+        self.fd_accept_spouse_composer.canonicalChanged.connect(self._on_special_festival_edited)
+        self.fd_accept_spouse_edit = self.fd_accept_spouse_composer.editor
+        fdl.addWidget(self.fd_accept_spouse_composer)
 
         fdl.addWidget(label("Decline dance (< 4 hearts):", "muted", True))
-        self.fd_decline_edit = _shrinkable_edit(QLineEdit())
-        self.fd_decline_edit.setPlaceholderText("Decline dance line")
-        self.fd_decline_edit.textChanged.connect(self._on_special_festival_edited)
-        fdl.addWidget(self.fd_decline_edit)
+        self.fd_decline_composer = CodecDialogueEdit(
+            "Decline dance line",
+            height=52,
+            accessible_name="Flower Dance decline line",
+        )
+        self.fd_decline_composer.canonicalChanged.connect(self._on_special_festival_edited)
+        self.fd_decline_edit = self.fd_decline_composer.editor
+        fdl.addWidget(self.fd_decline_composer)
         self.flower_dance_card.setVisible(False)
         abl.addWidget(self.flower_dance_card)
 
@@ -971,22 +1046,34 @@ class FestivalInspector(QWidget):
         wsl.addWidget(self.ws_gifts_edit)
 
         wsl.addWidget(label("Give gift (before opening):", "muted", True))
-        self.ws_give_before = _shrinkable_edit(QLineEdit())
-        self.ws_give_before.setPlaceholderText("Give gift (before) line")
-        self.ws_give_before.textChanged.connect(self._on_special_festival_edited)
-        wsl.addWidget(self.ws_give_before)
+        self.ws_give_before_composer = CodecDialogueEdit(
+            "Give gift (before) line",
+            height=52,
+            accessible_name="Winter Star give gift before line",
+        )
+        self.ws_give_before_composer.canonicalChanged.connect(self._on_special_festival_edited)
+        self.ws_give_before = self.ws_give_before_composer.editor
+        wsl.addWidget(self.ws_give_before_composer)
 
         wsl.addWidget(label("Give gift (after opening):", "muted", True))
-        self.ws_give_after = _shrinkable_edit(QLineEdit())
-        self.ws_give_after.setPlaceholderText("Give gift (after) line")
-        self.ws_give_after.textChanged.connect(self._on_special_festival_edited)
-        wsl.addWidget(self.ws_give_after)
+        self.ws_give_after_composer = CodecDialogueEdit(
+            "Give gift (after) line",
+            height=52,
+            accessible_name="Winter Star give gift after line",
+        )
+        self.ws_give_after_composer.canonicalChanged.connect(self._on_special_festival_edited)
+        self.ws_give_after = self.ws_give_after_composer.editor
+        wsl.addWidget(self.ws_give_after_composer)
 
         wsl.addWidget(label("Receive gift from Farmer:", "muted", True))
-        self.ws_receive = _shrinkable_edit(QLineEdit())
-        self.ws_receive.setPlaceholderText("Receive gift line")
-        self.ws_receive.textChanged.connect(self._on_special_festival_edited)
-        wsl.addWidget(self.ws_receive)
+        self.ws_receive_composer = CodecDialogueEdit(
+            "Receive gift line",
+            height=52,
+            accessible_name="Winter Star receive gift line",
+        )
+        self.ws_receive_composer.canonicalChanged.connect(self._on_special_festival_edited)
+        self.ws_receive = self.ws_receive_composer.editor
+        wsl.addWidget(self.ws_receive_composer)
         self.winter_star_card.setVisible(False)
         abl.addWidget(self.winter_star_card)
 
@@ -1063,13 +1150,14 @@ class FestivalInspector(QWidget):
         pdl.setContentsMargins(10, 8, 10, 10)
         pdl.setSpacing(5)
         pdl.addWidget(label("Passive festival dialogue", "fieldLabel", True))
-        self.pf_dialogue_edit = QPlainTextEdit()
-        self.pf_dialogue_edit.setFixedHeight(60)
-        self.pf_dialogue_edit.setMinimumWidth(0)
-        self.pf_dialogue_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.pf_dialogue_edit.setPlaceholderText("Optional special greeting during this passive festival…")
-        self.pf_dialogue_edit.textChanged.connect(self._on_pf_dialogue_edited)
-        pdl.addWidget(self.pf_dialogue_edit)
+        self.pf_dialogue_composer = CodecDialogueEdit(
+            "Optional special greeting during this passive festival…",
+            height=64,
+            accessible_name="Passive festival greeting dialogue",
+        )
+        self.pf_dialogue_composer.canonicalChanged.connect(self._on_pf_dialogue_edited)
+        self.pf_dialogue_edit = self.pf_dialogue_composer.editor
+        pdl.addWidget(self.pf_dialogue_composer)
         root.addWidget(pf_dlg_card)
 
         # Desert Festival Vendor Booth card
@@ -1168,7 +1256,20 @@ class FestivalInspector(QWidget):
         self.st_sprite_preview.set_sprite_sheet(sprite_image)
         self.st_quick_pose_strip.set_sprite_sheet(sprite_image)
         if portrait_frames_list is not None:
-            self.fest_emotion_bar.set_portraits(portrait_frames_list)
+            for comp in (
+                self.dlg_y1_composer,
+                self.dlg_y2_composer,
+                self.dlg_spouse_composer,
+                self.dlg_roommate_composer,
+                self.fd_accept_composer,
+                self.fd_accept_spouse_composer,
+                self.fd_decline_composer,
+                self.ws_give_before_composer,
+                self.ws_give_after_composer,
+                self.ws_receive_composer,
+                self.pf_dialogue_composer,
+            ):
+                comp.set_portraits(portrait_frames_list)
 
     def set_crowd_actors(self, actors: tuple[Any, ...]) -> None:
         self._crowd_actors = tuple(actors)
@@ -1370,14 +1471,11 @@ class FestivalInspector(QWidget):
             self._update_overlap_badge()
             self._render_staging_list(spot)
 
-            with QSignalBlocker(self.dlg_y1_edit):
-                self.dlg_y1_edit.setPlainText(entry.year1.dialogue)
-            with QSignalBlocker(self.dlg_y2_edit):
-                self.dlg_y2_edit.setPlainText(entry.year2.dialogue if entry.year2_override else "")
-            with QSignalBlocker(self.dlg_spouse_edit):
-                self.dlg_spouse_edit.setPlainText(plan.spouse_dialogue)
-            with QSignalBlocker(self.dlg_roommate_edit):
-                self.dlg_roommate_edit.setPlainText(plan.roommate_dialogue)
+            self.dlg_y1_composer.set_canonical_text(entry.year1.dialogue)
+            self.dlg_y2_composer.set_canonical_text(entry.year2.dialogue if entry.year2_override else "")
+            self.dlg_spouse_composer.set_canonical_text(plan.spouse_dialogue)
+            self.dlg_roommate_composer.set_canonical_text(plan.roommate_dialogue)
+            self._sync_dialogue_occasion_dots()
 
             has_special = self._festival_id in ("spring24", "winter25", "summer28")
             self.fest_special_tab_btn.setText("Special ★" if has_special else "Special")
@@ -1388,26 +1486,25 @@ class FestivalInspector(QWidget):
 
             sd = self._pack.special_days
             if self._festival_id == "spring24":
+                is_romanceable = bool(self._character.get("romanceable", True))
+                auto_caption = (
+                    "Auto → Yes (open to romance)" if is_romanceable else "Auto → No (not romanceable)"
+                )
                 with QSignalBlocker(self.fd_mode_combo):
+                    self.fd_mode_combo.setItemText(0, auto_caption)
                     self.fd_mode_combo.setCurrentIndex(max(0, self.fd_mode_combo.findData(sd.flower_dance_can_dance)))
-                with QSignalBlocker(self.fd_accept_edit):
-                    self.fd_accept_edit.setText(sd.flower_dance_accept)
-                with QSignalBlocker(self.fd_accept_spouse_edit):
-                    self.fd_accept_spouse_edit.setText(sd.flower_dance_accept_spouse)
-                with QSignalBlocker(self.fd_decline_edit):
-                    self.fd_decline_edit.setText(sd.flower_dance_decline)
+                self.fd_accept_composer.set_canonical_text(sd.flower_dance_accept)
+                self.fd_accept_spouse_composer.set_canonical_text(sd.flower_dance_accept_spouse)
+                self.fd_decline_composer.set_canonical_text(sd.flower_dance_decline)
                 self._update_flower_dance_badge()
             elif self._festival_id == "winter25":
                 with QSignalBlocker(self.ws_mode_combo):
                     self.ws_mode_combo.setCurrentIndex(max(0, self.ws_mode_combo.findData(sd.winter_star_participant or "auto")))
                 with QSignalBlocker(self.ws_gifts_edit):
                     self.ws_gifts_edit.setText(", ".join(sd.winter_star_gifts))
-                with QSignalBlocker(self.ws_give_before):
-                    self.ws_give_before.setText(sd.winter_star_give_before)
-                with QSignalBlocker(self.ws_give_after):
-                    self.ws_give_after.setText(sd.winter_star_give_after)
-                with QSignalBlocker(self.ws_receive):
-                    self.ws_receive.setText(sd.winter_star_receive_gift)
+                self.ws_give_before_composer.set_canonical_text(sd.winter_star_give_before)
+                self.ws_give_after_composer.set_canonical_text(sd.winter_star_give_after)
+                self.ws_receive_composer.set_canonical_text(sd.winter_star_receive_gift)
                 self.ws_walkway_warn.setVisible((sx, sy) in WINTER_STAR_CUTSCENE_WALKWAY)
         finally:
             self._loading = False
@@ -1682,8 +1779,9 @@ class FestivalInspector(QWidget):
                     )
                     lay.addWidget(btn, idx_d // 2, idx_d % 2)
 
-            with QSignalBlocker(self.pf_dialogue_edit):
-                self.pf_dialogue_edit.setPlainText(self._pack.special_days.passive_festival_dialogues.get(pf.id, ""))
+            self.pf_dialogue_composer.set_canonical_text(
+                self._pack.special_days.passive_festival_dialogues.get(pf.id, "")
+            )
 
             is_desert = pf.id == "DesertFestival"
             self.desert_vendor_card.setVisible(is_desert)
@@ -1974,18 +2072,33 @@ class FestivalInspector(QWidget):
             return
         self.stagingPreviewRequested.emit(spot.staging[self._selected_staging_idx])
 
-    def _on_fest_dialogue_preview_toggled(self, checked: bool) -> None:
-        text = self.dlg_y2_edit.toPlainText() if (self._year_num == 2 and self.dlg_y2_edit.toPlainText().strip()) else self.dlg_y1_edit.toPlainText()
-        self.dialoguePreviewToggled.emit(checked, text)
+    def _active_dialogue_preview_text(self) -> str:
+        composers = (
+            self.dlg_y1_composer,
+            self.dlg_y2_composer,
+            self.dlg_spouse_composer,
+            self.dlg_roommate_composer,
+        )
+        cur_idx = self.dlg_occ_stack.currentIndex()
+        if 0 <= cur_idx < len(composers):
+            txt = composers[cur_idx].canonical_text()
+            if txt.strip():
+                return txt
+        y2_txt = self.dlg_y2_composer.canonical_text()
+        return y2_txt if (self._year_num == 2 and y2_txt.strip()) else self.dlg_y1_composer.canonical_text()
 
-    def _on_dialogue_edited(self) -> None:
+    def _on_fest_dialogue_preview_toggled(self, checked: bool) -> None:
+        self.dialoguePreviewToggled.emit(checked, self._active_dialogue_preview_text())
+
+    def _on_dialogue_edited(self, _canonical: str = "") -> None:
         if self._loading:
             return
         entry = self._current_entry()
-        y1_text = self.dlg_y1_edit.toPlainText()
-        y2_text = self.dlg_y2_edit.toPlainText()
-        sp_text = self.dlg_spouse_edit.toPlainText()
-        rm_text = self.dlg_roommate_edit.toPlainText()
+        y1_text = self.dlg_y1_composer.canonical_text()
+        y2_text = self.dlg_y2_composer.canonical_text()
+        sp_text = self.dlg_spouse_composer.canonical_text()
+        rm_text = self.dlg_roommate_composer.canonical_text()
+        self._sync_dialogue_occasion_dots()
 
         y1 = replace(entry.year1, dialogue=y1_text)
         if self._year_num == 1:
@@ -2000,13 +2113,13 @@ class FestivalInspector(QWidget):
             y2 = FestivalYearPlan()
         self._commit_entry(replace(entry, year1=y1, year2_override=y2_override, year2=y2))
         if self.fest_preview_dlg_btn.isChecked():
-            self.dialoguePreviewToggled.emit(True, y2_text if (self._year_num == 2 and y2_text.strip()) else y1_text)
+            self.dialoguePreviewToggled.emit(True, self._active_dialogue_preview_text())
 
-    def _on_pf_dialogue_edited(self) -> None:
+    def _on_pf_dialogue_edited(self, _canonical: str = "") -> None:
         if self._loading:
             return
         dlgs = dict(self._pack.special_days.passive_festival_dialogues)
-        txt = self.pf_dialogue_edit.toPlainText()
+        txt = self.pf_dialogue_composer.canonical_text()
         if txt.strip():
             dlgs[self._passive_id] = txt
         else:
@@ -2022,9 +2135,9 @@ class FestivalInspector(QWidget):
             new_sd = replace(
                 sd,
                 flower_dance_can_dance=self.fd_mode_combo.currentData(),
-                flower_dance_accept=self.fd_accept_edit.text(),
-                flower_dance_accept_spouse=self.fd_accept_spouse_edit.text(),
-                flower_dance_decline=self.fd_decline_edit.text(),
+                flower_dance_accept=self.fd_accept_composer.canonical_text(),
+                flower_dance_accept_spouse=self.fd_accept_spouse_composer.canonical_text(),
+                flower_dance_decline=self.fd_decline_composer.canonical_text(),
             )
             self._pack = replace(self._pack, special_days=new_sd)
             self._update_flower_dance_badge()
@@ -2035,9 +2148,9 @@ class FestivalInspector(QWidget):
                 sd,
                 winter_star_participant=str(self.ws_mode_combo.currentData() or "auto"),
                 winter_star_gifts=gifts,
-                winter_star_give_before=self.ws_give_before.text(),
-                winter_star_give_after=self.ws_give_after.text(),
-                winter_star_receive_gift=self.ws_receive.text(),
+                winter_star_give_before=self.ws_give_before_composer.canonical_text(),
+                winter_star_give_after=self.ws_give_after_composer.canonical_text(),
+                winter_star_receive_gift=self.ws_receive_composer.canonical_text(),
             )
             self._pack = replace(self._pack, special_days=new_sd)
             self.packChanged.emit(self._pack)

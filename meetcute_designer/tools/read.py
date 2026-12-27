@@ -14,15 +14,15 @@ READ_SECTIONS = ("summary", *DETAIL_SECTIONS)
 SPEC = ToolSpec(
     "read_character",
     "Read the character. Pass null or 'summary' for the compact overview (already in your context at turn start), "
-    "'full' for everything un-truncated, or one section ('identity', 'dialogue', 'gifts', 'routine', 'events', 'life') "
-    "to inspect full lines, heart event overview, custom gift reactions and routines before revising. "
-    "For lossless detail on a single Heart Event (all triggers, cues, sub-beats, sprite frames, readiness), use inspect_heart_event.",
+    "'full' for everything un-truncated, or one section ('identity', 'dialogue', 'gifts', 'routine', 'events', "
+    "'life', 'movies', 'social', 'festivals', 'mail', 'quests', 'custom_items') before revising. "
+    "Use inspect_heart_event for lossless detail on one Heart Event and audit_character_voice for a cross-tab voice/readiness audit.",
     {
         "type": "object",
         "properties": {
             "section": {
                 "anyOf": [{"type": "string", "enum": list(READ_SECTIONS)}, {"type": "null"}],
-                "description": "null or 'summary' for overview; 'full' or one section name for un-truncated detail.",
+                "description": "null/'summary', 'full', or one section name.",
             },
         },
         "required": ["section"],

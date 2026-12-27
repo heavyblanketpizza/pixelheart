@@ -15,7 +15,7 @@ Compiles:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .event_assets import AnimationClip, EventAssetPack, TempActorSheet
@@ -52,6 +52,82 @@ _POST_EVENT_SCRIPT_ANCHORS: dict[str, tuple[str, str]] = {
     "secretSanta": ("viewport -1000 -1000", "after"),
 }
 
+# Verified live from Stardew Valley 1.6.15 Data/Festivals/spring24.xnb `mainEvent`:
+# `warpFarmers 14 30 0 3 22 1 3 26 1 7 31 0 12 31 0 18 31 0 25 29 3 right 24 25 3`
+FLOWER_DANCE_WARP_FARMERS_TILES: frozenset[tuple[int, int]] = frozenset({
+    (14, 30),
+    (3, 22),
+    (3, 26),
+    (7, 31),
+    (12, 31),
+    (18, 31),
+    (25, 29),
+    (24, 25),
+})
+
+# Verified against all 8 live Stardew Valley 1.6.15 Data/Festivals/*.xnb files.
+# Overwriting any of these keys via `Entries` (instead of `TextOperations`) destroys
+# vanilla festival setup, actor spawning, shops, or minigame exit scripts and soft-locks festivals!
+RESERVED_FESTIVAL_ENTRY_KEYS: frozenset[str] = frozenset({
+    "name",
+    "conditions",
+    "shop",
+    "showmessage",
+    "set-up",
+    "mainevent",
+    "set-up_additionalcharacters",
+    "mainevent_additionalcharacters",
+    "main-event_additionalcharacters",
+    "afteregghunt",
+    "aftericefishing",
+    "afterluausoup",
+    "secretsanta",
+    "abbywin",
+    "dickwin",
+    "otherplayerwin",
+    "event.cs.1862",
+    "???",
+    *(f"governorreaction{i}" for i in range(7)),
+})
+
+
+def is_reserved_festival_entry_key(key: str) -> bool:
+    """Return True if ``key`` would overwrite a reserved vanilla 1.6.15 festival script/control key."""
+    if not isinstance(key, str):
+        return False
+    folded = key.strip().casefold()
+    if not folded:
+        return False
+    base = folded[:-3] if folded.endswith("_y2") else folded
+    return folded in RESERVED_FESTIVAL_ENTRY_KEYS or base in RESERVED_FESTIVAL_ENTRY_KEYS
+
+
+def festival_reserved_entry_issues(pack: RoutinePack) -> list[dict[str, str]]:
+    """Return validation errors for any festival ``extra_dialogue`` key that overwrites a vanilla script."""
+    issues: list[dict[str, str]] = []
+    for fid, entry in pack.festivals.items():
+        if not entry.attends:
+            continue
+        plans: list[tuple[int, Any]] = [(1, entry.year1)]
+        if entry.year2_override:
+            plans.append((2, entry.resolved_year2()))
+        for y_num, plan in plans:
+            for ek, ev in sorted(plan.extra_dialogue.items()):
+                if not str(ev or "").strip():
+                    continue
+                target_ek = ek if (y_num == 1 or ek.endswith("_y2")) else f"{ek}_y2"
+                if is_reserved_festival_entry_key(ek) or is_reserved_festival_entry_key(target_ek):
+                    issues.append({
+                        "level": "error",
+                        "field": f"routine.festivals.{fid}.year{y_num}.extra_dialogue.{ek}",
+                        "message": (
+                            f"Festival '{fid}' extra_dialogue key '{ek}' overwrites a reserved Stardew Valley 1.6 "
+                            "festival cutscene/control script and would soft-lock the festival. Use an NPC-scoped "
+                            "key (such as '<Npc>_y2', '<Npc>_spouse', or 'afterEggHunt_<Npc>') or morning-after dialogue."
+                        ),
+                    })
+    return issues
+
 
 def _resolve_post_event_anchor(post_key: str) -> tuple[str, str]:
     base_key = post_key[:-3] if post_key.endswith("_y2") else post_key
@@ -69,6 +145,7 @@ class CompiledRoutine:
     npc_fields: dict[str, Any]
     dialogue_entries: dict[str, str]
     warnings: tuple[str, ...]
+    marriage_dialogue_entries: dict[str, str] = field(default_factory=dict)
 
 
 def _normalize_dialogue(text: str) -> str:
@@ -481,6 +558,7 @@ def compile_routine_pack(
     files: dict[str, Any] = {}
     npc_fields: dict[str, Any] = {}
     dialogue_entries: dict[str, str] = {}
+    marriage_dialogue_entries: dict[str, str] = {}
     warnings: list[str] = []
 
     clip_lookup: dict[str, AnimationClip] = {}
@@ -663,12 +741,24 @@ def compile_routine_pack(
         if plan_y2.roommate_dialogue.strip():
             fest_entries[f"{npc_id}_roommate_y2"] = _normalize_dialogue(plan_y2.roommate_dialogue)
         for ek, ev in sorted(plan_y1.extra_dialogue.items()):
-            if ev.strip():
-                fest_entries[ek] = _normalize_dialogue(ev)
+            ek_clean = ek.strip()
+            if ek_clean and ev.strip():
+                if is_reserved_festival_entry_key(ek_clean):
+                    warnings.append(
+                        f"Blocked reserved vanilla festival script overwrite '{ek_clean}' in Data/Festivals/{fid} Entries."
+                    )
+                    continue
+                fest_entries[ek_clean] = _normalize_dialogue(ev)
         if entry.year2_override:
             for ek, ev in sorted(plan_y2.extra_dialogue.items()):
-                if ev.strip():
-                    target_ek = ek if ek.endswith("_y2") else f"{ek}_y2"
+                ek_clean = ek.strip()
+                if ek_clean and ev.strip():
+                    target_ek = ek_clean if ek_clean.endswith("_y2") else f"{ek_clean}_y2"
+                    if is_reserved_festival_entry_key(ek_clean) or is_reserved_festival_entry_key(target_ek):
+                        warnings.append(
+                            f"Blocked reserved vanilla festival script overwrite '{target_ek}' in Data/Festivals/{fid} Entries."
+                        )
+                        continue
                     fest_entries[target_ek] = _normalize_dialogue(ev)
 
         setup_y1 = plan_y1.setup
@@ -854,11 +944,12 @@ def compile_routine_pack(
         ("GreenRain", sd.green_rain_dialogue_y1),
         ("GreenRain_2", sd.green_rain_dialogue_y2),
         ("GreenRainFinished", sd.green_rain_finished_dialogue),
-        (f"patio_{npc_id}", sd.patio_dialogue),
     )
     for dkey, dval in special_dialogue_map:
         if dval.strip():
             dialogue_entries[dkey] = _normalize_dialogue(dval)
+    if sd.patio_dialogue.strip():
+        marriage_dialogue_entries[f"patio_{npc_id}"] = _normalize_dialogue(sd.patio_dialogue)
     for k, v in sorted(sd.winter_star_extra_dialogue.items()):
         if k.strip() and v.strip():
             dialogue_entries[k.strip()] = _normalize_dialogue(v)
@@ -875,6 +966,13 @@ def compile_routine_pack(
             "Action": "EditData",
             "Target": f"Characters/Dialogue/{npc_id}",
             "Entries": dict(dialogue_entries),
+        })
+    if marriage_dialogue_entries:
+        patches.append({
+            "LogName": f"{npc_id}: Spouse patio dialogue",
+            "Action": "EditData",
+            "Target": f"Characters/Dialogue/MarriageDialogue{npc_id}",
+            "Entries": dict(marriage_dialogue_entries),
         })
 
     # Desert Festival Calico Egg Vendor Booth -> Data/Shops
@@ -914,4 +1012,5 @@ def compile_routine_pack(
         npc_fields=npc_fields,
         dialogue_entries=dialogue_entries,
         warnings=tuple(warnings),
+        marriage_dialogue_entries=marriage_dialogue_entries,
     )

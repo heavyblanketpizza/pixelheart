@@ -46,6 +46,14 @@ _BREAK = re.compile(r"#\$[be]#")
 _TRAILING = re.compile(r"\s*\$([hsula]|\d+)\s*\Z")
 _GENDER = re.compile(r"\$\{([^{}]*)\}\$")
 _COMMAND_MARKERS = re.compile(r"[$#^|{}\[\]]|%(?:[A-Za-z]|%)")
+_NUMERIC_LT_OR_HEART = re.compile(r"(\d[ \t]*<[ \t]*\d)|<")
+
+
+def _replace_heart_glyph(text):
+    return _NUMERIC_LT_OR_HEART.sub(
+        lambda match: match.group(1) if match.group(1) is not None else "\u2665",
+        text,
+    )
 
 
 def _wrap(text):
@@ -91,6 +99,7 @@ def dialogue_pages(text, farmer="Farmer"):
         segment, portrait = _portrait(segment)
         segment = _GENDER.sub(lambda match: "/".join(re.split(r"[\^¦]", match[1])), segment)
         segment = segment.replace("@", farmer)
+        segment = _replace_heart_glyph(segment)
         raw = bool(_COMMAND_MARKERS.search(segment))
         lines = _wrap(segment)
         starts_conversation = index > 0 and markers[index - 1] == "#$e#"

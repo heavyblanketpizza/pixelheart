@@ -43,18 +43,27 @@ class GiftReactionsDesktopTests(QtTestCase):
         ]
         originals = deepcopy((gifts, records))
         self.page.load(gifts, records)
+        expected_human = {"neutral": "Oh.\nThanks!", "love": "$1 seen#One#Two||$u", "hate": ""}
         for taste, text in gifts["reactions"].items():
             self.assertTrue(self.page.select_taste(taste))
-            self.assertEqual(self.page.text.toPlainText(), text)
+            self.assertEqual(self.page.text.toPlainText(), expected_human[taste])
+            self.assertEqual(self.page.canonical_text(), text)
             if taste == "neutral":
                 self.assertEqual(self.page.box.page_count(), 2)
+                self.page.raw_code_toggle.setChecked(True)
+                self.assertEqual(self.page.text.toPlainText(), text)
+                self.page.raw_code_toggle.setChecked(False)
+                self.assertEqual(self.page.text.toPlainText(), "Oh.\nThanks!")
             elif taste == "hate":
                 self.assertTrue(self.page.problem.isHidden())
                 self.assertIsNotNone(self.page.box.current())
         self.assertFalse(self.page.select_dialogue("intro"))
         for row in records[1:]:
             self.assertTrue(self.page.select_dialogue(row["id"]))
+            self.assertEqual(self.page.canonical_text(), row["text"])
+            self.page.raw_code_toggle.setChecked(True)
             self.assertEqual(self.page.text.toPlainText(), row["text"])
+            self.page.raw_code_toggle.setChecked(False)
         self.page.refresh_catalog()
         self.assertEqual(self.changes, [])
         self.assertEqual(self.page.dump_reactions(), gifts["reactions"])
@@ -226,3 +235,50 @@ class GiftReactionsDesktopTests(QtTestCase):
         self.assertFalse(page.text.isEnabled())
         page.select_gift("309")
         self.assertTrue(page.text.isEnabled())
+
+    def test_context_anchors_human_snippets_and_external_refresh(self):
+        from PySide6.QtTest import QSignalSpy
+
+        page = self.page
+        ctx_spy = QSignalSpy(page.contextChanged)
+        page.load(
+            {"reactions": {"love": ["For me, @?<#$b#Thank you!$h", "You remembered, @!$l"]}},
+            [{"id": "oak-gift", "trigger": "AcceptGift_(O)309", "text": "An acorn, @?$u"}],
+        )
+        self.assertTrue(page.focus_anchor("gifts:reaction:love:reply:1"))
+        self.assertEqual(page.replies.currentRow(), 1)
+        self.assertEqual(page.text.toPlainText(), "You remembered, {Farmer}!")
+        self.assertEqual(page.canonical_text(), "You remembered, @!$l")
+        # Replies list snippets have zero raw Stardew codes
+        for row in range(page.replies.count()):
+            txt = page.replies.item(row).text()
+            self.assertNotIn("@", txt)
+            self.assertNotIn("$h", txt)
+            self.assertNotIn("$l", txt)
+            self.assertNotIn("#$b#", txt)
+
+        frag = page.workspace_context_fragment()
+        self.assertEqual(frag["selected_dialogue_key"], "love")
+        self.assertIn("Love", frag["selected_dialogue_label"])
+        self.assertIn("1/5 tastes", frag["dialogue_coverage"])
+        self.assertGreater(ctx_spy.count(), 0)
+
+        self.assertTrue(page.focus_anchor("dialogue:gift:(O)309"))
+        self.assertEqual(page.workspace_context_fragment()["selected_dialogue_key"], "AcceptGift_(O)309")
+        self.assertEqual(page.text.toPlainText(), "An acorn, {Farmer}?")
+
+        # External refresh preserves active selection & emits zero changed
+        before_changes = len(self.changes)
+        page.refresh_from_external_edit(
+            {
+                "character": {
+                    "name": "Maren",
+                    "gifts": {"reactions": {"love": "Wonderful, @!<$h"}},
+                    "dialogues": [{"id": "oak-gift", "trigger": "AcceptGift_(O)309", "text": "Fresh acorn, @!$h"}],
+                }
+            }
+        )
+        self.assertEqual(len(self.changes), before_changes)
+        self.assertEqual(page.workspace_context_fragment()["selected_dialogue_key"], "AcceptGift_(O)309")
+        self.assertEqual(page.text.toPlainText(), "Fresh acorn, {Farmer}!")
+        self.assertEqual(page.canonical_text(), "Fresh acorn, @!$h")

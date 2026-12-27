@@ -16,7 +16,8 @@ _ROMANCE_ROWS = (0, 1, 2, 3, 7, 8, 11, 12)
 _FORMATS = ("PNG", "JPEG", "WEBP")
 HOME_SIZES = {"residence": (48, 48), "furniture": (32, 32)}
 EVENT_ARTWORK_KINDS = ("event_outfit_sprite", "event_outfit_portrait", "event_prop", "event_temp_actor")
-ARTWORK_KINDS = ("portrait", "sprite", *HOME_SIZES, *EVENT_ARTWORK_KINDS)
+ITEM_ARTWORK_KINDS = ("custom_item",)
+ARTWORK_KINDS = ("portrait", "sprite", *HOME_SIZES, *EVENT_ARTWORK_KINDS, *ITEM_ARTWORK_KINDS)
 _PALETTE_SIZE = 64
 
 
@@ -74,6 +75,19 @@ def artwork_request(
         )
         return (
             f"Draw original pixel art for a farming RPG.\n{description.strip()}\n{layout} "
+            "Use crisp square pixels and a small palette. No labels, text, grid lines or borders.",
+            "1:1",
+        )
+
+    if kind == "custom_item":
+        layout = (
+            "Draw one complete standalone inventory item icon for a 16×16 pixel sprite. "
+            "Show a crisp, readable silhouette in a cozy farming RPG style, centered with roughly "
+            "1 pixel of breathing room on every edge. No border, slot frame, ground shadow, scenery, "
+            "extra views or other objects."
+        )
+        return (
+            f"Draw original pixel art for a farming RPG inventory item icon.\n{description.strip()}\n{layout} "
             "Use crisp square pixels and a small palette. No labels, text, grid lines or borders.",
             "1:1",
         )
@@ -222,6 +236,17 @@ def prepare_artwork(
 ) -> bytes:
     """Pixelate and validate the provider response before preview or import."""
     _check_options(kind, romanceable)
+
+    if kind == "custom_item":
+        with _decode(payload) as source:
+            if source.width < 16 or source.height < 16 or not 0.8 <= (source.width / source.height) <= 1.25:
+                raise SheetError("The image does not fit the 16×16 item icon grid. Request a square icon in the specified layout.")
+            grid = _pixelate(source, (16, 16), kind)
+        with grid:
+            low, high = grid.getchannel("A").getextrema()
+            if (low, high) != (0, 255):
+                raise SheetError("Request a single 16×16 item icon with a clear background.")
+            return encode_png(grid, max_bytes=MAX_ARTWORK_BYTES)
 
     if kind == "event_prop":
         fw, fh = _validated_frame_size(frame_size, (16, 16))

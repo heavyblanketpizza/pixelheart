@@ -2,13 +2,17 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy, QWidget
 
-from meetcute.app import MainWindow, SECTION_INDEX
+from meetcute.app import MainWindow
 from meetcute.pixel_widgets import PortraitFrame
 from meetcute.theme import apply_theme
+from meetcute_core.projects import new_project, save_project
 from tests.qt_support import QtTestCase
 
 
@@ -88,6 +92,75 @@ class ShellPolishTests(QtTestCase):
         self.addCleanup(frame.deleteLater)
         self.assertEqual(frame.sizePolicy().verticalPolicy(), QSizePolicy.Policy.Fixed)
         self.assertEqual(frame.sizePolicy().horizontalPolicy(), QSizePolicy.Policy.Fixed)
+
+    def test_conversation_tabs_compact_mode_fits_without_overflow_at_1020_dock_open(self):
+        self.window.set_sidebar_visible(True, remember=False)
+        self.window.designer.setVisible(True)
+        self.window.open_section("dialogue")
+        self.window.resize(1020, 700)
+        for _ in range(6):
+            self.app.processEvents()
+
+        tabs = self.window.dialogue_tabs
+        tb = tabs.tabBar()
+        self.assertEqual(tabs.objectName(), "conversationTabs")
+        self.assertTrue(bool(tabs.property("compact")))
+        self.assertEqual(
+            [tb.tabText(i) for i in range(tb.count())],
+            ["Daily", "Story", "Spouse", "Gifts", "Movies"],
+        )
+        total_w = max(tb.tabRect(i).right() + 1 for i in range(tb.count()))
+        self.assertLessEqual(tb.sizeHint().width(), 340)
+        self.assertLessEqual(total_w, 340)
+        self.assertLessEqual(total_w, tabs.width())
+
+        # Widening with dock closed restores full titles cleanly
+        self.window.designer.setVisible(False)
+        self.window.resize(1400, 800)
+        for _ in range(6):
+            self.app.processEvents()
+        self.assertFalse(bool(tabs.property("compact")))
+        self.assertEqual(tb.tabText(0), "Everyday dialogue")
+
+    def test_startup_with_project_path_loads_once_and_defers_hidden_maps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = new_project()
+            doc["character"].update(id="maren", name="Maren", internal_name="Maren")
+            proj_path = save_project(doc, Path(tmp) / "maren" / "character.json")
+
+            with (
+                patch.object(MainWindow, "load_document", wraps=MainWindow.load_document, autospec=True) as spy_load,
+                patch("meetcute.routine.studio_page.load_route_map", return_value={"image": None, "note": ""}) as spy_route,
+                patch("meetcute.events.studio_page.StageCanvas.load_map_async") as spy_story_map,
+            ):
+                win = MainWindow(path=proj_path, auto_download_icons=False, preload_story=True)
+                try:
+                    self.app.processEvents()
+                    self.assertEqual(spy_load.call_count, 1)
+                    self.assertEqual(win.document["character"]["name"], "Maren")
+                    self.assertEqual(spy_route.call_count, 0)
+                    self.assertEqual(spy_story_map.call_count, 0)
+
+                    # Data APIs stay consistent before hidden maps flush
+                    self.assertIn("events", win.story.dump())
+                    self.assertIn("routine", win.routine.dump_character_updates())
+                    self.assertEqual(win.routine.workspace_context_fragment()["routine_mode"], "daily")
+
+                    # Opening Routine flushes its deferred map decode
+                    win.open_section("schedule")
+                    self.app.processEvents()
+                    self.assertGreaterEqual(spy_route.call_count, 1)
+
+                    # Opening Story flushes its deferred map & artwork cleanly
+                    win.open_section("story")
+                    self.app.processEvents()
+                    self.assertIsNone(win.story._deferred_map_ref)
+                    self.assertFalse(win.story._deferred_artwork_load)
+                finally:
+                    win.dirty = False
+                    win.close()
+                    win.deleteLater()
+                    self.app.processEvents()
 
 
 if __name__ == "__main__":

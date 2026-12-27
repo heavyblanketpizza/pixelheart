@@ -387,10 +387,15 @@ def event_assets_structure_issues(raw: Any) -> list[dict[str, str]]:
                                 add(f"{prefix}.{step_field}.{s_idx}.repeat", "Frame repeat must be an integer from 1 to 60.")
                 if "schedule_animation_key" in item:
                     anim_key = item["schedule_animation_key"]
-                    if not isinstance(anim_key, str) or (anim_key and not _SAFE_SLUG.fullmatch(anim_key)):
+                    if (
+                        not isinstance(anim_key, str)
+                        or len(anim_key) > 64
+                        or (anim_key and not all(_SAFE_SLUG.fullmatch(part) for part in anim_key.split(".")))
+                    ):
                         add(
                             f"{prefix}.schedule_animation_key",
-                            "Schedule animation key must be empty or use 1-64 ASCII letters, digits, or underscores.",
+                            "Leave the schedule animation key empty or use up to 64 characters. "
+                            "Use ASCII letters, digits, or underscores, with single dots between parts.",
                         )
                 if "schedule_dialogue_mode" in item and item["schedule_dialogue_mode"] not in SCHEDULE_DIALOGUE_MODES:
                     add(

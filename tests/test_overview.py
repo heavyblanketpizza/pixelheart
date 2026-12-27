@@ -2,8 +2,12 @@
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication, QLabel
 
 from meetcute.app import MainWindow, PROGRESS_ROLE, SECTION_INDEX, SECTIONS
@@ -18,6 +22,18 @@ class OverviewTests(QtTestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        self._lib_tmp = tempfile.TemporaryDirectory(prefix="meetcute-overview-lib-")
+        self.addCleanup(self._lib_tmp.cleanup)
+        settings = QSettings(str(Path(self._lib_tmp.name) / "settings.ini"), QSettings.Format.IniFormat)
+        settings_patch = patch("meetcute.game_import.game_import_settings", return_value=settings)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+        lib_patch = patch.dict(os.environ, {
+            "MEETCUTE_LIBRARY": str(Path(self._lib_tmp.name) / "lib"),
+            "MEETCUTE_PROJECTS": str(Path(self._lib_tmp.name) / "projects"),
+        })
+        lib_patch.start()
+        self.addCleanup(lib_patch.stop)
         self.window = MainWindow()
 
     def tearDown(self):
@@ -28,7 +44,7 @@ class OverviewTests(QtTestCase):
     def test_sidebar_uses_player_language_with_overview_first(self):
         titles = [self.window.navigation.item(row).text() for row in range(self.window.navigation.count())]
         self.assertEqual(titles, ["Overview", "About them", "Conversations", "Daily routine", "Gifts",
-                                  "Heart events", "Portraits & sprites", "Home", "Play in Stardew"])
+                                  "Heart events", "Letters & quests", "Portraits & sprites", "Home", "Play in Stardew"])
         self.assertEqual(SECTIONS[0][0], "overview")
         self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["overview"])
 
@@ -47,11 +63,14 @@ class OverviewTests(QtTestCase):
 
     def test_overview_lists_steps_and_opens_them(self):
         overview = self.window.overview
-        self.assertIn("0 of 8 steps complete", overview.steps_text.text())
-        self.assertEqual(len(overview.step_buttons), 8)
+        self.assertIn("0 of 9 steps complete", overview.steps_text.text())
+        self.assertIn("Letters & quests and Home are optional", overview.steps_text.text())
+        self.assertEqual(len(overview.step_buttons), 9)
         self.assertIn("name", overview.next_title.text().lower())
         overview.step_buttons["gifts"].click()
         self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["gifts"])
+        overview.step_buttons["letters"].click()
+        self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["letters"])
         self.window.open_section("overview")
         overview.next_button.click()
         self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["identity"])
@@ -61,7 +80,7 @@ class OverviewTests(QtTestCase):
 
         document = deepcopy(self.window.document)
         character = document["character"]
-        character.update(name="Mira", romanceable=True)
+        character.update(name="Maren", romanceable=True)
         character["gifts"]["love"] = ["(O)72"]
         self.window.load_document(document)
         before = deepcopy(self.window.document)
@@ -70,8 +89,8 @@ class OverviewTests(QtTestCase):
         self.assertEqual(overview.romance_chip.text(), "Romanceable")
         self.assertFalse(any("hearts" in label.text().lower() for label in overview.profile_card.findChildren(QLabel)))
         self.assertFalse(overview.findChildren(HeartMeter))
-        self.assertIn("2 of 8 steps complete", overview.steps_text.text())
-        self.assertEqual(self.window.sidebar_progress.text(), "2/8 steps")
+        self.assertIn("2 of 9 steps complete", overview.steps_text.text())
+        self.assertEqual(self.window.sidebar_progress.text(), "2/9 steps")
         self.assertEqual(self.window.document, before)
 
     def test_overview_shows_blockers_from_checks(self):
@@ -95,7 +114,13 @@ class OverviewTests(QtTestCase):
 
         identity_row = overview.step_rows["identity"]
         dialogue_row = overview.step_rows["dialogue"]
+        letters_row = overview.step_rows["letters"]
         home_row = overview.step_rows["home"]
+
+        self.assertEqual(letters_row.property("state"), "optional")
+        self.assertEqual(letters_row.medallion.state(), "optional")
+        self.assertEqual(letters_row.state_badge.text(), "Optional")
+        self.assertFalse(letters_row.state_badge.isHidden())
 
         self.assertEqual(identity_row.property("state"), "next")
         self.assertEqual(identity_row.medallion.state(), "next")

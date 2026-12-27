@@ -10,13 +10,15 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QSizePolicy, QSplitter, QVBoxLayout, QWidget,
 )
 
+from meetcute_core.anchors import parse_studio_anchor
+from meetcute_core.dialogue_codec import clean_story_snippet
 from meetcute_core.dialogue_keys import build_trigger
-from meetcute_core.dialogue_templates import MAX_DIALOGUES, dialogue_preview
+from meetcute_core.dialogue_templates import MAX_DIALOGUES
 from meetcute_core.exporting import DEFAULT_GIFT_REACTIONS, DIALOGUE_KEY
 from meetcute_core.gift_defaults import SPECIAL_GIFT_IDS
 from meetcute_core.gift_reactions import dialogue_lines, is_gift_dialogue, reaction_lines
 from .craft_icons import taste_icon
-from .dialogue_tools import DialogueBoxPreview, EmotionBar, portrait_frames
+from .dialogue_tools import CodecDialogueBridge, DialogueBoxPreview, EmotionBar, portrait_frames
 from .widgets import button, card, label
 
 
@@ -32,6 +34,7 @@ _BIRTHDAYS = {
 class GiftReactionsPage(QWidget):
     """Taste replies live in gifts. Item and birthday replies keep their dialogue IDs."""
     changed = Signal()
+    contextChanged = Signal()
 
     def __init__(self, project_window=None):
         super().__init__()
@@ -42,6 +45,7 @@ class GiftReactionsPage(QWidget):
         self._names = {}
         self._target = ("love", 0)
         self._lines = []
+        self._loading = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 6, 0, 0)
@@ -105,15 +109,32 @@ class GiftReactionsPage(QWidget):
         self.text = QPlainTextEdit()
         self.text.setAccessibleName("Gift reply")
         self.text.setFixedHeight(88)
-        self.emotion_bar = EmotionBar(self.text)
+        self.text.setMinimumWidth(0)
+        self.emotion_bar = EmotionBar(self.text, human_mode=True, allow_next_talk=False)
         self.emotion_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.emotion_bar.next_talk.hide()
+        self.box = DialogueBoxPreview()
+        self.dialogue_codec = CodecDialogueBridge(
+            self.text,
+            self.emotion_bar,
+            self.box,
+            allow_next_talk=False,
+            on_canonical_changed=self._edit,
+            parent=self,
+        )
+        self.raw_code_toggle = self.dialogue_codec.raw_toggle
         detail.addWidget(self.emotion_bar)
+        detail.addWidget(self.dialogue_codec.raw_banner)
         detail.addWidget(self.text)
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+        meta_row.addWidget(self.dialogue_codec.box_mood_summary, 1)
+        meta_row.addWidget(self.raw_code_toggle, 0, Qt.AlignmentFlag.AlignRight)
+        detail.addLayout(meta_row)
         self.problem = label("", "badge", True)
         self.problem.setProperty("tone", "error")
         detail.addWidget(self.problem)
-        self.box = DialogueBoxPreview()
         detail.addWidget(self.box)
         detail.addStretch()
         split.addWidget(self.editor)
@@ -337,7 +358,7 @@ class GiftReactionsPage(QWidget):
         return ""
 
     def _snippet(self, index):
-        text = " ".join(dialogue_preview(self._lines[index]).split())
+        text = clean_story_snippet(self._lines[index], max_len=64)
         return f"{index + 1}.  {text or 'New reply'}"
 
     def _show_replies(self, position=0):
@@ -354,11 +375,12 @@ class GiftReactionsPage(QWidget):
             self._lines.pop()
             with QSignalBlocker(self.replies):
                 self.replies.takeItem(len(self._lines))
-        with QSignalBlocker(self.text):
-            self.text.setPlainText(self._lines[index] if index >= 0 else "")
+        self.dialogue_codec.load_canonical(self._lines[index] if index >= 0 else "")
         self.emotion_bar.sync_active()
         self._update_controls()
         self.update_preview(reset_page=True)
+        if not self._loading:
+            self.contextChanged.emit()
 
     def _update_controls(self):
         index = self.replies.currentRow()
@@ -379,8 +401,7 @@ class GiftReactionsPage(QWidget):
         self.remove_button.setEnabled(not empty)
         self.up_button.setEnabled(index > 0 and complete)
         self.down_button.setEnabled(index + 1 < len(self._lines) and complete)
-        self.text.setEnabled(not at_limit)
-        self.emotion_bar.setEnabled(not at_limit)
+        self.dialogue_codec.set_enabled(not at_limit)
         if len(self._lines) > 1:
             rows = min(3, len(self._lines))
             self.replies.setFixedHeight(rows * self.replies.sizeHintForRow(0) + 2 * self.replies.frameWidth())
@@ -460,14 +481,15 @@ class GiftReactionsPage(QWidget):
 
     def _edit(self):
         index = self.replies.currentRow()
-        if not self._target or index < 0:
+        if self._loading or not self._target or index < 0:
             return
-        self._lines[index] = self.text.toPlainText()
+        self._lines[index] = self.dialogue_codec.sync_from_editor()
         self._store()
         self.replies.item(index).setText(self._snippet(index))
         self._update_controls()
         self.update_preview(cursor=self.text.textCursor().position())
         self.changed.emit()
+        self.contextChanged.emit()
 
     def _store(self):
         key, _ = self._target
@@ -497,21 +519,94 @@ class GiftReactionsPage(QWidget):
         self.emotion_bar.set_portraits(frames)
         self.box.set_portraits(frames)
 
+    def canonical_text(self) -> str:
+        return self.dialogue_codec.canonical_text()
+
     def update_preview(self, *, reset_page=False, cursor=None):
         document = getattr(self.project_window, "document", {})
         name = document.get("character", {}).get("name", "")
-        text = self.text.toPlainText()
-        if not text.strip() and self._target and not self._values(self._target):
-            text = self._fallback()
-        text, cursor = self._preview_boxes(text, cursor)
-        self.box.set_dialogue(text, name=name, reset_page=reset_page, cursor=cursor)
-
-    @staticmethod
-    def _preview_boxes(text, cursor):
-        # Export turns each newline into a four-character box separator.
-        if cursor is not None:
-            cursor += 3 * text[:cursor].count("\n")
-        return text.replace("\n", "#$b#"), cursor
+        fallback = ""
+        if self._target and not self._values(self._target):
+            fallback = self._fallback()
+        self.dialogue_codec.update_preview(
+            name=name,
+            reset_page=reset_page,
+            cursor_pos=cursor,
+            fallback_text=fallback,
+            newline_as_box=True,
+        )
 
     def _cursor_moved(self):
-        self.box.follow_cursor(*self._preview_boxes(self.text.toPlainText(), self.text.textCursor().position()))
+        self.dialogue_codec.follow_cursor(newline_as_box=True)
+
+    def workspace_context_fragment(self) -> dict:
+        key = self._target[0] if self._target else ""
+        label_text = self.title.text() if self._target else ""
+        authored_tastes = sum(1 for taste in _TASTES if self._values((taste, 0)))
+        return {
+            "selected_dialogue_key": key,
+            "selected_dialogue_label": label_text,
+            "dialogue_coverage": f"{authored_tastes}/5 tastes · {len(self._records)} specific",
+        }
+
+    def focus_anchor(self, anchor) -> bool:
+        parsed = parse_studio_anchor(anchor) if isinstance(anchor, str) else anchor
+        if parsed is None:
+            return False
+        valid = (
+            (parsed.scheme == "dialogue" and parsed.subtab == "gift_reactions")
+            or (parsed.scheme == "gifts" and parsed.action == "reaction")
+        )
+        if not valid:
+            return False
+        target = (parsed.target_id or "").strip()
+        matched = True
+        if target:
+            folded = target.casefold()
+            if folded in _TASTES:
+                matched = self.select_taste(folded)
+            elif self.select_dialogue(target):
+                matched = True
+            elif (target, 0) in self._indices:
+                matched = self._select((target, 0))
+            elif target.startswith("AcceptGift_"):
+                if not self._select((target, 0)):
+                    matched = self.select_gift(target.removeprefix("AcceptGift_"))
+                else:
+                    matched = True
+            else:
+                matched = self.select_gift(target)
+        reply_param = parsed.param("reply")
+        if matched and reply_param.isdigit():
+            reply_idx = int(reply_param)
+            if 0 <= reply_idx < self.replies.count():
+                self.replies.setCurrentRow(reply_idx)
+        return matched
+
+    def refresh_from_external_edit(self, document, *, project_file=None, game_root=None, receipt=None) -> None:
+        del project_file, game_root
+        prev_target = self._target
+        prev_reply = self.replies.currentRow()
+        prev_scroll = self.subjects.verticalScrollBar().value()
+
+        character = document.get("character", {}) if isinstance(document, dict) and isinstance(document.get("character"), dict) else (document if isinstance(document, dict) else {})
+        gifts = character.get("gifts", {}) if isinstance(character, dict) else {}
+        dialogues = character.get("dialogues", []) if isinstance(character, dict) else []
+        if not isinstance(gifts, dict):
+            gifts = {}
+        if not isinstance(dialogues, list):
+            dialogues = []
+
+        self._loading = True
+        try:
+            self.load(gifts, dialogues)
+            if prev_target in self._indices:
+                self.subjects.setCurrentRow(self._indices[prev_target])
+                if 0 <= prev_reply < self.replies.count():
+                    self.replies.setCurrentRow(prev_reply)
+            self.subjects.verticalScrollBar().setValue(prev_scroll)
+            if isinstance(receipt, dict) and receipt.get("anchor"):
+                self.focus_anchor(str(receipt["anchor"]))
+        finally:
+            self._loading = False
+        self.contextChanged.emit()

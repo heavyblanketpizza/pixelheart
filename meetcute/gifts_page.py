@@ -9,21 +9,31 @@ import re
 import sys
 
 from PySide6.QtCore import Qt, Signal, QMimeData, QSize, QPoint, QRect, QRectF, QTimer, QEvent, QSignalBlocker
-from PySide6.QtGui import QDrag, QIcon, QPainter, QColor, QPen
+from PySide6.QtGui import QDrag, QIcon, QImage, QPainter, QColor, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QWidget, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QStackedLayout,
     QLineEdit, QComboBox, QListWidget, QListWidgetItem, QAbstractItemView,
     QFileDialog, QDialogButtonBox, QScrollArea, QSizePolicy, QPlainTextEdit,
-    QStyle, QStyledItemDelegate, QMenu, QToolButton, QWidgetAction,
+    QStyle, QStyledItemDelegate, QMenu, QTabWidget, QToolButton, QWidgetAction,
 )
 
+from meetcute_core.anchors import parse_studio_anchor
 from meetcute_core.catalog import load_catalog, validate_catalog, CatalogValidationError
+from meetcute_core.custom_items import (
+    CustomItem,
+    CustomItemError,
+    resolve_custom_item_path,
+    serialize_custom_items,
+    serialize_custom_recipes,
+    unqualified_custom_item_id,
+)
 from meetcute_core.exporting import ALL_GIFT_TASTES, GIFT_IDS, _gift_id
 from meetcute_core.gift_defaults import SPECIAL_GIFT_IDS, vanilla_gift_tastes
 from meetcute_core.gift_presets import GIFT_PRESETS, RECOMMENDED_GIFT_PRESET_ID, get_gift_preset
 from meetcute_core.item_descriptions import describe_item, game_item_strings
 from meetcute_core.validation import MAX_GIFTS_PER_TASTE
 from .craft_icons import sparkle_icon, taste_icon, taste_pixmap
+from .custom_items_page import CUSTOM_ITEM_CATEGORIES, CustomItemsPage
 from .game_connection import game_connection
 from .widgets import label, button, card
 from .item_icons import ItemIconStore, texture_commands
@@ -35,6 +45,7 @@ from .wiki_gift_loader import WikiGiftDownload
 TASTES = ("love", "like", "dislike", "hate")
 TASTE_KEYS = {"love": "1", "like": "2", "neutral": "0", "dislike": "3", "hate": "4"}
 PERSONAL_ROLE = Qt.ItemDataRole.UserRole + 1
+SIGNATURE_ROLE = Qt.ItemDataRole.UserRole + 2
 _DISPLAY_NAMES = {
     "685": "Bait", "SpecificBait": "Targeted Bait",
     "DriedFruit": "Dried Fruit", "DriedMushrooms": "Dried Mushrooms",
@@ -48,6 +59,17 @@ VANILLA_FILE = Path(__file__).resolve().parent.parent / "meetcute_core" / "data"
 
 def vanilla_catalog():
     return validate_catalog(json.loads(VANILLA_FILE.read_text(encoding="utf-8")))
+
+
+def _custom_item_category_name(item: CustomItem) -> str:
+    for label_text, cat_int, _ in CUSTOM_ITEM_CATEGORIES:
+        if cat_int == item.category:
+            return label_text
+    if item.item_type == "Cooking":
+        return "Cooking"
+    if item.item_type == "Minerals":
+        return "Gem"
+    return "Keepsake / Misc"
 
 
 def _tooltip_text(text):
@@ -127,6 +149,15 @@ def _wrap_tile_lines(text, metrics, max_width, max_lines):
     return result
 
 
+def _tile_display_lines(text, metrics, max_width, *, is_signature=False):
+    """Wrap tile text to at most 2 lines, keeping signature subtitles crisp and non-eliding."""
+    if is_signature and "\n" in text:
+        head, tail = text.split("\n", 1)
+        if tail.strip().casefold() == "signature item":
+            text = f"{head}\nSignature"
+    return _wrap_tile_lines(text, metrics, max_width, 2)
+
+
 class GiftTileDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         return self.parent().gridSize() - QSize(4, 4)
@@ -181,7 +212,8 @@ class GiftTileDelegate(QStyledItemDelegate):
             text_w = max(8, rect.width() - 6)
             text_y = rect.top() + top_pad + icon_size.height() + 3
             line_h = metrics.lineSpacing()
-            lines = _wrap_tile_lines(text, metrics, text_w, 2)
+            is_signature = bool(index.data(SIGNATURE_ROLE))
+            lines = _tile_display_lines(text, metrics, text_w, is_signature=is_signature)
             if not enabled:
                 color = QColor(COLORS["disabled"])
             elif selected:
@@ -189,11 +221,12 @@ class GiftTileDelegate(QStyledItemDelegate):
             else:
                 fg = index.data(Qt.ItemDataRole.ForegroundRole)
                 color = fg.color() if hasattr(fg, "color") else (fg if isinstance(fg, QColor) else QColor(COLORS["text"]))
-            painter.setPen(color)
+            subtitle_color = QColor(COLORS["gold_ink"]) if (is_signature and enabled and not selected) else color
             for idx, line_text in enumerate(lines):
                 line_rect = QRect(text_x, text_y + idx * line_h, text_w, line_h)
                 if line_rect.top() > rect.bottom():
                     break
+                painter.setPen(subtitle_color if (is_signature and idx == 1) else color)
                 painter.drawText(line_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, line_text)
         painter.restore()
 
@@ -513,10 +546,21 @@ class GiftsPage(QWidget):
     changed = Signal()
     download_stopped = Signal()
     catalog_changed = Signal()
+    contextChanged = Signal()
+    openDesignerRequested = Signal(str)
+    generateItemArtworkRequested = Signal(str, str)
+    createUnlockLetterRequested = Signal(str, str)
+
+    _SUBTAB_KEYS = ("tastes", "custom_items")
 
     def __init__(self, *, auto_download=False):
         super().__init__()
         self.auto_download = auto_download
+        self._loading = False
+        self._document_ref = None
+        self._character_ref = None
+        self._project_file: Path | None = None
+        self._game_root: Path | None = None
         self.wiki_worker = None
         self._wiki_attempted = set()
         self._wiki_pending = set()
@@ -548,11 +592,25 @@ class GiftsPage(QWidget):
         self.narrow = False
         self.items = {}
         self.names = {}
+        self._custom_items_by_key: dict[str, CustomItem] = {}
+        self._custom_item_aliases: dict[str, str] = {}
+        self._custom_search_text: dict[str, str] = {}
+        self._custom_item_icons: dict[tuple[str, int], QIcon] = {}
         self._undo_action = None
         self._undo_stack = deque(maxlen=60)
 
-        self.pages = QStackedLayout(self)
-        self.pages.setContentsMargins(0, 0, 0, 10)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 10)
+        outer.setSpacing(0)
+
+        self.subtabs = QTabWidget()
+        self.subtabs.setDocumentMode(True)
+        self.subtabs.setAccessibleName("Gifts tabs")
+        outer.addWidget(self.subtabs, 1)
+
+        self.tastes_tab = QWidget()
+        self.pages = QStackedLayout(self.tastes_tab)
+        self.pages.setContentsMargins(0, 6, 0, 0)
         self.board = QWidget()
         self.pages.addWidget(self.board)
         root = QVBoxLayout(self.board)
@@ -562,8 +620,186 @@ class GiftsPage(QWidget):
         self._build_groups(root)
         self._build_actions(root)
         self._build_presets()
+
+        self.custom_items = CustomItemsPage()
+        self.custom_items.setMinimumHeight(460)
+        self.custom_items.changed.connect(self._on_custom_items_changed)
+        self.custom_items.contextChanged.connect(self.contextChanged)
+        self.custom_items.openDesignerRequested.connect(self.openDesignerRequested)
+        self.custom_items.generateItemArtworkRequested.connect(self.generateItemArtworkRequested)
+        self.custom_items.createUnlockLetterRequested.connect(self.createUnlockLetterRequested)
+
+        self.subtabs.addTab(self.tastes_tab, "Gift tastes")
+        self.subtabs.addTab(self.custom_items, "Signature items && recipes")
+        self.subtabs.currentChanged.connect(self._on_subtab_changed)
+
         self._refresh_taste_icons()
         self._index_catalog()
+
+    def active_subtab(self) -> str:
+        idx = self.subtabs.currentIndex()
+        return self._SUBTAB_KEYS[idx] if 0 <= idx < len(self._SUBTAB_KEYS) else "tastes"
+
+    def set_active_subtab(self, tab: str) -> None:
+        key = str(tab or "").strip().casefold()
+        target = 1 if key in ("custom_items", "items", "signature_items") else 0
+        if self.subtabs.currentIndex() != target:
+            self.subtabs.setCurrentIndex(target)
+
+    def _on_subtab_changed(self, _index: int) -> None:
+        if not self._loading:
+            self.contextChanged.emit()
+
+    def set_artwork_enabled(self, enabled: bool) -> None:
+        self.custom_items.set_artwork_enabled(enabled)
+
+    def flush_pending_assets(self, project_root, *, document=None) -> int:
+        return self.custom_items.flush_pending_assets(project_root, document=document)
+
+    def dump_custom_items(self) -> list[dict]:
+        return serialize_custom_items(self.custom_items._items)
+
+    def dump_custom_recipes(self) -> list[dict]:
+        return serialize_custom_recipes(self.custom_items._recipes)
+
+    def apply_custom_items_to_character(self, character: dict) -> None:
+        if not isinstance(character, dict):
+            return
+        if self.custom_items._items or "custom_items" in character:
+            character["custom_items"] = self.dump_custom_items()
+        if self.custom_items._recipes or "custom_recipes" in character:
+            character["custom_recipes"] = self.dump_custom_recipes()
+
+    def _sync_custom_item_gift_conflicts(self) -> bool:
+        """Keep ``self.assignments`` and ``character['gifts']`` free of conflicting custom item tastes."""
+        changed = False
+        for item in self.custom_items._items:
+            chosen_taste = item.gift_taste
+            tokens = {
+                item.id,
+                item.slug,
+                f"custom:{item.slug}",
+                f"{{{{ModId}}}}_{item.slug}",
+                f"(O){{{{ModId}}}}_{item.slug}",
+            }
+            try:
+                tokens.add(unqualified_custom_item_id(item.slug))
+            except CustomItemError:
+                pass
+            for taste_key in ALL_GIFT_TASTES:
+                if taste_key == chosen_taste:
+                    continue
+                bucket = self.assignments.get(taste_key, [])
+                filtered = [val for val in bucket if str(val).strip() not in tokens]
+                if len(filtered) != len(bucket):
+                    self.assignments[taste_key] = filtered
+                    changed = True
+                orig_bucket = self.original.get(taste_key)
+                if isinstance(orig_bucket, list):
+                    orig_filtered = [val for val in orig_bucket if str(val).strip() not in tokens]
+                    if len(orig_filtered) != len(orig_bucket):
+                        self.original[taste_key] = orig_filtered
+        if isinstance(self._character_ref, dict):
+            self.apply_custom_items_to_character(self._character_ref)
+            if changed:
+                gifts = self._character_ref.get("gifts")
+                if isinstance(gifts, dict):
+                    gifts.update(self.dump())
+        return changed
+
+    def _index_custom_items(self) -> bool:
+        """Index authored signature items by canonical ID and alias formats."""
+        had_items = bool(self._custom_items_by_key)
+        for old_key in self._custom_items_by_key:
+            self._item_info.pop(old_key, None)
+        self._custom_items_by_key.clear()
+        self._custom_item_aliases.clear()
+        self._custom_search_text.clear()
+        self._custom_item_icons.clear()
+
+        custom_items = getattr(self, "custom_items", None)
+        items = list(custom_items._items) if custom_items is not None else []
+        for item in items:
+            slug = str(item.slug or "").strip()
+            try:
+                canon = unqualified_custom_item_id(slug)
+            except CustomItemError:
+                canon = f"{{{{ModId}}}}_{slug}" if slug else f"custom:{item.id}"
+            self._custom_items_by_key[canon] = item
+            self._item_info.pop(canon, None)
+            self._custom_item_aliases[canon] = canon
+            self._custom_item_aliases[f"(O){canon}"] = canon
+            if slug:
+                self._custom_item_aliases[f"custom:{slug}"] = canon
+                self._custom_item_aliases[f"{{{{ModId}}}}_{slug}"] = canon
+                self._custom_item_aliases[f"(O){{{{ModId}}}}_{slug}"] = canon
+                if slug not in self.items:
+                    self._custom_item_aliases[slug] = canon
+            if item.id and item.id not in self.items:
+                self._custom_item_aliases[item.id] = canon
+            display_name = (item.display_name or slug or item.id).strip()
+            self._custom_search_text[canon] = (
+                f"{display_name} {slug} {canon} (O){canon} custom:{slug} signature item".casefold()
+            )
+        return bool(self._custom_items_by_key) or had_items
+
+    def _custom_item_icon(self, key: str, item: CustomItem, size: int) -> QIcon:
+        cache_key = (key, int(size))
+        cached = self._custom_item_icons.get(cache_key)
+        if cached is not None:
+            return cached
+
+        sprite_img: QImage | None = None
+        if self._project_file is not None and item.sprite_ref is not None:
+            try:
+                sprite_path = resolve_custom_item_path(self._project_file.parent, item.sprite_ref)
+            except (CustomItemError, OSError, ValueError):
+                sprite_path = None
+            if sprite_path is not None and sprite_path.is_file():
+                loaded = QImage(str(sprite_path))
+                if not loaded.isNull():
+                    sprite_img = loaded
+
+        if sprite_img is None:
+            pending_pngs = getattr(self.custom_items, "_pending_pngs", None)
+            raw_bytes = pending_pngs.get(item.id) if isinstance(pending_pngs, dict) else None
+            if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                loaded = QImage.fromData(bytes(raw_bytes), "PNG")
+                if not loaded.isNull():
+                    sprite_img = loaded
+
+        if sprite_img is not None:
+            icon = QIcon()
+            base_pixmap = QPixmap.fromImage(sprite_img)
+            for px_size in dict.fromkeys((16, 32, max(16, int(size)))):
+                scaled = base_pixmap.scaled(
+                    px_size,
+                    px_size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.FastTransformation,
+                )
+                icon.addPixmap(scaled)
+        else:
+            record = {
+                "id": key,
+                "name": (item.display_name or item.slug or key).strip(),
+                "category": item.category,
+            }
+            icon = self.icon_store.icon(record, size=size)
+
+        self._custom_item_icons[cache_key] = icon
+        return icon
+
+    def _on_custom_items_changed(self) -> None:
+        if self._loading:
+            return
+        custom_changed = self._index_custom_items()
+        tastes_updated = self._sync_custom_item_gift_conflicts()
+        if tastes_updated or custom_changed:
+            self.render()
+        self.catalog_changed.emit()
+        self.changed.emit()
+        self.contextChanged.emit()
 
     def _build_toolbar(self, root):
         self.toolbar = QHBoxLayout()
@@ -705,7 +941,7 @@ class GiftsPage(QWidget):
             self.headings[taste].setFocus()
 
     def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Escape:
+        if event.key() == Qt.Key.Key_Escape and self.active_subtab() == "tastes":
             if self.pages.currentWidget() == self.preset_preview:
                 self.show_board()
             elif self.expanded:
@@ -771,6 +1007,9 @@ class GiftsPage(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        compact_tab_label = "Signature items" if self.width() < 560 else "Signature items && recipes"
+        if self.subtabs.tabText(1) != compact_tab_label:
+            self.subtabs.setTabText(1, compact_tab_label)
         narrow = self.width() < 590
         if narrow != self.narrow:
             self.narrow = narrow
@@ -868,6 +1107,7 @@ class GiftsPage(QWidget):
             self.undo_button.setEnabled(bool(self._undo_stack))
             self.render()
             self.changed.emit()
+            self.contextChanged.emit()
 
     def _build_presets(self):
         self.preset_preview = QWidget()
@@ -926,6 +1166,7 @@ class GiftsPage(QWidget):
         self._reset_undo()
         self._search_timer.stop()
         self._search_debouncing = False
+        self.set_active_subtab("tastes")
         self.pages.setCurrentWidget(self.board)
         if self.expanded:
             self.expand_group(None)
@@ -1029,6 +1270,7 @@ class GiftsPage(QWidget):
             self.expand_group(None)
         self.render(selected=[changes[0][0]])
         self.changed.emit()
+        self.contextChanged.emit()
         return True
 
     def _index_catalog(self):
@@ -1076,6 +1318,7 @@ class GiftsPage(QWidget):
         self.catalog_notice.setToolTip("\n".join(warnings) if show_notice else "")
         self.catalog_notice.setVisible(show_notice)
         self.icon_store.prepare(self.catalog["items"])
+        self._index_custom_items()
         self._indexed = True
         self.update_icon_status()
         self.render()
@@ -1190,9 +1433,13 @@ class GiftsPage(QWidget):
         return self.wiki_worker is not None
 
     def item_icon(self, value):
-        record = self.items.get(self.key(value), {"id": self.key(value), "name": value, "category": 0})
+        key = self.key(value)
         dpr = max(1.0, float(self.devicePixelRatioF()))
         size = 64 if dpr >= 1.5 else 32
+        custom = self._custom_items_by_key.get(key)
+        if custom is not None:
+            return self._custom_item_icon(key, custom, size)
+        record = self.items.get(key, {"id": key, "name": value, "category": 0})
         return self.icon_store.icon(record, size=size)
 
     def import_icons(self):
@@ -1206,10 +1453,14 @@ class GiftsPage(QWidget):
 
     def key(self, value):
         value = value.strip()
+        if value in self._custom_item_aliases:
+            return self._custom_item_aliases[value]
         if value.startswith("(O)"):
-            return value[3:]
+            inner = value[3:]
+            return self._custom_item_aliases.get(inner, inner)
         if value.startswith("id:"):
-            return value[3:]
+            inner = value[3:]
+            return self._custom_item_aliases.get(inner, inner)
         if value.startswith("tag:"):
             return value
         if value in self.items:
@@ -1221,7 +1472,10 @@ class GiftsPage(QWidget):
 
     def item_names(self):
         """Return ID-keyed display names, including disambiguated catalog entries."""
-        return self._item_names.copy()
+        names = self._item_names.copy()
+        for key, item in self._custom_items_by_key.items():
+            names[key] = (item.display_name or item.slug or key).strip()
+        return names
 
     def _refresh_descriptions(self):
         strings = game_item_strings(game_connection().content_root())
@@ -1236,6 +1490,15 @@ class GiftsPage(QWidget):
 
     def item_tooltip(self, key, warning=""):
         """One hover card for this object, independent of which group it is in."""
+        custom = self._custom_items_by_key.get(key)
+        if custom is not None:
+            display_name = (custom.display_name or custom.slug or key).strip()
+            description = (custom.description or "Custom signature item for this character.").strip()
+            origin = "Signature item"
+            self._item_info[key] = (origin, description)
+            category = _custom_item_category_name(custom)
+            note = " · ".join(filter(None, (origin, warning)))
+            return _gift_tip(display_name, category, description, note)
         if key not in self._item_info:
             self._item_info[key] = describe_item(key, self.items.get(key, {}), self._strings)
         origin, description = self._item_info[key]
@@ -1244,7 +1507,11 @@ class GiftsPage(QWidget):
         return _gift_tip(self._item_names.get(key, key), category, description, note)
 
     def title(self, value):
-        return self._item_names.get(self.key(value), value)
+        key = self.key(value)
+        custom = self._custom_items_by_key.get(key)
+        if custom is not None:
+            return (custom.display_name or custom.slug or value).strip()
+        return self._item_names.get(key, value)
 
     def memberships(self):
         """Return only the character's choices, including explicit Neutral."""
@@ -1259,11 +1526,15 @@ class GiftsPage(QWidget):
         return resolved
 
     def _tile(self, key, value, taste, chosen):
-        known = key in self.items
+        custom = self._custom_items_by_key.get(key)
+        known = key in self.items or custom is not None
         name = self.title(value)
         if key.startswith("tag:"):
             caption = name
             detail = "Context tag · This choice applies to all gifts matching the tag."
+        elif custom is not None:
+            caption = name + "\nSignature item"
+            detail = "Signature item" + (" · Your choice" if chosen else "")
         elif not known:
             caption = name + " · not in catalog"
             detail = "Kept from an earlier item list. Load the matching list or reset this choice."
@@ -1281,6 +1552,7 @@ class GiftsPage(QWidget):
         item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         item.setData(Qt.ItemDataRole.UserRole, value)
         item.setData(PERSONAL_ROLE, chosen)
+        item.setData(SIGNATURE_ROLE, custom is not None)
         spoken_taste = taste.title() if chosen or key in self.game_defaults else "Default taste unknown"
         item.setData(Qt.ItemDataRole.AccessibleTextRole, ", ".join(filter(None, (name, spoken_taste, detail))))
         if key.startswith("tag:"):
@@ -1306,19 +1578,29 @@ class GiftsPage(QWidget):
         # Put personal choices first and keep missing IDs editable. Unknown imported
         # items share the left column but have no assumed Neutral preference.
         values = {self.key(v): v for group in self.assignments.values() for v in group}
-        missing = {key for key in values if key not in self.items and not key.startswith("tag:")}
+        missing = {
+            key for key in values
+            if key not in self.items and key not in self._custom_items_by_key and not key.startswith("tag:")
+        }
         totals = Counter()
         matches = {}
         special = []
         for key in dict.fromkeys((*values, *self.items)):
             record = self.items.get(key)
+            custom = self._custom_items_by_key.get(key)
             taste = choices.get(key, resolved.get(key, "neutral"))
             is_special = key in SPECIAL_GIFT_IDS and key not in choices
             if not is_special:
                 totals[taste] += 1
-            if category and (not record or record["category_name"] != category):
+            item_category = (
+                record["category_name"]
+                if record
+                else (_custom_item_category_name(custom) if custom is not None else "")
+            )
+            if category and item_category != category:
                 continue
-            if query and not all(word in self._search_text.get(key, key.casefold()) for word in query):
+            search_haystack = self._search_text.get(key) or self._custom_search_text.get(key, key.casefold())
+            if query and not all(word in search_haystack for word in query):
                 continue
             if is_special:
                 if filtered:
@@ -1390,6 +1672,8 @@ class GiftsPage(QWidget):
             name = self.title(values[0])
             if locked:
                 detail = "Special gift · Fixed by game"
+            elif keys[0] in self._custom_items_by_key:
+                detail = active.taste.title() + " · Signature item"
             elif not chosen and keys[0] not in self.game_defaults:
                 detail = "Default unknown"
             else:
@@ -1467,20 +1751,160 @@ class GiftsPage(QWidget):
             self.expand_group(None)
         self.render(selected=[self.key(v) for v in values])
         self.changed.emit()
+        self.contextChanged.emit()
         return True
 
-    def load(self, gifts):
+    def load(self, gifts, *, force_render=False):
         self._reset_undo()
         new_assignments = {taste: list(gifts.get(taste, [])) for taste in ALL_GIFT_TASTES}
         same_assignments = self._rendered and new_assignments == self.assignments
         self.original = deepcopy(gifts)
         self.assignments = new_assignments
-        if not same_assignments:
+        if not same_assignments or force_render:
             if self.expanded:
                 self.expand_group(None)
             self.render()
         if self.pages.currentWidget() == self.preset_preview:
             self.refresh_preset()
+
+    def load_document(self, document, *, project_file=None, game_root=None) -> None:
+        """Load both Gift tastes and Signature items & recipes from a project document."""
+        self._loading = True
+        try:
+            self._document_ref = document if isinstance(document, dict) else {}
+            if isinstance(self._document_ref.get("character"), dict):
+                self._character_ref = self._document_ref["character"]
+                doc_arg = self._document_ref
+            else:
+                self._character_ref = self._document_ref
+                doc_arg = {"character": self._character_ref}
+            self._project_file = Path(project_file) if project_file else None
+            self._game_root = Path(game_root) if game_root else None
+            self.custom_items.load_document(
+                doc_arg,
+                project_file=self._project_file,
+                game_root=self._game_root,
+            )
+            custom_changed = self._index_custom_items()
+            gifts = self._character_ref.get("gifts", {}) if isinstance(self._character_ref, dict) else {}
+            self.load(gifts if isinstance(gifts, dict) else {}, force_render=custom_changed)
+        finally:
+            self._loading = False
+        self.contextChanged.emit()
+
+    def workspace_context_fragment(self) -> dict:
+        counts = {taste: len(self.assignments.get(taste, [])) for taste in TASTES}
+        gift_summary = (
+            f"{counts['love']} loved · {counts['like']} liked · "
+            f"{counts['dislike']} disliked · {counts['hate']} hated"
+        )
+        ci_frag = self.custom_items.workspace_context_fragment()
+        return {
+            "subtab": self.active_subtab(),
+            "gift_summary": gift_summary,
+            "selected_custom_item_id": str(ci_frag.get("selected_custom_item_id", "") or ""),
+            "selected_custom_item_name": str(ci_frag.get("selected_custom_item_name", "") or ""),
+            "custom_item_count": int(ci_frag.get("custom_item_count", 0)),
+        }
+
+    def focus_anchor(self, anchor) -> bool:
+        parsed = parse_studio_anchor(anchor) if isinstance(anchor, str) else anchor
+        if parsed is None:
+            return False
+        if parsed.scheme == "item":
+            self.set_active_subtab("custom_items")
+            return self.custom_items.focus_anchor(parsed)
+        if parsed.scheme == "gifts" and (parsed.action == "taste" or parsed.subtab == "tastes"):
+            self.set_active_subtab("tastes")
+            self.pages.setCurrentWidget(self.board)
+            taste = parsed.param("taste")
+            item_id = (parsed.target_id or "").strip()
+            if item_id:
+                target_key = self.key(item_id)
+                if self.search.text() or self.filter.currentIndex() != 0:
+                    with QSignalBlocker(self.search), QSignalBlocker(self.filter):
+                        self.search.clear()
+                        self.filter.setCurrentIndex(0)
+                    self.render()
+                search_groups = [self.groups[taste]] if taste in self.groups else list(self.groups.values())
+                for group in search_groups:
+                    for row in range(group.count()):
+                        entry = group.item(row)
+                        if self.key(entry.data(Qt.ItemDataRole.UserRole)) == target_key:
+                            group.clearSelection()
+                            group.setCurrentItem(entry)
+                            entry.setSelected(True)
+                            group.scrollToItem(entry)
+                            if self.isVisible():
+                                group.setFocus()
+                            return True
+                # Fallback search across all taste buckets if item moved to another taste
+                for group in self.groups.values():
+                    for row in range(group.count()):
+                        entry = group.item(row)
+                        if self.key(entry.data(Qt.ItemDataRole.UserRole)) == target_key:
+                            group.clearSelection()
+                            group.setCurrentItem(entry)
+                            entry.setSelected(True)
+                            group.scrollToItem(entry)
+                            if self.isVisible():
+                                group.setFocus()
+                            return True
+                return False
+            if taste in self.groups:
+                if self.isVisible():
+                    self.groups[taste].setFocus()
+                return True
+            return True
+        return False
+
+    def refresh_from_external_edit(self, document, *, project_file=None, game_root=None, receipt=None) -> None:
+        """Refresh Gift tastes and Signature items after an AI/external edit without jarring resets."""
+        prev_tab = self.active_subtab()
+        prev_scrolls = {t: g.verticalScrollBar().value() for t, g in self.groups.items()}
+        self._loading = True
+        try:
+            self._document_ref = document if isinstance(document, dict) else {}
+            if isinstance(self._document_ref.get("character"), dict):
+                self._character_ref = self._document_ref["character"]
+                doc_arg = self._document_ref
+            else:
+                self._character_ref = self._document_ref
+                doc_arg = {"character": self._character_ref}
+            if project_file is not None:
+                self._project_file = Path(project_file)
+            if game_root is not None:
+                self._game_root = Path(game_root)
+
+            self.custom_items.refresh_from_external_edit(
+                doc_arg,
+                project_file=self._project_file,
+                game_root=self._game_root,
+                receipt=None,
+            )
+            custom_changed = self._index_custom_items()
+
+            gifts = self._character_ref.get("gifts", {}) if isinstance(self._character_ref, dict) else {}
+            if not isinstance(gifts, dict):
+                gifts = {}
+            new_assignments = {taste: list(gifts.get(taste, [])) for taste in ALL_GIFT_TASTES}
+            self.original = deepcopy(gifts)
+            if not self._rendered or new_assignments != self.assignments or custom_changed:
+                self.assignments = new_assignments
+                self.render()
+            if self.pages.currentWidget() == self.preset_preview:
+                self.refresh_preset()
+            for taste, val in prev_scrolls.items():
+                self.groups[taste].verticalScrollBar().setValue(val)
+
+            self.set_active_subtab(prev_tab)
+            if isinstance(receipt, dict) and receipt.get("anchor"):
+                parsed = parse_studio_anchor(str(receipt["anchor"]))
+                if parsed is not None and parsed.scheme in ("gifts", "item"):
+                    self.focus_anchor(parsed)
+        finally:
+            self._loading = False
+        self.contextChanged.emit()
 
     def dump(self):
         """Save personal tastes only. Conversations owns any reaction fields."""

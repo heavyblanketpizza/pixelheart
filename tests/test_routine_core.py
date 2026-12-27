@@ -9,7 +9,7 @@ import zipfile
 from PIL import Image
 
 from meetcute_core.event_assets import AnimationClip, EventAssetPack, EventOutfit, FrameStep, TempActorSheet
-from meetcute_core.exporting import build_mod_archive, validate_character
+from meetcute_core.exporting import ExportValidationError, build_mod_archive, validate_character
 from meetcute_core.projects import new_project
 from meetcute_core.routine import (
     ACTIVE_FESTIVAL_DEFS,
@@ -27,9 +27,6 @@ from meetcute_core.routine import (
     ScheduleStop,
     SpecialDaysPlan,
     is_v2_routine,
-    new_routine_pack,
-    new_schedule_rule,
-    new_schedule_stop,
     parse_routine,
     routine_structure_issues,
     serialize_routine,
@@ -38,8 +35,9 @@ from meetcute_core.routine_compiler import (
     compile_animation_description,
     compile_festival_staging_command,
     compile_routine_pack,
-    compile_schedule_rule,
     compile_schedule_stop,
+    festival_reserved_entry_issues,
+    is_reserved_festival_entry_key,
 )
 from meetcute_core.routine_migration import migrate_character_to_routine, sync_legacy_schedule_fields
 from meetcute_core.routine_sim import (
@@ -506,6 +504,156 @@ class RoutineCoreTests(unittest.TestCase):
                 self.assertIn("Data/animationDescriptions", cp_targets)
                 self.assertIn("Data/Festivals/spring13", cp_targets)
                 self.assertIn("Data/Shops", cp_targets)
+
+    def test_reserved_festival_script_keys_are_blocked_while_npc_scoped_keys_survive(self):
+        # Reserved vanilla 1.6.15 cutscene/control keys MUST be rejected
+        for reserved in (
+            "afterEggHunt",
+            "afterEggHunt_y2",
+            "afterIceFishing",
+            "afterIceFishing_y2",
+            "mainEvent",
+            "mainEvent_y2",
+            "set-up",
+            "set-up_y2",
+            "Set-Up_additionalCharacters",
+            "Set-Up_additionalCharacters_y2",
+            "MainEvent_additionalCharacters",
+            "MainEvent_additionalCharacters_y2",
+            "Main-Event_additionalCharacters",
+            "Main-Event_additionalCharacters_y2",
+            "conditions",
+            "name",
+            "shop",
+            "shop_y2",
+            "secretSanta",
+            "secretSanta_y2",
+            "afterLuauSoup",
+            "governorReaction0",
+            "AbbyWin",
+            "DickWin",
+            "OtherPlayerWin",
+        ):
+            with self.subTest(reserved=reserved):
+                self.assertTrue(is_reserved_festival_entry_key(reserved))
+
+        # Safe NPC-scoped festival dialogue keys MUST remain allowed
+        for safe in (
+            "MeetCute.Clara_Clara",
+            "MeetCute.Clara_Clara_y2",
+            "MeetCute.Clara_Clara_spouse",
+            "MeetCute.Clara_Clara_roommate",
+            "afterEggHunt_MeetCute.Clara_Clara",
+            "afterIceFishing_MeetCute.Clara_Clara",
+        ):
+            with self.subTest(safe=safe):
+                self.assertFalse(is_reserved_festival_entry_key(safe))
+
+        npc_id = "MeetCute.Clara_Clara"
+        pack = RoutinePack(
+            rules=(
+                ScheduleRule(
+                    id="r_sp",
+                    name="Spring",
+                    trigger_kind="season",
+                    season="spring",
+                    stops=(ScheduleStop(id="s1", time=800, location="Town", x=32, y=62, facing="down"),),
+                ),
+            ),
+            festivals={
+                "spring13": ActiveFestivalEntry(
+                    festival_id="spring13",
+                    attends=True,
+                    year1=FestivalYearPlan(
+                        setup=FestivalSpot(x=32, y=62, facing="down"),
+                        dialogue="Egg hunt time!",
+                        extra_dialogue={
+                            "afterEggHunt": "Would overwrite award cutscene!",
+                            "mainEvent": "Would overwrite mainEvent!",
+                            f"afterEggHunt_{npc_id}": "Safe NPC-scoped post-hunt line!",
+                        },
+                    ),
+                    year2_override=True,
+                    year2=FestivalYearPlan(
+                        setup=FestivalSpot(x=33, y=62, facing="down"),
+                        dialogue="Year 2 egg hunt!",
+                        extra_dialogue={
+                            "set-up": "Would overwrite set-up_y2!",
+                            "Set-Up_additionalCharacters": "Would wipe vanilla actors!",
+                        },
+                    ),
+                ),
+                "winter8": ActiveFestivalEntry(
+                    festival_id="winter8",
+                    attends=True,
+                    year1=FestivalYearPlan(
+                        setup=FestivalSpot(x=68, y=20, facing="down"),
+                        extra_dialogue={"afterIceFishing": "Would soft-lock ice fishing!"},
+                    ),
+                ),
+            },
+        )
+
+        # Direct compile_routine_pack MUST strip reserved keys from Entries and emit warnings
+        char = new_project()["character"]
+        char.update(name="Clara", internal_name="Clara", routine=serialize_routine(pack))
+        compiled = compile_routine_pack(char, pack, npc_id=npc_id, mod_id="MeetCute.Clara")
+        s13 = next(p for p in compiled.patches if p.get("Target") == "Data/Festivals/spring13")
+        w8 = next(p for p in compiled.patches if p.get("Target") == "Data/Festivals/winter8")
+        for forbidden in ("afterEggHunt", "mainEvent", "set-up_y2", "Set-Up_additionalCharacters_y2"):
+            self.assertNotIn(forbidden, s13.get("Entries", {}))
+        self.assertNotIn("afterIceFishing", w8.get("Entries", {}))
+        self.assertEqual(s13["Entries"][f"afterEggHunt_{npc_id}"], "Safe NPC-scoped post-hunt line!")
+        self.assertGreaterEqual(len(compiled.warnings), 5)
+
+        # Validator MUST flag reserved keys as errors and block export
+        reserved_issues = festival_reserved_entry_issues(pack)
+        self.assertEqual(len(reserved_issues), 5)
+        self.assertTrue(all(i["level"] == "error" for i in reserved_issues))
+
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            pp = Path(tmp) / "p.png"
+            sp = Path(tmp) / "s.png"
+            Image.new("RGBA", (128, 192), (200, 120, 120, 255)).save(pp)
+            Image.new("RGBA", (64, 416), (120, 180, 220, 255)).save(sp)
+            issues = validate_character(char, pp, sp)
+            self.assertTrue(any(i["level"] == "error" and "afterEggHunt" in i["message"] for i in issues))
+            self.assertTrue(any(i["level"] == "error" and "afterIceFishing" in i["message"] for i in issues))
+            with self.assertRaises(ExportValidationError):
+                build_mod_archive(char, pp, sp)
+
+    def test_patio_dialogue_compiles_to_marriage_dialogue_target(self):
+        npc_id = "MeetCute.Alder_Alder"
+        pack = RoutinePack(
+            rules=(
+                ScheduleRule(
+                    id="r_sp",
+                    name="Spring",
+                    trigger_kind="season",
+                    season="spring",
+                    stops=(ScheduleStop(id="s1", time=800, location="Town", x=32, y=62, facing="down"),),
+                ),
+            ),
+            special_days=SpecialDaysPlan(
+                patio_dialogue="A quiet morning on the patio, @.$h",
+                green_rain_dialogue_y1="Look at the green sky!",
+            ),
+        )
+        char = new_project()["character"]
+        char.update(name="Alder", internal_name="Alder", routine=serialize_routine(pack))
+        compiled = compile_routine_pack(char, pack, npc_id=npc_id, mod_id="MeetCute.Alder")
+
+        self.assertNotIn(f"patio_{npc_id}", compiled.dialogue_entries)
+        self.assertEqual(compiled.marriage_dialogue_entries[f"patio_{npc_id}"], "A quiet morning on the patio, @.$h")
+
+        reg_patch = next(p for p in compiled.patches if p.get("Target") == f"Characters/Dialogue/{npc_id}")
+        self.assertNotIn(f"patio_{npc_id}", reg_patch["Entries"])
+        self.assertEqual(reg_patch["Entries"]["GreenRain"], "Look at the green sky!")
+
+        marriage_patch = next(p for p in compiled.patches if p.get("Target") == f"Characters/Dialogue/MarriageDialogue{npc_id}")
+        self.assertEqual(marriage_patch["Entries"][f"patio_{npc_id}"], "A quiet morning on the patio, @.$h")
 
 
 if __name__ == "__main__":

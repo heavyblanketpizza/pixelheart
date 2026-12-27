@@ -21,6 +21,8 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from meetcute.app import MainWindow, SECTION_INDEX
 from meetcute.artwork_page import PreparationDialog
+from meetcute.letters_quests_page import LettersQuestsPage
+from meetcute.movies_page import MoviesPage
 from meetcute.theme import apply_theme
 from meetcute_core.artwork import inspect_artwork
 from meetcute_core.projects import ProjectError, load_project, resolve_artwork
@@ -98,7 +100,13 @@ class DesktopTests(QtTestCase):
         self.assertEqual(reopened.schedule.records[0]["id"], schedule_id)
         self.assertEqual(reopened.identity.fields["name"].text(), "은하 Étoile 🍑")
         self.assertIn("달빛 아래", reopened.identity.fields["bio"].toPlainText())
+        self.assertEqual(reopened.dialogue.fields["text"].toPlainText(), "안녕, {Farmer}! Bienvenue.")
+        self.assertNotIn("$h", reopened.dialogue.fields["text"].toPlainText())
+        self.assertEqual(reopened.dialogue.canonical_text(), "안녕, @! Bienvenue.$h")
+        reopened.dialogue.raw_code_toggle.setChecked(True)
         self.assertEqual(reopened.dialogue.fields["text"].toPlainText(), "안녕, @! Bienvenue.$h")
+        reopened.dialogue.raw_code_toggle.setChecked(False)
+        self.assertEqual(reopened.dialogue.fields["text"].toPlainText(), "안녕, {Farmer}! Bienvenue.")
         self.assertEqual(reopened.schedule.table.cellWidget(0, 5).text(), "강가에서 책 읽기")
         self.assertFalse(reopened.dirty)
         self.errors.assert_not_called()
@@ -533,6 +541,40 @@ class DesktopTests(QtTestCase):
         self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["artwork"])
         self.assertEqual(window.artwork.variant, "winter")
         self.assertIn("symlink", window.artwork.cards["sprite"]["info"].text())
+
+    def test_letters_and_movies_pages_resolve_portraits_standalone_and_in_window(self):
+        self.valid_artwork()
+        self.assertTrue(self.window.save())
+        document = load_project(self.file)
+
+        self.assertEqual(len(self.window.letters._portrait_frames), 6)
+        self.assertEqual(len(self.window.movies._portrait_frames), 6)
+
+        letters_page = LettersQuestsPage()
+        movies_page = MoviesPage()
+        try:
+            letters_page.load_document(document, project_file=self.file)
+            movies_page.load_document(document, project_file=self.file)
+            self.assertEqual(len(letters_page._portrait_frames), 6)
+            self.assertEqual(len(movies_page._portrait_frames), 6)
+
+            letters_page.load_document(document, project_file=None)
+            movies_page.load_document(document, project_file=None)
+            self.assertEqual(letters_page._portrait_frames, [])
+            self.assertEqual(movies_page._portrait_frames, [])
+
+            broken = deepcopy(document)
+            broken["artwork"] = {"portrait": "../escape.png"}
+            letters_page.load_document(broken, project_file=self.file)
+            movies_page.load_document(broken, project_file=self.file)
+            self.assertEqual(letters_page._portrait_frames, [])
+            self.assertEqual(movies_page._portrait_frames, [])
+        finally:
+            letters_page.close()
+            letters_page.deleteLater()
+            movies_page.close()
+            movies_page.deleteLater()
+            self.application.processEvents()
 
 
 if __name__ == "__main__":

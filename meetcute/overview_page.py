@@ -6,6 +6,7 @@ from shiboken6 import isValid
 from meetcute_core.locations import location_name
 from meetcute_core.progress import completed_steps, next_step
 from meetcute_core.projects import ProjectError
+from meetcute_core.routine import is_v2_routine, parse_routine
 from .craft_icons import season_emblem_pixmap
 from .pixel_widgets import PixelTitle, PortraitFrame, StepMedallion
 from .widgets import button, card, label
@@ -16,6 +17,7 @@ NEXT_ACTION_LABELS = {
     "schedule": "Plan daily routine",
     "gifts": "Choose favorite gifts",
     "story": "Write a heart event",
+    "letters": "Write letters && quests",
     "artwork": "Add portraits && sprites",
     "home": "Decorate home",
     "export": "Check && export",
@@ -401,17 +403,31 @@ class OverviewPage(QWidget):
             portrait = None
         self.portrait.set_portrait(portrait)
 
-        self.steps_text.setText(f"{completed_steps(steps)} of {len(steps)} steps complete · Home is optional")
+        optional_titles = [step["title"] for step in steps if step.get("optional")]
+        if not optional_titles:
+            optional_note = ""
+        elif len(optional_titles) == 1:
+            optional_note = f" · {optional_titles[0]} is optional"
+        else:
+            joined = ", ".join(optional_titles[:-1]) + f" and {optional_titles[-1]}"
+            optional_note = f" · {joined} are optional"
+        self.steps_text.setText(f"{completed_steps(steps)} of {len(steps)} steps complete{optional_note}")
 
         dialogues = character.get("dialogues")
-        schedule = character.get("schedule")
+        raw_routine = character.get("routine")
+        if is_v2_routine(raw_routine):
+            routine_pack = parse_routine(raw_routine)
+            stops_count = sum(len(rule.stops) for rule in routine_pack.rules if rule.enabled)
+        else:
+            schedule = character.get("schedule")
+            stops_count = len(schedule) if isinstance(schedule, list) else 0
         gifts = character.get("gifts") if isinstance(character.get("gifts"), dict) else {}
         loved = gifts.get("love") if isinstance(gifts.get("love"), list) else []
         liked = gifts.get("like") if isinstance(gifts.get("like"), list) else []
         events = character.get("events")
         for stat_key, count in (
             ("lines", len(dialogues) if isinstance(dialogues, list) else 0),
-            ("stops", len(schedule) if isinstance(schedule, list) else 0),
+            ("stops", stops_count),
             ("gifts", len(loved) + len(liked)),
             ("events", len(events) if isinstance(events, list) else 0),
         ):

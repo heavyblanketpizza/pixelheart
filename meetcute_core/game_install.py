@@ -6,7 +6,6 @@ is searched recursively, nothing is written, and no game code is loaded.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
@@ -46,7 +45,14 @@ def _read_small(path, limit=MAX_METADATA_BYTES):
 
 
 def _executable_dir(root, content):
-    for candidate in (root / "Contents/MacOS", root / "Stardew Valley.app/Contents/MacOS", root, content.parent):
+    for candidate in (
+        root / "Contents/MacOS",
+        root / "MacOS",
+        root / "Stardew Valley.app/Contents/MacOS",
+        root,
+        content.parent,
+        content.parent.parent / "MacOS",
+    ):
         if any((candidate / name).exists() for name in _EXECUTABLES):
             return candidate
     return root

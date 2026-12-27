@@ -4,13 +4,26 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
-from PySide6.QtCore import QEvent, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QIcon, QPainter, QPen, QPixmap, QTextCursor, QTextOption
+from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QIcon, QImage, QPainter, QPen, QPixmap, QTextCursor, QTextOption
 from PySide6.QtWidgets import (
-    QBoxLayout, QComboBox, QCompleter, QGridLayout, QHBoxLayout, QLineEdit, QMenu, QToolButton,
+    QBoxLayout, QCheckBox, QComboBox, QCompleter, QFrame, QGridLayout, QHBoxLayout, QLineEdit, QMenu, QToolButton,
     QSizePolicy, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from meetcute_core.dialogue_codec import (
+    FARMER_TOKEN,
+    HEART_TOKEN,
+    NEXT_TALK_MARKER,
+    PAGE_BREAK_MARKER,
+    box_index_at_cursor,
+    decode_dialogue_for_editor,
+    emotion_code_to_index,
+    encode_dialogue_from_editor,
+    has_raw_control_tags,
+    normalize_emotion_code,
+    split_human_boxes,
+)
 from meetcute_core.dialogue_keys import DAY_NAMES, DAYS, HEARTS, OCCASIONS, SEASONS, build_trigger, parse_trigger
 from meetcute_core.dialogue_pages import BOX_LINES, EMOTIONS, dialogue_pages, set_emotion
 from meetcute_core.exporting import DIALOGUE_KEY
@@ -23,7 +36,33 @@ from .widgets import button, label
 
 _BREAK = re.compile(r"#\$[be]#")
 _TRAILING = re.compile(r"\s*\$([hsula]|\d+)\s*\Z")
+_DIALOGUE_ID_CMD = re.compile(r"(?:^|#)\$1\s+[^#]+#")
 _LETTERS = {emotion.command[1]: emotion.index for emotion in EMOTIONS if emotion.command[1].isalpha()}
+_EMOTION_LABELS = {"": "Neutral", **{emotion.command: emotion.label for emotion in EMOTIONS}}
+
+
+def _emotion_display_label(code: str) -> str:
+    """Human-readable portrait label without leaking raw Stardew ``$N`` tokens."""
+    normalized = normalize_emotion_code(code)
+    if not normalized:
+        return "Neutral"
+    known = _EMOTION_LABELS.get(normalized)
+    if known is not None:
+        return known
+    if normalized.startswith("$") and normalized[1:].isdigit():
+        return f"#{int(normalized[1:])}"
+    return normalized
+
+
+def _pixmap_has_artwork(pixmap: QPixmap | None) -> bool:
+    """Return True when ``pixmap`` has at least one visible non-transparent pixel."""
+    if pixmap is None or pixmap.isNull():
+        return False
+    image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+    raw = bytes(image.constBits())
+    if not raw:
+        return False
+    return any(alpha > 10 for alpha in raw[3::4])
 
 
 def _set_error(widget, active):
@@ -449,16 +488,33 @@ class TriggerPicker(QWidget):
 
 
 class EmotionBar(QWidget):
-    """Feeling buttons, plus New box, Next talk, and Farmer's name, acting on a dialogue text box.
+    """Feeling buttons, plus New box, Next talk, Farmer's name, and Heart helpers.
 
-    ``compact`` gives one **Feeling** menu for narrow panels; ``buttons`` then
-    holds its actions instead of tool buttons.
+    When ``human_mode`` is True, helper buttons insert human tokens
+    (``{Farmer}``, ``--- Next box ---``, ``--- Next talk ---``, ``♥``) and
+    delegate portrait changes to ``on_emotion`` so raw Stardew codes stay out of
+    human-mode prose. ``compact`` gives one **Feeling** menu for narrow panels;
+    ``buttons`` then holds its actions instead of tool buttons.
     """
 
-    def __init__(self, edit, parent=None, *, compact=False):
+    def __init__(
+        self,
+        edit,
+        parent=None,
+        *,
+        compact=False,
+        human_mode=False,
+        allow_next_talk=True,
+        on_emotion=None,
+        active_index_getter=None,
+    ):
         super().__init__(parent)
         self.edit = edit
         self.compact = compact
+        self._human_mode = bool(human_mode)
+        self._allow_next_talk = bool(allow_next_talk)
+        self._on_emotion = on_emotion
+        self._active_index_getter = active_index_getter
         self._index_buttons = {}
         self._custom_widgets = []
         self._custom_actions = []
@@ -466,12 +522,66 @@ class EmotionBar(QWidget):
             self._build_menu()
         else:
             self._build_toolbar()
+        self.set_human_mode(self._human_mode)
         self.edit.cursorPositionChanged.connect(self.sync_active)
         self.edit.textChanged.connect(self.sync_active)
         self.sync_active()
 
+    def is_human_mode(self) -> bool:
+        return self._human_mode
+
+    def set_human_mode(self, enabled: bool) -> None:
+        self._human_mode = bool(enabled)
+        self._sync_helper_tooltips()
+
+    def set_emotion_handler(self, handler) -> None:
+        self._on_emotion = handler
+
+    def set_active_index_getter(self, getter) -> None:
+        self._active_index_getter = getter
+
+    def _token_for(self, kind: str) -> str:
+        if self._human_mode:
+            return {
+                "new_box": PAGE_BREAK_MARKER,
+                "next_talk": NEXT_TALK_MARKER,
+                "farmer": FARMER_TOKEN,
+                "heart": HEART_TOKEN,
+            }.get(kind, "")
+        return {
+            "new_box": "#$b#",
+            "next_talk": "#$e#",
+            "farmer": "@",
+            "heart": "<",
+        }.get(kind, "")
+
+    def _sync_helper_tooltips(self) -> None:
+        if self._human_mode:
+            new_box_tip = "Continue in a new dialogue box"
+            next_talk_tip = "Say the next part the next time you talk"
+            farmer_tip = "Insert the farmer's name"
+            heart_tip = "Insert a Stardew heart"
+        else:
+            new_box_tip = "Continue in a new dialogue box (#$b#)"
+            next_talk_tip = "Say the next part the next time you talk (#$e#)"
+            farmer_tip = "Insert the player's name (@)"
+            heart_tip = "Insert a Stardew heart (<)"
+        self.new_box.setToolTip(new_box_tip)
+        self.next_talk.setToolTip(next_talk_tip)
+        self.farmer.setToolTip(farmer_tip)
+        self.heart.setToolTip(heart_tip)
+        for emotion in EMOTIONS:
+            control = self.buttons.get(emotion.key)
+            if control is not None:
+                tip = (
+                    f"Show their {emotion.label.lower()} portrait in this box"
+                    if self._human_mode
+                    else f"Show their {emotion.label.lower()} portrait in this box ({emotion.command})"
+                )
+                control.setToolTip(tip)
+
     def _feeling_button(self, text, command, tooltip, accessible):
-        widget = QToolButton()
+        widget = QToolButton(self)
         widget.setObjectName("painterToggle")
         widget.setText(text)
         widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -482,13 +592,13 @@ class EmotionBar(QWidget):
         widget.clicked.connect(lambda _=False, cmd=command: self.set_emotion(cmd))
         return widget
 
-    def _token_button(self, text, snippet, tooltip):
-        widget = QToolButton()
+    def _token_button(self, text, kind, tooltip):
+        widget = QToolButton(self)
         widget.setObjectName("painterToggle")
         widget.setText(text)
         widget.setToolTip(tooltip)
         widget.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        widget.clicked.connect(lambda _=False, token=snippet: self.insert(token))
+        widget.clicked.connect(lambda _=False, token_kind=kind: self.insert_token(token_kind))
         return widget
 
     def _build_toolbar(self):
@@ -508,7 +618,7 @@ class EmotionBar(QWidget):
             widget = self._feeling_button(
                 emotion.label,
                 emotion.command,
-                f"Show their {emotion.label.lower()} portrait in this box ({emotion.command})",
+                f"Show their {emotion.label.lower()} portrait in this box",
                 f"{emotion.label} expression",
             )
             self._base_widgets.append(widget)
@@ -519,12 +629,16 @@ class EmotionBar(QWidget):
         inserts = QHBoxLayout()
         inserts.setContentsMargins(0, 0, 0, 0)
         inserts.setSpacing(6)
-        self.new_box = self._token_button("New box", "#$b#", "Continue in a new dialogue box (#$b#)")
-        self.next_talk = self._token_button("Next talk", "#$e#", "Say the next part the next time you talk (#$e#)")
-        self.farmer = self._token_button("Farmer's name", "@", "Insert the player's name (@)")
+        self.new_box = self._token_button("New box", "new_box", "Continue in a new dialogue box")
+        self.next_talk = self._token_button("Next talk", "next_talk", "Say the next part the next time you talk")
+        self.farmer = self._token_button("Farmer's name", "farmer", "Insert the farmer's name")
+        self.heart = self._token_button("Heart", "heart", "Insert a Stardew heart")
         inserts.addWidget(self.new_box)
         inserts.addWidget(self.next_talk)
         inserts.addWidget(self.farmer)
+        inserts.addWidget(self.heart)
+        if not self._allow_next_talk:
+            self.next_talk.hide()
         inserts.addStretch()
         layout.addLayout(inserts)
 
@@ -575,13 +689,16 @@ class EmotionBar(QWidget):
         for emotion in EMOTIONS:
             action = self._menu.addAction(emotion.label, lambda command=emotion.command: self.set_emotion(command))
             action.setCheckable(True)
-            action.setToolTip(f"Show their {emotion.label.lower()} portrait in this box ({emotion.command})")
+            action.setToolTip(f"Show their {emotion.label.lower()} portrait in this box")
             self.buttons[emotion.key] = action
             self._index_buttons[emotion.index] = action
         self._custom_separator = self._menu.addSeparator()
-        self.new_box = self._menu.addAction("New box", lambda: self.insert("#$b#"))
-        self.next_talk = self._menu.addAction("Next talk", lambda: self.insert("#$e#"))
-        self.farmer = self._menu.addAction("Farmer's name", lambda: self.insert("@"))
+        self.new_box = self._menu.addAction("New box", lambda: self.insert_token("new_box"))
+        self.next_talk = self._menu.addAction("Next talk", lambda: self.insert_token("next_talk"))
+        if not self._allow_next_talk:
+            self.next_talk.setVisible(False)
+        self.farmer = self._menu.addAction("Farmer's name", lambda: self.insert_token("farmer"))
+        self.heart = self._menu.addAction("Heart", lambda: self.insert_token("heart"))
         self.menu_button.setMenu(self._menu)
         layout.addWidget(self.menu_button)
         layout.addStretch()
@@ -602,9 +719,12 @@ class EmotionBar(QWidget):
                 if idx >= len(EMOTIONS):
                     self._index_buttons.pop(idx, None)
             for offset, frame in enumerate(extra_frames):
+                if not _pixmap_has_artwork(frame):
+                    continue
                 frame_idx = len(EMOTIONS) + offset
                 command = f"${frame_idx}"
-                action = self._menu.addAction(QIcon(frame), f"Frame {frame_idx} ({command})")
+                caption = f"Portrait #{frame_idx}" if self._human_mode else f"Frame {frame_idx} ({command})"
+                action = self._menu.addAction(QIcon(frame), caption)
                 action.setCheckable(True)
                 action.triggered.connect(lambda _=False, cmd=command: self.set_emotion(cmd))
                 self._menu.insertAction(self._custom_separator, action)
@@ -621,12 +741,19 @@ class EmotionBar(QWidget):
             if idx >= len(EMOTIONS):
                 self._index_buttons.pop(idx, None)
         for offset, frame in enumerate(extra_frames):
+            if not _pixmap_has_artwork(frame):
+                continue
             frame_idx = len(EMOTIONS) + offset
             command = f"${frame_idx}"
+            tip = (
+                f"Show custom portrait frame {frame_idx}"
+                if self._human_mode
+                else f"Show custom portrait frame {frame_idx} ({command})"
+            )
             widget = self._feeling_button(
                 f"#{frame_idx}",
                 command,
-                f"Show custom portrait frame {frame_idx} ({command})",
+                tip,
                 f"Portrait frame {frame_idx} expression",
             )
             widget.setIcon(QIcon(frame))
@@ -635,7 +762,10 @@ class EmotionBar(QWidget):
         self._reflow_feelings(self._columns)
 
     def sync_active(self):
-        active = active_emotion_index(self.edit.toPlainText(), self.edit.textCursor().position())
+        if self._active_index_getter is not None:
+            active = int(self._active_index_getter())
+        else:
+            active = active_emotion_index(self.edit.toPlainText(), self.edit.textCursor().position())
         for index, control in self._index_buttons.items():
             control.setChecked(index == active)
 
@@ -650,14 +780,369 @@ class EmotionBar(QWidget):
         self.edit.setFocus()
 
     def set_emotion(self, command):
+        if self._human_mode and self._on_emotion is not None:
+            self._on_emotion(command)
+            self.sync_active()
+            self.edit.setFocus()
+            return
         text, position = set_emotion(self.edit.toPlainText(), self.edit.textCursor().position(), command)
         if text != self.edit.toPlainText():
             self._replace_all(text, position)
         self.sync_active()
 
+    def insert_token(self, kind: str) -> None:
+        self.insert(self._token_for(kind))
+
     def insert(self, snippet):
         self.edit.insertPlainText(snippet)
         self.edit.setFocus()
+
+
+DialogueToolsBar = EmotionBar
+
+
+class CodecDialogueBridge(QObject):
+    """Attach human-prose ``dialogue_codec`` editing to an existing ``QPlainTextEdit`` + ``EmotionBar``.
+
+    Preserves 100% lossless canonical Stardew Valley 1.6 strings while showing
+    ``{Farmer}``, ``♥``, ``--- Next box ---`` (and optional ``--- Next talk ---``)
+    by default, with a ``Show Stardew codes`` checkbox and automatic safe raw
+    preservation for branching control commands (``$q``, ``$r``, ``$p``, ``$y``,
+    ``$c``, ``$d``, ``$k``, ``$1 id#``).
+    """
+
+    def __init__(
+        self,
+        edit,
+        emotion_bar: EmotionBar,
+        preview: DialogueBoxPreview | None = None,
+        *,
+        allow_next_talk: bool = False,
+        on_canonical_changed=None,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent or edit)
+        self.edit = edit
+        self.emotion_bar = emotion_bar
+        self.preview = preview
+        self._allow_next_talk = bool(allow_next_talk)
+        self._on_canonical_changed = on_canonical_changed
+
+        self._loading = False
+        self._raw_mode = False
+        self._force_raw = False
+        self._box_emotions: list[str] = [""]
+        self._box_typed_emotions: list[bool] = [False]
+
+        widget_parent = parent if isinstance(parent, QWidget) else None
+        self.raw_banner = QFrame(widget_parent)
+        self.raw_banner.setObjectName("rawControlBanner")
+        self.raw_banner.setStyleSheet(
+            f"QFrame#rawControlBanner {{ background: {COLORS['warning_soft']}; "
+            f"border: 1px solid {COLORS['warning_rule']}; border-radius: 5px; }}"
+        )
+        rb_lay = QHBoxLayout(self.raw_banner)
+        rb_lay.setContentsMargins(8, 3, 8, 3)
+        rb_lay.setSpacing(6)
+        rb_lbl = label(
+            "Stardew branching code detected — editing in code view so nothing is lost.",
+            "hint",
+            True,
+        )
+        rb_lbl.setStyleSheet(f"color: {COLORS['warning']}; font-size: 11px; font-weight: 600;")
+        rb_lay.addWidget(rb_lbl, 1)
+        self.raw_banner.setVisible(False)
+
+        self.box_mood_summary = label("", "hint", True)
+        if widget_parent is not None:
+            self.box_mood_summary.setParent(widget_parent)
+        self.box_mood_summary.setMinimumWidth(0)
+        self.box_mood_summary.setVisible(False)
+
+        self.raw_toggle = QCheckBox("Show Stardew codes")
+        self.raw_toggle.setStyleSheet(
+            f"QCheckBox {{ font-size: 11px; color: {COLORS['muted']}; padding: 0px 2px; }}"
+        )
+        self.raw_toggle.setToolTip("Show or edit exact Stardew Valley dialogue codes")
+        self.raw_toggle.setAccessibleName("Show Stardew dialogue codes")
+        self.raw_toggle.toggled.connect(self._on_raw_toggled)
+
+        self.emotion_bar.set_human_mode(True)
+        self.emotion_bar.set_emotion_handler(self.set_emotion)
+        self.emotion_bar.set_active_index_getter(self.active_emotion_index)
+
+    def _needs_raw_mode(self, raw_text: str) -> bool:
+        if not raw_text:
+            return False
+        return bool(
+            has_raw_control_tags(raw_text, allow_next_talk=self._allow_next_talk)
+            or _DIALOGUE_ID_CMD.search(raw_text)
+        )
+
+    def _align_boxes(self, count: int) -> None:
+        target = max(1, int(count))
+        while len(self._box_emotions) < target:
+            self._box_emotions.append("")
+            self._box_typed_emotions.append(False)
+        if len(self._box_emotions) > target:
+            self._box_emotions = self._box_emotions[:target]
+            self._box_typed_emotions = self._box_typed_emotions[:target]
+
+    def _sync_typed_emotions(self, editor_text: str) -> None:
+        boxes = split_human_boxes(editor_text, allow_next_talk=self._allow_next_talk)
+        self._align_boxes(len(boxes))
+        if not editor_text:
+            self._box_emotions = [""]
+            self._box_typed_emotions = [False]
+            return
+        for idx, segment in enumerate(boxes):
+            match = _TRAILING.search(segment)
+            if match is not None:
+                self._box_emotions[idx] = normalize_emotion_code("$" + match.group(1))
+                self._box_typed_emotions[idx] = True
+            elif self._box_typed_emotions[idx]:
+                self._box_emotions[idx] = ""
+                self._box_typed_emotions[idx] = False
+
+    def _update_mood_summary(self) -> None:
+        if self._raw_mode:
+            self.box_mood_summary.setVisible(False)
+            return
+        boxes = split_human_boxes(self.edit.toPlainText(), allow_next_talk=self._allow_next_talk)
+        if len(boxes) > 1:
+            self._align_boxes(len(boxes))
+            parts = [
+                f"Box {i + 1}: {_emotion_display_label(code)}"
+                for i, code in enumerate(self._box_emotions)
+            ]
+            self.box_mood_summary.setText(" · ".join(parts))
+            self.box_mood_summary.setVisible(True)
+        else:
+            self.box_mood_summary.setVisible(False)
+
+    def is_raw_mode(self) -> bool:
+        return self._raw_mode
+
+    def set_raw_mode(self, enabled: bool) -> None:
+        self.raw_toggle.setChecked(bool(enabled))
+
+    def set_enabled(self, enabled: bool) -> None:
+        flag = bool(enabled)
+        self.edit.setEnabled(flag)
+        self.emotion_bar.setEnabled(flag)
+        self.raw_toggle.setEnabled(flag and not self._force_raw)
+
+    def load_canonical(self, raw_text: str) -> None:
+        """Load canonical Stardew dialogue text silently into the bound editor."""
+        self._loading = True
+        try:
+            canonical = raw_text if isinstance(raw_text, str) else ""
+            force_raw = self._needs_raw_mode(canonical)
+            decoded = decode_dialogue_for_editor(canonical, allow_next_talk=self._allow_next_talk)
+            if force_raw or decoded.is_raw_control_line:
+                self._force_raw = True
+                self._raw_mode = True
+                self._box_emotions = [""]
+                self._box_typed_emotions = [False]
+                self.emotion_bar.set_human_mode(False)
+                with QSignalBlocker(self.raw_toggle), QSignalBlocker(self.edit):
+                    self.raw_toggle.setChecked(True)
+                    self.raw_toggle.setEnabled(False)
+                    self.edit.setPlainText(canonical)
+                self.raw_banner.setVisible(True)
+            else:
+                self._force_raw = False
+                self._raw_mode = False
+                self._box_emotions = list(decoded.box_emotions) if decoded.box_emotions else [""]
+                self._box_typed_emotions = [False] * len(self._box_emotions)
+                self.emotion_bar.set_human_mode(True)
+                with QSignalBlocker(self.raw_toggle), QSignalBlocker(self.edit):
+                    self.raw_toggle.setChecked(False)
+                    self.raw_toggle.setEnabled(self.edit.isEnabled())
+                    self.edit.setPlainText(decoded.human_text)
+                self.raw_banner.setVisible(False)
+            self._update_mood_summary()
+            self.emotion_bar.sync_active()
+        finally:
+            self._loading = False
+
+    def canonical_text(self) -> str:
+        """Return canonical Stardew 1.6 dialogue text for the current editor contents."""
+        editor_txt = self.edit.toPlainText()
+        if self._raw_mode:
+            return editor_txt
+        self._sync_typed_emotions(editor_txt)
+        primary = self._box_emotions[-1] if self._box_emotions else ""
+        return encode_dialogue_from_editor(
+            editor_txt,
+            primary,
+            raw_mode=False,
+            box_emotions=self._box_emotions,
+            allow_next_talk=self._allow_next_talk,
+        )
+
+    def active_box_index(self, cursor_pos: int | None = None, *, newline_as_box: bool = False) -> int:
+        text = self.edit.toPlainText()
+        pos = self.edit.textCursor().position() if cursor_pos is None else max(0, min(int(cursor_pos), len(text)))
+        if self._raw_mode:
+            if newline_as_box:
+                mapped_pos = pos + 3 * text[:pos].count("\n")
+                return cursor_box_index(text.replace("\n", "#$b#"), mapped_pos)
+            return cursor_box_index(text, pos)
+        human_idx = box_index_at_cursor(text, pos, allow_next_talk=self._allow_next_talk)
+        if newline_as_box and human_idx == 0 and "--- Next box ---" not in text and "\n" in text:
+            return text[:pos].count("\n")
+        return human_idx
+
+    def active_emotion_index(self) -> int:
+        text = self.edit.toPlainText()
+        pos = self.edit.textCursor().position()
+        if self._raw_mode:
+            return active_emotion_index(text, pos)
+        self._sync_typed_emotions(text)
+        b_idx = min(
+            box_index_at_cursor(text, pos, allow_next_talk=self._allow_next_talk),
+            len(self._box_emotions) - 1,
+        )
+        return emotion_code_to_index(self._box_emotions[b_idx])
+
+    def sync_from_editor(self) -> str:
+        """Synchronize bridge state after ``edit.textChanged`` and return canonical text."""
+        text = self.edit.toPlainText()
+        needs_raw = self._needs_raw_mode(text)
+        if not self._raw_mode and needs_raw:
+            self._force_raw = True
+            self._raw_mode = True
+            self.emotion_bar.set_human_mode(False)
+            self.raw_banner.setVisible(True)
+            with QSignalBlocker(self.raw_toggle):
+                self.raw_toggle.setChecked(True)
+                self.raw_toggle.setEnabled(False)
+        elif self._force_raw and not needs_raw:
+            self._force_raw = False
+            self.raw_banner.setVisible(False)
+            self.raw_toggle.setEnabled(self.edit.isEnabled())
+        elif not self._raw_mode:
+            self._sync_typed_emotions(text)
+        self._update_mood_summary()
+        self.emotion_bar.sync_active()
+        return self.canonical_text()
+
+    def set_emotion(self, command: str) -> None:
+        if self._raw_mode:
+            text = self.edit.toPlainText()
+            pos = self.edit.textCursor().position()
+            updated, new_pos = set_emotion(text, pos, command)
+            if updated != text:
+                self.emotion_bar._replace_all(updated, new_pos)
+            self.emotion_bar.sync_active()
+            return
+
+        editor_txt = self.edit.toPlainText()
+        pos = self.edit.textCursor().position()
+        boxes = split_human_boxes(editor_txt, allow_next_talk=self._allow_next_talk)
+        self._align_boxes(len(boxes))
+        b_idx = min(
+            box_index_at_cursor(editor_txt, pos, allow_next_talk=self._allow_next_talk),
+            len(self._box_emotions) - 1,
+        )
+
+        # If the user previously typed a trailing $h directly in this box, strip it
+        # cleanly so the portrait button becomes the single source of truth.
+        if _TRAILING.search(boxes[b_idx]):
+            cleaned_box = _TRAILING.sub("", boxes[b_idx])
+            pattern = (
+                re.compile(r"((?:\r?\n[ \t]*|[ \t]*)---[ \t]*Next (?:box|talk)[ \t]*---(?:[ \t]*\r?\n|[ \t]*))")
+                if self._allow_next_talk
+                else re.compile(r"((?:\r?\n[ \t]*|[ \t]*)---[ \t]*Next box[ \t]*---(?:[ \t]*\r?\n|[ \t]*))")
+            )
+            tokens = pattern.split(editor_txt)
+            tokens[b_idx * 2] = cleaned_box
+            rebuilt = "".join(tokens)
+            with QSignalBlocker(self.edit):
+                cursor = self.edit.textCursor()
+                cursor.beginEditBlock()
+                cursor.select(QTextCursor.SelectionType.Document)
+                cursor.insertText(rebuilt)
+                cursor.endEditBlock()
+                cursor.setPosition(min(pos, len(rebuilt)))
+                self.edit.setTextCursor(cursor)
+
+        self._box_emotions[b_idx] = normalize_emotion_code(command)
+        self._box_typed_emotions[b_idx] = False
+        self._update_mood_summary()
+        self.emotion_bar.sync_active()
+        if not self._loading and self._on_canonical_changed is not None:
+            self._on_canonical_changed()
+
+    def _on_raw_toggled(self, checked: bool) -> None:
+        if self._loading:
+            return
+        if not checked and self._force_raw:
+            with QSignalBlocker(self.raw_toggle):
+                self.raw_toggle.setChecked(True)
+            return
+        canonical = self.canonical_text()
+        self._loading = True
+        try:
+            if checked:
+                self._raw_mode = True
+                self.emotion_bar.set_human_mode(False)
+                with QSignalBlocker(self.edit):
+                    self.edit.setPlainText(canonical)
+            else:
+                force_raw = self._needs_raw_mode(canonical)
+                decoded = decode_dialogue_for_editor(canonical, allow_next_talk=self._allow_next_talk)
+                if force_raw or decoded.is_raw_control_line:
+                    self._force_raw = True
+                    self._raw_mode = True
+                    self.emotion_bar.set_human_mode(False)
+                    self.raw_banner.setVisible(True)
+                    with QSignalBlocker(self.raw_toggle):
+                        self.raw_toggle.setChecked(True)
+                        self.raw_toggle.setEnabled(False)
+                else:
+                    self._force_raw = False
+                    self._raw_mode = False
+                    self._box_emotions = list(decoded.box_emotions) if decoded.box_emotions else [""]
+                    self._box_typed_emotions = [False] * len(self._box_emotions)
+                    self.emotion_bar.set_human_mode(True)
+                    self.raw_banner.setVisible(False)
+                    with QSignalBlocker(self.edit):
+                        self.edit.setPlainText(decoded.human_text)
+            self._update_mood_summary()
+            self.emotion_bar.sync_active()
+        finally:
+            self._loading = False
+        self.follow_cursor()
+
+    def update_preview(
+        self,
+        *,
+        name: str = "",
+        reset_page: bool = False,
+        cursor_pos: int | None = None,
+        fallback_text: str = "",
+        newline_as_box: bool = False,
+    ) -> None:
+        if self.preview is None:
+            return
+        canonical = self.canonical_text()
+        shown = canonical if canonical.strip() else fallback_text
+        if newline_as_box and shown:
+            shown = shown.replace("\n", "#$b#")
+        self.preview.set_dialogue(shown, name=name, reset_page=reset_page)
+        if not reset_page and canonical.strip() and self.preview.page_count() > 0:
+            self.preview.show_page(self.active_box_index(cursor_pos, newline_as_box=newline_as_box))
+
+    def follow_cursor(self, *, newline_as_box: bool = False) -> None:
+        if self.preview is None or not self.preview.pages:
+            return
+        if not self.edit.toPlainText().strip():
+            return
+        target = self.active_box_index(newline_as_box=newline_as_box)
+        if target != self.preview.page:
+            self.preview.show_page(target)
 
 
 _WOOD_SUN = "#e5a854"
@@ -852,7 +1337,7 @@ class _BoxCanvas(QWidget):
             painter.drawText(
                 art_rect.adjusted(6, 6, -6, -6),
                 Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                f"Missing\nframe ${page.portrait}",
+                f"Missing\nportrait #{page.portrait}",
             )
         elif page is not None and page.portrait < len(frames) and not frames[page.portrait].isNull():
             painter.fillRect(art_rect, QColor(_PORTRAIT_MAT))
@@ -868,7 +1353,7 @@ class _BoxCanvas(QWidget):
             if page is None:
                 caption = "Portrait"
             else:
-                caption = next((e.label for e in EMOTIONS if e.index == page.portrait), f"Frame ${page.portrait}")
+                caption = next((e.label for e in EMOTIONS if e.index == page.portrait), f"Portrait #{page.portrait}")
             painter.drawText(
                 art_rect.adjusted(6, 6, -6, -6),
                 Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,

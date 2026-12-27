@@ -15,6 +15,7 @@ from copy import deepcopy
 import re
 import uuid
 
+from .routine import is_v2_routine
 from .story import StoryEvent, event_game_id, exported_npc_id, is_v2_event
 
 
@@ -229,7 +230,9 @@ def _character_events(character):
 
 def life_issues(character):
     raw = character.get("life", {})
-    issues = life_structure_issues(raw)
+    skip_legacy_routines = is_v2_routine(character.get("routine"))
+    structural_input = {**raw, "routines": []} if (skip_legacy_routines and isinstance(raw, dict)) else raw
+    issues = life_structure_issues(structural_input)
     if issues:
         return issues
     life = normalize_life(raw)
@@ -239,6 +242,8 @@ def life_issues(character):
         issues.append({"level": level, "field": "life." + path, "message": message})
 
     for kind in COLLECTIONS:
+        if kind == "routines" and skip_legacy_routines:
+            continue
         for index, row in enumerate(life[kind]):
             path = f"{kind}.{index}"
             if not row["enabled"]:
@@ -330,11 +335,14 @@ def compile_life(character, npc_id=None):
     if not isinstance(npc_id, str) or not _NPC.fullmatch(npc_id):
         raise LifeValidationError([{"level": "error", "field": "internal_name", "message": "Use a valid NPC ID."}])
     life = normalize_life(character.get("life", {}))
+    skip_legacy_routines = is_v2_routine(character.get("routine"))
     patches, files = [], {}
     if any(row["enabled"] for row in life["spouse_dialogue"]) or any(row["enabled"] and row["conditions"]["relationship"] == "married" for row in life["dialogues"]):
         files["assets/marriage-dialogue.json"] = {}
         patches.append({"Action": "Load", "Target": f"Characters/Dialogue/MarriageDialogue{npc_id}", "FromFile": "assets/marriage-dialogue.json"})
     for kind in ("spouse_dialogue", "dialogues", "routines"):
+        if kind == "routines" and skip_legacy_routines:
+            continue
         for row in life[kind]:
             if not row["enabled"]:
                 continue

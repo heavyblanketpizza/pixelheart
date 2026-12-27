@@ -547,9 +547,12 @@ class ArtworkPage(QWidget):
                     note += " · Previous sheet's source retained in project history."
             w["info"].setText(note)
             w["info"].setToolTip(str(a.path or ""))
+        all_ready = all(a.sheet for a in self._asset.values())
         self.review_button.setEnabled(any(a.record for a in self._asset.values()) or any(
             sheet.get(k) for sheet in doc["artwork"].get("variants", {}).values() for k in KINDS))
-        self._set_button_role(self.review_button, "primary" if all(a.sheet for a in self._asset.values()) else "")
+        self._set_button_role(self.review_button, "primary" if all_ready else "")
+        for w in self.cards.values():
+            self._set_button_role(w["preview"].paint_button, "" if all_ready else "primary")
         if reset and not self._asset["sprite"].record and self._asset["portrait"].record:
             self.kind = "portrait"
         self.select_kind(self.kind)

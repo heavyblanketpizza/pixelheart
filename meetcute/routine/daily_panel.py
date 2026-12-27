@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
-import inspect
 from pathlib import Path
 import re
 from typing import Any
@@ -11,7 +10,7 @@ import uuid
 
 from PIL import Image
 from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QIcon, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -34,6 +33,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from meetcute_core.dialogue_codec import (
+    FARMER_TOKEN,
+    HEART_TOKEN,
+    PAGE_BREAK_MARKER,
+    box_index_at_cursor,
+    decode_dialogue_for_editor,
+    emotion_code_to_index,
+    encode_dialogue_from_editor,
+    has_raw_control_tags,
+    normalize_emotion_code,
+    split_human_boxes,
+)
+from meetcute_core.dialogue_pages import EMOTIONS, set_emotion as set_raw_emotion
 from meetcute_core.event_assets import AnimationClip, EventAssetPack, FrameStep
 from meetcute_core.game_clock import clock_label
 from meetcute_core.locations import location_name
@@ -55,7 +67,6 @@ from meetcute_core.routine_compiler import compile_animation_description
 from meetcute_core.routine_sim import DaySimulationResult, ResolvedStop
 from meetcute_core.scene_preview import crop_sprite_frame_index
 from .sprite_preview import AnimatedSpritePreview, QuickPoseStrip, pil_to_pixmap, sprite_sheet_grid
-from ..dialogue_tools import EmotionBar
 from ..location_picker import MapSelector
 from ..schedule_time import install_wheel_guard
 from ..skin import COLORS
@@ -139,6 +150,358 @@ _FACING_BUTTONS: tuple[tuple[str, str, str], ...] = (
 _CLOCK_12H_RE = re.compile(r"^\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*$", re.IGNORECASE)
 _CLOCK_24H_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*$")
 _CLOCK_RAW_RE = re.compile(r"^\s*(\d{1,4})\s*$")
+_INLINE_TRAILING_EMOTION_RE = re.compile(r"[ \t]*\$([hsula]|\d{1,2})[ \t]*\Z")
+
+
+def _pixmap_is_non_empty(pix: QPixmap | None) -> bool:
+    if pix is None or pix.isNull():
+        return False
+    img = pix.toImage()
+    if img.isNull():
+        return False
+    w, h = img.width(), img.height()
+    step_x = max(1, w // 12)
+    step_y = max(1, h // 12)
+    for y in range(0, h, step_y):
+        for x in range(0, w, step_x):
+            if img.pixelColor(x, y).alpha() > 8:
+                return True
+    return False
+
+
+class CodecDialogueEdit(QWidget):
+    """Human-prose Stardew dialogue field backed losslessly by ``meetcute_core.dialogue_codec``.
+
+    Writers edit plain text with ``{Farmer}``, heart glyph, ``--- Next box ---``,
+    and a portrait Feeling menu while canonical Stardew syntax (``@``, ``<``,
+    ``#$b#``, ``$h``..``$15``) is stored losslessly. Includes a ``Show Stardew
+    codes`` toggle and preserves branching control lines (``$q``, ``$r``, ``$p``,
+    ``$y``, ``$c``, ``$d``, ``$k``, ``#$e#``) verbatim without corruption.
+    """
+
+    canonicalChanged = Signal(str)
+
+    def __init__(
+        self,
+        placeholder: str = "",
+        *,
+        height: int = 68,
+        accessible_name: str = "Dialogue line",
+        parent: QWidget | None = None,
+    ):
+        super().__init__(parent)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+        self._canonical: str = ""
+        self._box_emotions: list[str] = [""]
+        self._raw_mode: bool = False
+        self._forced_raw: bool = False
+        self._updating: bool = False
+        self._index_actions: dict[int, Any] = {}
+        self._custom_actions: list[Any] = []
+        self._emotion_labels: dict[int, str] = {e.index: e.label for e in EMOTIONS}
+        self.buttons: dict[str, Any] = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(4)
+
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(4)
+
+        self.feeling_btn = QToolButton()
+        self.feeling_btn.setText("Feeling: Neutral")
+        self.feeling_btn.setObjectName("painterToggle")
+        self.feeling_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.feeling_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.feeling_btn.setIconSize(QSize(18, 18))
+        self.feeling_btn.setAccessibleName(f"{accessible_name} feeling")
+        self.feeling_btn.setStyleSheet(
+            "QToolButton#painterToggle { min-height: 20px; max-height: 24px; padding: 1px 7px; font-size: 11px; }"
+            "QToolButton#painterToggle::menu-indicator { image: none; width: 0px; }"
+        )
+        self._feeling_menu = QMenu(self.feeling_btn)
+        for emotion in EMOTIONS:
+            act = self._feeling_menu.addAction(
+                emotion.label,
+                lambda _=False, cmd=emotion.command: self.set_emotion(cmd),
+            )
+            act.setCheckable(True)
+            act.setToolTip(f"Show {emotion.label.lower()} expression in this box ({emotion.command})")
+            self.buttons[emotion.key] = act
+            self._index_actions[emotion.index] = act
+        self.feeling_btn.setMenu(self._feeling_menu)
+        bar.addWidget(self.feeling_btn)
+
+        def _chip(caption: str, tip: str, cb) -> QToolButton:
+            btn = QToolButton()
+            btn.setText(caption)
+            btn.setObjectName("painterToggle")
+            btn.setToolTip(tip)
+            btn.setStyleSheet(
+                "QToolButton#painterToggle { min-height: 20px; max-height: 24px; padding: 1px 6px; font-size: 11px; }"
+            )
+            btn.clicked.connect(cb)
+            return btn
+
+        self.next_box_btn = _chip("Next box", "Continue in a new dialogue box", self.insert_next_box)
+        self.farmer_btn = _chip(FARMER_TOKEN, "Insert the player's name", self.insert_farmer)
+        self.heart_btn = _chip(HEART_TOKEN, "Insert a Stardew heart icon", self.insert_heart)
+        bar.addWidget(self.next_box_btn)
+        bar.addWidget(self.farmer_btn)
+        bar.addWidget(self.heart_btn)
+        bar.addStretch(1)
+        root.addLayout(bar)
+
+        self.editor = QPlainTextEdit()
+        self.editor.setPlaceholderText(placeholder)
+        self.editor.setFixedHeight(max(48, int(height)))
+        self.editor.setMinimumWidth(0)
+        self.editor.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.editor.setAccessibleName(accessible_name)
+        self.editor.textChanged.connect(self._on_editor_text_changed)
+        self.editor.cursorPositionChanged.connect(self._sync_feeling_ui)
+        root.addWidget(self.editor)
+
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 0, 0, 0)
+        foot.setSpacing(6)
+        self.box_status_lbl = label("", "hint", True)
+        self.box_status_lbl.setMinimumWidth(0)
+        self.box_status_lbl.setVisible(False)
+        foot.addWidget(self.box_status_lbl, 1)
+
+        self.raw_toggle = QCheckBox("Show Stardew codes")
+        self.raw_toggle.setAccessibleName(f"Show Stardew codes for {accessible_name}")
+        self.raw_toggle.setStyleSheet("QCheckBox { font-size: 11px; }")
+        self.raw_toggle.toggled.connect(self._on_raw_toggled)
+        foot.addWidget(self.raw_toggle, 0, Qt.AlignmentFlag.AlignRight)
+        root.addLayout(foot)
+
+        self._sync_feeling_ui()
+
+    def set_portraits(self, frames: list[QPixmap]) -> None:
+        for emotion in EMOTIONS:
+            frame = frames[emotion.index] if emotion.index < len(frames) else None
+            icon = QIcon(frame) if _pixmap_is_non_empty(frame) else QIcon()
+            self.buttons[emotion.key].setIcon(icon)
+
+        for act in self._custom_actions:
+            self._feeling_menu.removeAction(act)
+        self._custom_actions.clear()
+        for idx in list(self._index_actions):
+            if idx >= len(EMOTIONS):
+                self._index_actions.pop(idx, None)
+                self._emotion_labels.pop(idx, None)
+
+        for offset, frame in enumerate(frames[len(EMOTIONS) :]):
+            if not _pixmap_is_non_empty(frame):
+                continue
+            frame_idx = len(EMOTIONS) + offset
+            cmd = f"${frame_idx}"
+            act = self._feeling_menu.addAction(
+                QIcon(frame),
+                f"Portrait #{frame_idx}",
+                lambda _=False, c=cmd: self.set_emotion(c),
+            )
+            act.setCheckable(True)
+            self._custom_actions.append(act)
+            self._index_actions[frame_idx] = act
+            self._emotion_labels[frame_idx] = f"#{frame_idx}"
+        self._sync_feeling_ui()
+
+    def canonical_text(self) -> str:
+        return self._canonical
+
+    def set_canonical_text(self, raw_text: str) -> None:
+        text = raw_text if isinstance(raw_text, str) else ""
+        self._updating = True
+        try:
+            self._canonical = text
+            decoded = decode_dialogue_for_editor(text, allow_next_talk=False)
+            self._forced_raw = decoded.is_raw_control_line
+            self._box_emotions = list(decoded.box_emotions) if decoded.box_emotions else [""]
+            show_raw = self._forced_raw or self._raw_mode
+            with QSignalBlocker(self.raw_toggle):
+                self.raw_toggle.setChecked(show_raw)
+                self.raw_toggle.setEnabled(not self._forced_raw)
+            if self._forced_raw:
+                self.raw_toggle.setToolTip(
+                    "Preserved in Stardew code mode because this line uses branching control tags."
+                )
+            else:
+                self.raw_toggle.setToolTip("Switch between plain text and raw Stardew Valley dialogue codes.")
+            display_text = text if show_raw else decoded.human_text
+            with QSignalBlocker(self.editor):
+                if self.editor.toPlainText() != display_text:
+                    self.editor.setPlainText(display_text)
+        finally:
+            self._updating = False
+        self._sync_feeling_ui()
+
+    def is_raw_mode(self) -> bool:
+        return self._raw_mode or self._forced_raw
+
+    def set_raw_mode(self, enabled: bool) -> None:
+        if self._forced_raw:
+            return
+        self.raw_toggle.setChecked(bool(enabled))
+
+    def toPlainText(self) -> str:
+        return self.editor.toPlainText()
+
+    def setPlainText(self, text: str) -> None:
+        self.editor.setPlainText(text)
+
+    def insert_next_box(self) -> None:
+        self.editor.insertPlainText("#$b#" if self.is_raw_mode() else PAGE_BREAK_MARKER)
+        self.editor.setFocus()
+
+    def insert_farmer(self) -> None:
+        self.editor.insertPlainText("@" if self.is_raw_mode() else FARMER_TOKEN)
+        self.editor.setFocus()
+
+    def insert_heart(self) -> None:
+        self.editor.insertPlainText("<" if self.is_raw_mode() else HEART_TOKEN)
+        self.editor.setFocus()
+
+    def set_emotion(self, command: str) -> None:
+        code = normalize_emotion_code(command)
+        if self.is_raw_mode():
+            text, pos = set_raw_emotion(
+                self.editor.toPlainText(),
+                self.editor.textCursor().position(),
+                command,
+            )
+            cursor = self.editor.textCursor()
+            cursor.beginEditBlock()
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(text)
+            cursor.endEditBlock()
+            cursor.setPosition(min(pos, len(text)))
+            self.editor.setTextCursor(cursor)
+            self.editor.setFocus()
+            return
+
+        human = self.editor.toPlainText()
+        boxes = split_human_boxes(human, allow_next_talk=False)
+        cur_idx = box_index_at_cursor(human, self.editor.textCursor().position(), allow_next_talk=False)
+        self._resize_box_emotions(len(boxes))
+        if 0 <= cur_idx < len(self._box_emotions):
+            self._box_emotions[cur_idx] = code
+        self._canonical = encode_dialogue_from_editor(
+            human,
+            "",
+            raw_mode=False,
+            box_emotions=self._box_emotions,
+            allow_next_talk=False,
+        )
+        self._sync_feeling_ui()
+        self.canonicalChanged.emit(self._canonical)
+        self.editor.setFocus()
+
+    def _resize_box_emotions(self, box_count: int) -> None:
+        target = max(1, int(box_count))
+        if len(self._box_emotions) < target:
+            self._box_emotions.extend([""] * (target - len(self._box_emotions)))
+        elif len(self._box_emotions) > target:
+            self._box_emotions = self._box_emotions[:target]
+
+    def _on_raw_toggled(self, checked: bool) -> None:
+        if self._updating or self._forced_raw:
+            return
+        self._raw_mode = bool(checked)
+        self.set_canonical_text(self._canonical)
+
+    def _on_editor_text_changed(self) -> None:
+        if self._updating:
+            return
+        current = self.editor.toPlainText()
+        if self.is_raw_mode():
+            self._canonical = current
+            decoded = decode_dialogue_for_editor(current, allow_next_talk=False)
+            self._forced_raw = decoded.is_raw_control_line
+            self._box_emotions = list(decoded.box_emotions) if decoded.box_emotions else [""]
+            with QSignalBlocker(self.raw_toggle):
+                self.raw_toggle.setEnabled(not self._forced_raw)
+                if self._forced_raw:
+                    self.raw_toggle.setChecked(True)
+        else:
+            if has_raw_control_tags(current, allow_next_talk=False):
+                self._canonical = current
+                self._forced_raw = True
+                self._raw_mode = True
+                with QSignalBlocker(self.raw_toggle):
+                    self.raw_toggle.setChecked(True)
+                    self.raw_toggle.setEnabled(False)
+            else:
+                boxes = split_human_boxes(current, allow_next_talk=False)
+                self._resize_box_emotions(len(boxes))
+                effective_emotions = list(self._box_emotions)
+                for idx, box in enumerate(boxes):
+                    match = _INLINE_TRAILING_EMOTION_RE.search(box)
+                    if match is not None and not effective_emotions[idx]:
+                        effective_emotions[idx] = normalize_emotion_code("$" + match.group(1))
+                self._canonical = encode_dialogue_from_editor(
+                    current,
+                    "",
+                    raw_mode=False,
+                    box_emotions=effective_emotions,
+                    allow_next_talk=False,
+                )
+        self._sync_feeling_ui()
+        self.canonicalChanged.emit(self._canonical)
+
+    def _sync_feeling_ui(self) -> None:
+        if self._forced_raw:
+            self.box_status_lbl.setText("Branching Stardew control line (preserved as-is)")
+            self.box_status_lbl.setVisible(True)
+            self.feeling_btn.setText("Feeling: Code")
+            self.feeling_btn.setIcon(QIcon())
+            for act in self._index_actions.values():
+                act.setChecked(False)
+            return
+
+        if self._raw_mode:
+            decoded = decode_dialogue_for_editor(self._canonical, allow_next_talk=False)
+            emotions = list(decoded.box_emotions) if decoded.box_emotions else [""]
+            cur_idx = min(
+                len(emotions) - 1,
+                self.editor.toPlainText()[: self.editor.textCursor().position()].count("#$b#"),
+            )
+        else:
+            human = self.editor.toPlainText()
+            boxes = split_human_boxes(human, allow_next_talk=False)
+            self._resize_box_emotions(len(boxes))
+            emotions = self._box_emotions
+            cur_idx = min(
+                len(emotions) - 1,
+                box_index_at_cursor(human, self.editor.textCursor().position(), allow_next_talk=False),
+            )
+
+        active_code = emotions[cur_idx] if (0 <= cur_idx < len(emotions)) else ""
+        active_idx = emotion_code_to_index(active_code)
+        for idx, act in self._index_actions.items():
+            act.setChecked(idx == active_idx)
+        active_act = self._index_actions.get(active_idx)
+        lbl = self._emotion_labels.get(active_idx, f"#{active_idx}")
+        self.feeling_btn.setText(f"Feeling: {lbl}")
+        self.feeling_btn.setIcon(active_act.icon() if active_act is not None else QIcon())
+
+        if len(emotions) > 1:
+            parts = [
+                f"Box {i + 1}: {self._emotion_labels.get(emotion_code_to_index(code), 'Custom')}"
+                for i, code in enumerate(emotions)
+            ]
+            self.box_status_lbl.setText(" · ".join(parts))
+            self.box_status_lbl.setVisible(True)
+        elif active_idx > 0:
+            self.box_status_lbl.setText(f"Expression: {lbl}")
+            self.box_status_lbl.setVisible(True)
+        else:
+            self.box_status_lbl.setVisible(False)
 
 
 def _set_tone(widget: QWidget, tone: str) -> None:
@@ -1406,6 +1769,9 @@ class DailyInspector(QWidget):
             self.stop_tab_btn.setChecked(idx == 0)
             self.rule_tab_btn.setChecked(idx == 1)
 
+    def active_tab(self) -> str:
+        return "rule" if self.tab_stack.currentIndex() == 1 else "stop"
+
     def _build_stop_page(self) -> QWidget:
         host = QWidget()
         host.setMinimumWidth(0)
@@ -1729,16 +2095,15 @@ class DailyInspector(QWidget):
         dlg_head.addWidget(self.preview_dlg_btn)
         dcl.addLayout(dlg_head)
 
-        self.stop_dialogue_edit = QPlainTextEdit()
-        self.stop_dialogue_edit.setPlaceholderText("What they say when spoken to at this stop…")
-        self.stop_dialogue_edit.setFixedHeight(66)
-        self.stop_dialogue_edit.setMinimumWidth(0)
-        self.stop_dialogue_edit.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.stop_dialogue_edit.setAccessibleName("Stop dialogue line")
-        self.stop_dialogue_edit.textChanged.connect(self._on_stop_dialogue_changed)
-        self.emotion_bar = EmotionBar(self.stop_dialogue_edit, compact=True)
-        dcl.addWidget(self.emotion_bar)
-        dcl.addWidget(self.stop_dialogue_edit)
+        self.stop_dialogue_composer = CodecDialogueEdit(
+            "What they say when spoken to at this stop…",
+            height=68,
+            accessible_name="Stop dialogue line",
+        )
+        self.stop_dialogue_edit = self.stop_dialogue_composer.editor
+        self.emotion_bar = self.stop_dialogue_composer
+        self.stop_dialogue_composer.canonicalChanged.connect(self._on_stop_dialogue_changed)
+        dcl.addWidget(self.stop_dialogue_composer)
 
         note_row = QHBoxLayout()
         note_row.setSpacing(6)
@@ -2375,8 +2740,7 @@ class DailyInspector(QWidget):
         with QSignalBlocker(self.attire_combo):
             self.attire_combo.setCurrentIndex(max(0, self.attire_combo.findData(stop.island_attire_action or "change_beach")))
 
-        with QSignalBlocker(self.stop_dialogue_edit):
-            self.stop_dialogue_edit.setPlainText(stop.dialogue_text)
+        self.stop_dialogue_composer.set_canonical_text(stop.dialogue_text)
         with QSignalBlocker(self.stop_note_edit):
             self.stop_note_edit.setText(stop.note)
 
@@ -2598,15 +2962,15 @@ class DailyInspector(QWidget):
         self._stop_animation_key = existing.schedule_animation_key
         self._on_stop_edited()
 
-    def _on_stop_dialogue_changed(self) -> None:
+    def _on_stop_dialogue_changed(self, _canonical: str = "") -> None:
         if self._loading:
             return
         self._on_stop_edited()
         if self.preview_dlg_btn.isChecked():
-            self.dialoguePreviewToggled.emit(True, self.stop_dialogue_edit.toPlainText())
+            self.dialoguePreviewToggled.emit(True, self.stop_dialogue_composer.canonical_text())
 
     def _on_preview_dialogue_toggled(self, checked: bool) -> None:
-        self.dialoguePreviewToggled.emit(checked, self.stop_dialogue_edit.toPlainText())
+        self.dialoguePreviewToggled.emit(checked, self.stop_dialogue_composer.canonical_text())
 
     def _on_play_on_map_toggled(self, checked: bool) -> None:
         self.play_on_map_btn.setText("■ Stop" if checked else "▶ Map")
@@ -2694,7 +3058,7 @@ class DailyInspector(QWidget):
             animation_clip_id=cid,
             animation_key=akey,
             island_attire_action=attire,  # type: ignore[arg-type]
-            dialogue_text=self.stop_dialogue_edit.toPlainText(),
+            dialogue_text=self.stop_dialogue_composer.canonical_text(),
             note=self.stop_note_edit.text(),
         )
         stops_list = list(self._rule.stops)

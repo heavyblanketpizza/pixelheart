@@ -1,13 +1,21 @@
-"""Live WorkspaceContext and canonical Story ReceiptAnchor grammar.
+"""Live WorkspaceContext and canonical StudioAnchor / Story ReceiptAnchor grammar.
 
 Pure Python, zero Qt dependencies. Shared between the AI Designer runtime
-(``meetcute_designer``) and the desktop Heart Events Studio bridge (``meetcute``).
+(``meetcute_designer``) and the desktop studio bridge (``meetcute``).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Literal
+
+from meetcute_core.anchors import (
+    ANCHOR_SCHEMES,
+    AnchorScheme,
+    StudioAnchor,
+    build_studio_anchor,
+    parse_studio_anchor,
+)
 
 
 WORKSPACE_HEADING = "<active workspace>"
@@ -33,19 +41,20 @@ _SECTION_TITLES: MappingProxyType[str, str] = MappingProxyType({
     "overview": "Overview",
     "identity": "About them",
     "dialogue": "Conversations",
-    "gifts": "Gifts",
     "schedule": "Daily routine",
+    "gifts": "Gifts",
     "story": "Heart Events Studio",
-    "artwork": "Artwork",
+    "letters": "Letters & quests",
+    "artwork": "Portraits & sprites",
     "home": "Home",
-    "export": "Export",
+    "export": "Play in Stardew",
 })
 
 
 @dataclass(frozen=True)
 class WorkspaceContext:
-    section: str                                     # overview|identity|dialogue|gifts|schedule|story|artwork|home|export
-    subtab: str = ""                                 # reactions|marriage|gift_reactions|routines|winter|beach|...
+    section: str                                     # overview|identity|dialogue|schedule|gifts|story|letters|artwork|home|export
+    subtab: str = ""                                 # profile|social|everyday|reactions|marriage|gift_reactions|movies|daily|festivals|special|tastes|custom_items|gallery|studio|mail|quests|default|...
     view_mode: Literal["gallery", "studio"] | None = None
     milestone_hearts: int | None = None              # 2, 4, 6, 8, 10, 14, or None
     event_id: str | None = None
@@ -73,6 +82,45 @@ class WorkspaceContext:
     top_issues: tuple[str, ...] = ()                 # up to 3 compact issue lines
     placeholders: tuple[tuple[str, str, str], ...] = ()  # up to 5 (kind, id, name)
     game_connected: bool = False
+    # Identity / Social (identity · profile|social)
+    birthday_summary: str = ""
+    social_circle_count: int = 0
+    selected_social_npc: str = ""
+    # Conversations & Movies (dialogue · everyday|reactions|marriage|gift_reactions|movies)
+    selected_dialogue_key: str = ""
+    selected_dialogue_label: str = ""
+    dialogue_coverage: str = ""
+    selected_movie_id: str = ""
+    # Daily routine & Festivals (schedule · daily|festivals|special)
+    routine_mode: str = ""
+    selected_rule_key: str = ""
+    selected_rule_name: str = ""
+    selected_stop_index: int | None = None
+    selected_festival_id: str = ""
+    selected_festival_year: int | None = None
+    selected_festival_phase: str = ""
+    # Gifts & Signature Items (gifts · tastes|custom_items)
+    gift_summary: str = ""
+    selected_custom_item_id: str = ""
+    selected_custom_item_name: str = ""
+    custom_item_count: int = 0
+    # Letters & Quests (letters · mail|quests)
+    selected_mail_id: str = ""
+    selected_quest_id: str = ""
+    mail_count: int = 0
+    quest_count: int = 0
+    # Artwork (artwork · default|spring|summer|fall|winter|beach)
+    artwork_kind: str = ""
+    artwork_frame_count: int | None = 0
+    # Home (home · home|spouse_room|spouse_patio|catalogue)
+    active_location_id: str = ""
+    active_room_name: str = ""
+    placed_furniture_count: int | None = 0
+    # Play in Stardew (export · check|playtest)
+    export_error_count: int = 0
+    export_warning_count: int = 0
+    smapi_error_count: int = 0
+    selected_playtest_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -352,9 +400,153 @@ def format_workspace_context(workspace: WorkspaceContext) -> str:
         sub = f" · {workspace.subtab}" if workspace.subtab else ""
         lines.append(f"Section: {section_title}{sub}")
 
+        if workspace.section == "identity":
+            id_bits: list[str] = []
+            if workspace.birthday_summary:
+                id_bits.append(f"Birthday: {workspace.birthday_summary}")
+            if workspace.social_circle_count:
+                id_bits.append(f"Social circle: {workspace.social_circle_count}")
+            if id_bits:
+                lines.append(" · ".join(id_bits))
+            if workspace.selected_social_npc:
+                lines.append(f"Selected villager: {workspace.selected_social_npc}")
+
+        elif workspace.section == "dialogue":
+            if workspace.dialogue_coverage:
+                lines.append(f"Coverage: {workspace.dialogue_coverage}")
+            sel_bits = []
+            if workspace.selected_dialogue_key or workspace.selected_dialogue_label:
+                lbl = workspace.selected_dialogue_label or workspace.selected_dialogue_key
+                key_note = (
+                    f" ({workspace.selected_dialogue_key})"
+                    if workspace.selected_dialogue_key and workspace.selected_dialogue_key != lbl
+                    else ""
+                )
+                sel_bits.append(f"Line: {lbl}{key_note}")
+            if workspace.selected_movie_id:
+                sel_bits.append(f"Movie: {workspace.selected_movie_id}")
+            if sel_bits:
+                lines.append("Selection: " + " · ".join(sel_bits))
+
+        elif workspace.section == "schedule":
+            sched_bits: list[str] = []
+            if workspace.routine_mode:
+                sched_bits.append(f"Mode: {workspace.routine_mode}")
+            if workspace.selected_rule_key or workspace.selected_rule_name:
+                rlabel = workspace.selected_rule_name or workspace.selected_rule_key
+                rkey = (
+                    f" [{workspace.selected_rule_key}]"
+                    if workspace.selected_rule_key and workspace.selected_rule_key != rlabel
+                    else ""
+                )
+                stop_note = (
+                    f" · stop #{workspace.selected_stop_index + 1}"
+                    if workspace.selected_stop_index is not None
+                    else ""
+                )
+                sched_bits.append(f"Rule: {rlabel}{rkey}{stop_note}")
+            if sched_bits:
+                lines.append(" · ".join(sched_bits))
+            if workspace.selected_festival_id:
+                fest_bits = [f"Festival: {workspace.selected_festival_id}"]
+                if workspace.selected_festival_year is not None:
+                    fest_bits.append(f"Year {workspace.selected_festival_year}")
+                if workspace.selected_festival_phase:
+                    fest_bits.append(workspace.selected_festival_phase)
+                lines.append(" · ".join(fest_bits))
+
+        elif workspace.section == "gifts":
+            gift_bits: list[str] = []
+            if workspace.gift_summary:
+                gift_bits.append(workspace.gift_summary)
+            if workspace.custom_item_count:
+                gift_bits.append(f"{workspace.custom_item_count} signature item{'' if workspace.custom_item_count == 1 else 's'}")
+            if gift_bits:
+                lines.append("Summary: " + " · ".join(gift_bits))
+            if workspace.selected_custom_item_id or workspace.selected_custom_item_name:
+                iname = workspace.selected_custom_item_name or workspace.selected_custom_item_id
+                iid = (
+                    f" (id: {workspace.selected_custom_item_id})"
+                    if workspace.selected_custom_item_id and workspace.selected_custom_item_id != iname
+                    else ""
+                )
+                lines.append(f"Selected item: {iname}{iid}")
+
+        elif workspace.section == "letters":
+            lines.append(
+                f"Inventory: {workspace.mail_count} letter{'' if workspace.mail_count == 1 else 's'} · "
+                f"{workspace.quest_count} quest{'' if workspace.quest_count == 1 else 's'}"
+            )
+            sel_bits = []
+            if workspace.selected_mail_id:
+                sel_bits.append(f"Mail: {workspace.selected_mail_id}")
+            if workspace.selected_quest_id:
+                sel_bits.append(f"Quest: {workspace.selected_quest_id}")
+            if sel_bits:
+                lines.append("Selection: " + " · ".join(sel_bits))
+
+        elif workspace.section == "artwork":
+            art_bits: list[str] = []
+            if workspace.artwork_kind:
+                art_bits.append(f"Sheet: {workspace.artwork_kind}")
+            if workspace.artwork_frame_count:
+                art_bits.append(f"{workspace.artwork_frame_count} frames")
+            if art_bits:
+                lines.append(" · ".join(art_bits))
+
+        elif workspace.section == "home":
+            home_bits: list[str] = []
+            if workspace.active_location_id:
+                home_bits.append(f"Location: {workspace.active_location_id}")
+            if workspace.active_room_name:
+                home_bits.append(f"Room: {workspace.active_room_name}")
+            if workspace.placed_furniture_count:
+                home_bits.append(f"{workspace.placed_furniture_count} placed items")
+            if home_bits:
+                lines.append(" · ".join(home_bits))
+
+        elif workspace.section == "export":
+            exp_bits = [
+                f"{workspace.export_error_count} error{'' if workspace.export_error_count == 1 else 's'}",
+                f"{workspace.export_warning_count} warning{'' if workspace.export_warning_count == 1 else 's'}",
+            ]
+            if workspace.smapi_error_count:
+                exp_bits.append(f"{workspace.smapi_error_count} SMAPI error{'' if workspace.smapi_error_count == 1 else 's'}")
+            lines.append("Checks: " + " · ".join(exp_bits))
+            if workspace.selected_playtest_id:
+                lines.append(f"Playtest target: {workspace.selected_playtest_id}")
+
+        if workspace.readiness_level:
+            count_note = f" ({workspace.readiness_count} issue{'' if workspace.readiness_count == 1 else 's'})" if workspace.readiness_count else ""
+            lines.append(f"Readiness: {workspace.readiness_level}{count_note}")
+            for issue in workspace.top_issues[:3]:
+                lines.append(f"  - {issue}")
+
+        if workspace.placeholders:
+            ph_text = ", ".join(f'{kind}:{aid} ("{aname}")' for kind, aid, aname in workspace.placeholders[:5])
+            lines.append(f"Placeholders: {ph_text}")
+
     if workspace.game_connected:
         lines.append("Game maps: Stardew Valley connected (exact collision grids available via inspect_scene_map)")
     else:
         lines.append("Game maps: offline reference mode (73 vanilla map bounds available via inspect_scene_map)")
 
     return "\n".join(lines)
+
+
+__all__ = [
+    "ANCHOR_SCHEMES",
+    "AnchorScheme",
+    "ReceiptAnchor",
+    "STEP_LABELS",
+    "StoryReceiptTarget",
+    "StudioAnchor",
+    "WORKSPACE_HEADING",
+    "WorkspaceContext",
+    "build_asset_anchor",
+    "build_story_anchor",
+    "build_studio_anchor",
+    "format_workspace_context",
+    "parse_story_anchor",
+    "parse_studio_anchor",
+]

@@ -321,6 +321,40 @@ def extract_tbin_collision_grid(data):
     return bytes(grid)
 
 
+def _resolve_tilesheet_asset(root, raw_image, season, dependencies):
+    """Resolve a map tilesheet reference safely within Content/ (or Content/Maps/)."""
+    image = str(raw_image).replace('\\', '/')
+    if image.lower().endswith(('.png', '.xnb')):
+        image = image[:-4]
+    if not _ASSET.fullmatch(image) or any(part in ('', '.', '..') for part in image.split('/')):
+        raise XnbError('The game map has an unsupported tilesheet path.')
+    if image.startswith('Maps/'):
+        base_candidates = (image,)
+    elif '/' in image:
+        base_candidates = ('Maps/' + image, image)
+    else:
+        base_candidates = ('Maps/' + image,)
+
+    for index, base in enumerate(base_candidates):
+        parent, sep, basename = base.rpartition('/')
+        if season in ('summer', 'fall', 'winter') and basename.startswith('spring_'):
+            seasonal = f'{parent}{sep}{season}{basename[6:]}'
+            dependencies.append(_dependency_key(root, root / (seasonal + '.xnb')))
+            try:
+                asset_path(root, seasonal)
+                return seasonal
+            except XnbError:
+                pass
+        try:
+            asset_path(root, base)
+            return base
+        except XnbError:
+            if index + 1 < len(base_candidates):
+                dependencies.append(_dependency_key(root, root / (base + '.xnb')))
+    asset_path(root, base_candidates[0])
+    return base_candidates[0]
+
+
 def load_game_map(folder, location, *, season='spring', maximum=2048):
     """Render actual map Back/Buildings and Front/AlwaysFront into two images."""
     if not isinstance(location, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,191}', location):
@@ -343,29 +377,16 @@ def load_game_map(folder, location, *, season='spring', maximum=2048):
     dependencies, textures, unique_textures = [map_key], {}, {}
     texture_pixels = 0
     for sheet_id, sheet in data['sheets'].items():
-        image = sheet['image'].replace('\\', '/')
-        if image.startswith('Maps/'):
-            image = image[5:]
-        image = image.rsplit('.', 1)[0] if image.lower().endswith(('.png', '.xnb')) else image
-        if '/' in image:
-            raise XnbError('The game map has an unsupported tilesheet path.')
-        if season in ('summer', 'fall', 'winter') and image.startswith('spring_'):
-            seasonal = season + image[6:]
-            dependencies.append(_dependency_key(root, root / ('Maps/' + seasonal + '.xnb')))
-            try:
-                asset_path(root, 'Maps/' + seasonal)
-                image = seasonal
-            except XnbError:
-                pass
-        if image in unique_textures:
-            texture = unique_textures[image]
+        asset_name = _resolve_tilesheet_asset(root, sheet['image'], season, dependencies)
+        if asset_name in unique_textures:
+            texture = unique_textures[asset_name]
         else:
-            texture, texture_path, key = load_texture(root, 'Maps/' + image)
+            texture, texture_path, key = load_texture(root, asset_name)
             texture_pixels += texture.width * texture.height
             if texture_pixels > _MAX_MAP_TEXTURE_PIXELS:
                 texture.close()
                 raise XnbError('The map tilesheets exceed the combined preview image limit.')
-            unique_textures[image] = texture
+            unique_textures[asset_name] = texture
             dependencies.append(key[1])
         textures[sheet_id] = texture
     width = max(layer['size'][0] for layer in data['layers'])

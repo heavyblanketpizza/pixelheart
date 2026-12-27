@@ -248,6 +248,40 @@ class LifeTests(unittest.TestCase):
         compile_life(self.character)
         self.assertEqual(self.character, snapshot)
 
+    def test_v2_routine_supersedes_legacy_life_routines_and_preserves_track2_fields(self):
+        from meetcute_core.routine import RoutinePack, ScheduleRule, ScheduleStop, serialize_routine
+
+        stale_routine = self.add("routines")
+        stale_routine["stops"] = [{"time": "bad_time", "location": "Bad/Map", "x": 0, "y": 0}]
+        self.assertTrue(self.errors())
+
+        # Once a v2 RoutinePack is active, life_issues and compile_life ignore stale life.routines
+        pack = RoutinePack(
+            rules=(
+                ScheduleRule(
+                    id="r1",
+                    name="Spring daily",
+                    trigger_kind="season",
+                    season="spring",
+                    stops=(ScheduleStop(id="s1", time=900, location="Town", x=32, y=62, facing="down"),),
+                ),
+            )
+        )
+        self.character["routine"] = serialize_routine(pack)
+        self.character["movies"] = {"version": 1, "reactions": [], "concessions": {"loved": [], "liked": [], "disliked": []}}
+        self.character["mail"] = [{"id": "m1", "slug": "hello", "title": "Hi", "body": "Hello!", "enabled": True}]
+        self.character["quests"] = []
+        self.character["custom_items"] = []
+        self.character["custom_recipes"] = []
+        self.character["relationships"] = [{"id": "rel1", "name": "Leah", "relation": "Friend", "game_relation": "", "export_to_game": True}]
+
+        dialogue_row = self.add(text="Good morning, @!$h")
+        self.assertEqual(self.errors(), [])
+        compiled = compile_life(self.character, "Example.Sol")
+        self.assertEqual(len(compiled["patches"]), 1)
+        self.assertEqual(compiled["patches"][0]["Target"], "Characters/Dialogue/Example.Sol")
+        self.assertEqual(compiled["patches"][0]["Entries"]["Mon"], dialogue_row["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

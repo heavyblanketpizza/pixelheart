@@ -220,6 +220,29 @@ class ExportTests(unittest.TestCase):
                 lines = json.loads(archive.read("[CP] Mira/assets/dialogue.json"))
                 self.assertEqual(lines.get("Resort"), "I like the waves." if authored else None)
 
+    def test_qualified_beach_drink_key_survives_export_and_project_backup(self):
+        from meetcute_core.routine import serialize_routine
+        from meetcute_core.routine_migration import migrate_character_to_routine
+        from meetcute_core.story import exported_npc_id
+
+        self.data["routine"] = serialize_routine(migrate_character_to_routine(self.data))
+        beach = Path(self.temporary.name) / "beach.png"
+        Image.new("RGBA", (64, 160), "blue").save(beach)
+        key = exported_npc_id(self.data).lower() + "_beach_drink"
+        clip = {"id": "drink", "name": "Drink", "schedule_animation_key": key,
+                "steps": [{"frame": i} for i in (16, 17, 18, 19, 18, 17)]}
+        blob = build_mod_archive(
+            self.data, self.portrait, self.sprite, appearances={"beach": {"sprite": beach}},
+            project_document={"character": self.data, "event_assets": {"clips": [clip]}},
+        )
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            changes = json.loads(archive.read("[CP] Mira/content.json"))["Changes"]
+            backup = json.loads(archive.read("[CP] Mira/project.json"))
+        animations = [p["Entries"][key] for p in changes
+                      if p["Target"] == "Data/animationDescriptions" and key in p["Entries"]]
+        self.assertEqual(animations, ["16/16 17 18 19 18 17/16"])
+        self.assertEqual(backup["event_assets"]["clips"][0]["schedule_animation_key"], key)
+
     def test_romance_custom_mapping_does_not_require_a_kiss_on_beach(self):
         beach = Path(self.temporary.name) / "beach.png"
         Image.new("RGBA", (64, 160), "blue").save(beach)
@@ -490,6 +513,655 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(first["UniqueID"], manifest(self.data)["UniqueID"])
         self.data["id"] = "another-project"
         self.assertNotEqual(first["UniqueID"], manifest(self.data)["UniqueID"])
+
+
+class Track2ExportValidationAndStorageTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.portrait = self.root / "portraits.png"
+        self.sprite = self.root / "sprites.png"
+        Image.new("RGBA", (128, 192), (180, 90, 120, 255)).save(self.portrait)
+        Image.new("RGBA", (64, 480), (90, 180, 120, 255)).save(self.sprite)
+        self.tea_png = self.root / "custom_items" / "frost_tea.png"
+        self.charm_png = self.root / "custom_items" / "lantern_charm.png"
+        self.tea_png.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (16, 16), (90, 190, 175, 255)).save(self.tea_png)
+        Image.new("RGBA", (16, 16), (235, 195, 90, 255)).save(self.charm_png)
+
+        from meetcute_core.routine import (
+            ActiveFestivalEntry,
+            FestivalSpot,
+            FestivalYearPlan,
+            RoutinePack,
+            ScheduleRule,
+            ScheduleStop,
+            SpecialDaysPlan,
+            serialize_routine,
+        )
+
+        self.rpack = RoutinePack(
+            rules=(
+                ScheduleRule(
+                    id="r-spring",
+                    name="Spring daily",
+                    trigger_kind="season",
+                    season="spring",
+                    stops=(
+                        ScheduleStop(id="s1", time=800, location="Town", x=32, y=62, facing="down"),
+                        ScheduleStop(id="s2", time=1800, stop_kind="bed", location="bed"),
+                    ),
+                ),
+            ),
+            festivals={
+                "spring24": ActiveFestivalEntry(
+                    festival_id="spring24",
+                    attends=True,
+                    year1=FestivalYearPlan(setup=FestivalSpot(x=15, y=25, facing="down"), dialogue="Lovely dance!$h"),
+                ),
+            },
+            special_days=SpecialDaysPlan(
+                flower_dance_can_dance=None,
+                winter_star_participant="auto",
+                can_visit_island="TRUE",
+                resort_dialogues={"Resort": "My custom island line!$h", "Resort_Bar": "Cold cider by the sea."},
+            ),
+        )
+        self.data = {
+            "id": "maren-track2",
+            "name": "Maren",
+            "internal_name": "Maren",
+            "tagline": "Botanist and lantern-maker",
+            "pronouns": "she/her",
+            "gender": "Female",
+            "age": "adult",
+            "season": "fall",
+            "day": 8,
+            "romanceable": True,
+            "manners": "polite",
+            "social_anxiety": "neutral",
+            "optimism": "positive",
+            "home_map": "Town",
+            "home_x": 32,
+            "home_y": 62,
+            "dialogues": [
+                {"id": "d1", "trigger": "Introduction", "text": "Hello, @! I'm Maren.$h"},
+                {"id": "d2", "trigger": "Mon", "text": "Fresh mint by the river."},
+            ],
+            "schedule": [
+                {"id": "st1", "time": "08:00", "location": "Town", "x": 32, "y": 62, "facing": "down", "activity": ""},
+            ],
+            "routine": serialize_routine(self.rpack),
+            "gifts": {
+                "love": ["(O)421", "(O){{ModId}}_lantern_charm"],
+                "like": ["(O)395"],
+                "dislike": ["(O)330"],
+                "hate": ["(O)168"],
+            },
+            "events": [],
+            "relationships": [
+                {"id": "rel-leah", "name": "Leah", "relation": "Friend", "game_relation": "", "export_to_game": True},
+                {"id": "rel-alder", "name": "Elliott", "relation": "Colleague", "game_relation": "colleague", "export_to_game": True},
+                {"id": "rel-farmer", "name": "Lantern Arc", "relation": "Farmer bond", "export_to_game": False, "story": {"stage": "outline", "target": "farmer"}},
+            ],
+            "movies": {
+                "version": 1,
+                "invite_dialogue": "Let's go to the theater, @!$h",
+                "spouse_invite_dialogue": "Date night at the movies!$l",
+                "reject_movie_dialogue": "Not that film today, @.$s",
+                "reactions": [
+                    {"id": "rx-fb", "tag": "love", "response": "like", "special_responses": {"after_movie": {"text": "Loved it!$h", "script": "", "response_point": ""}}},
+                    {"id": "rx-myst", "tag": "fall_movie_0", "response": "love", "special_responses": {"during_movie": {"text": "Great lighting!", "script": "/emote $npc 20", "response_point": "mysterium_shadow"}}},
+                    {"id": "rx-rej", "tag": "summer_movie_0", "response": "reject"},
+                ],
+                "concessions": {"loved": ["Jasmine Tea"], "liked": ["Gourmet"], "disliked": ["Joja"]},
+            },
+            "custom_items": [
+                {
+                    "id": "ci-tea",
+                    "slug": "frost_tea",
+                    "display_name": "Herbal Frost Tea",
+                    "description": "Winter mint tea.",
+                    "category": -7,
+                    "item_type": "Cooking",
+                    "price": 180,
+                    "edibility": 24,
+                    "is_drink": True,
+                    "sprite_ref": "custom_items/frost_tea.png",
+                    "placeholder": False,
+                    "gift_taste": "love",
+                },
+                {
+                    "id": "ci-charm",
+                    "slug": "lantern_charm",
+                    "display_name": "Lantern Charm",
+                    "description": "Warm brass lantern charm.",
+                    "category": -26,
+                    "item_type": "Crafting",
+                    "price": 240,
+                    "edibility": -300,
+                    "is_drink": False,
+                    "sprite_ref": "custom_items/lantern_charm.png",
+                    "placeholder": False,
+                    "gift_taste": "",
+                },
+            ],
+            "custom_recipes": [
+                {
+                    "id": "cr-tea",
+                    "item_id": "ci-tea",
+                    "recipe_kind": "cooking",
+                    "display_name": "Herbal Frost Tea",
+                    "ingredients": [["815", 1], ["418", 1]],
+                    "yield_count": 1,
+                    "unlock_mode": "mail",
+                },
+                {
+                    "id": "cr-charm",
+                    "item_id": "ci-charm",
+                    "recipe_kind": "crafting",
+                    "display_name": "Lantern Charm",
+                    "ingredients": [["335", 1], ["338", 2]],
+                    "yield_count": 1,
+                    "unlock_mode": "mail",
+                    "station": "Home",
+                },
+            ],
+            "mail": [
+                {
+                    "id": "m-tea",
+                    "slug": "tea_recipe",
+                    "title": "Maren's Tea Recipe",
+                    "body": "Dear {Farmer},\n\nTry this tea!\n\n-Maren",
+                    "background": 1,
+                    "text_color": "white",
+                    "attachment": {"kind": "cooking_recipe", "recipe_name": "Herbal Frost Tea"},
+                    "trigger": {"kind": "hearts", "hearts": 2, "send_same_day": False},
+                    "enabled": True,
+                },
+                {
+                    "id": "m-charm",
+                    "slug": "charm_recipe",
+                    "title": "Lantern Charm Blueprint",
+                    "body": "Dear {Farmer},\n\nCraft one anytime!\n\n-Maren",
+                    "background": 0,
+                    "text_color": "black",
+                    "attachment": {"kind": "crafting_recipe", "recipe_name": "Lantern Charm"},
+                    "trigger": {"kind": "hearts", "hearts": 4, "send_same_day": True},
+                    "enabled": True,
+                },
+                {
+                    "id": "m-quest",
+                    "slug": "tea_favor",
+                    "title": "A Warm Cup",
+                    "body": "Could you bring a cup of tea, {Farmer}?",
+                    "background": 2,
+                    "text_color": "white",
+                    "attachment": {"kind": "quest", "quest_id": "q-tea"},
+                    "trigger": {"kind": "hearts", "hearts": 6, "send_same_day": False},
+                    "enabled": True,
+                },
+            ],
+            "quests": [
+                {
+                    "id": "q-tea",
+                    "slug": "warm_cup",
+                    "quest_type": "ItemDelivery",
+                    "title": "A Warm Cup",
+                    "description": "Bring Maren Herbal Frost Tea.",
+                    "objective": "Bring Maren 1 Herbal Frost Tea.",
+                    "target_npc": "$npc",
+                    "target_item_id": "custom:frost_tea",
+                    "count": 1,
+                    "reaction_text": "Warm and fragrant! Thank you, @.$h",
+                    "money_reward": 300,
+                    "can_be_cancelled": True,
+                    "start_mode": "mail",
+                    "enabled": True,
+                },
+            ],
+        }
+
+    def test_full_track2_export_fixes_all_base_bugs_and_stamps_log_names(self):
+        from meetcute_core.anchors import extract_log_name_anchor, parse_studio_anchor
+        from meetcute_core.smapi_log_parser import parse_smapi_log_for_mod
+
+        beach_sprite = self.root / "beach.png"
+        Image.new("RGBA", (64, 128), (220, 170, 90, 255)).save(beach_sprite)
+
+        issues = validate_character(
+            self.data, self.portrait, self.sprite,
+            appearances={"beach": {"sprite": beach_sprite}},
+            project_root=self.root,
+        )
+        self.assertEqual([i for i in issues if i["level"] == "error"], [])
+        # Exported social links MUST NOT trigger stale "Relationship notes stay in the project" warnings
+        stale_rel_warnings = [
+            i for i in issues
+            if i["level"] == "warning" and i["field"] in ("relationships.0", "relationships.1")
+            and "Relationship notes stay in the project" in i["message"]
+        ]
+        self.assertEqual(stale_rel_warnings, [])
+        # Non-exported farmer arc retains its helpful warning
+        self.assertTrue(any(i["field"] == "relationships.2" and i["level"] == "warning" for i in issues))
+
+        blob = build_mod_archive(
+            self.data, self.portrait, self.sprite,
+            appearances={"beach": {"sprite": beach_sprite}},
+            project_root=self.root,
+        )
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            prefix = "[CP] Maren/"
+            manifest = json.loads(zf.read(prefix + "manifest.json"))
+            content = json.loads(zf.read(prefix + "content.json"))
+            dialogue = json.loads(zf.read(prefix + "assets/dialogue.json"))
+            readme = zf.read(prefix + "README.txt").decode("utf-8")
+            changes = content["Changes"]
+
+            # 1. FriendsAndFamily exported & FlowerDanceCanDance/WinterStarParticipant omitted (auto)
+            char_patch = next(p for p in changes if p["Target"] == "Data/Characters")
+            npc_id, npc = next(iter(char_patch["Entries"].items()))
+            self.assertEqual(npc["FriendsAndFamily"], {"Leah": "", "Elliott": "colleague"})
+            self.assertNotIn("FlowerDanceCanDance", npc)
+            self.assertNotIn("WinterStarParticipant", npc)
+
+            # 2. Custom items atlas (32x16 RGBA) + Data/Objects + Cooking/Crafting + NPCGiftTastes override
+            with Image.open(io.BytesIO(zf.read(prefix + "assets/objects.png"))) as atlas:
+                self.assertEqual(atlas.size, (32, 16))
+                self.assertEqual(atlas.mode, "RGBA")
+            obj_patch = next(p for p in changes if p["Target"] == "Data/Objects")
+            self.assertIn("{{ModId}}_frost_tea", obj_patch["Entries"])
+            self.assertIn("{{ModId}}_lantern_charm", obj_patch["Entries"])
+            gift_entry = next(p for p in changes if p["Target"] == "Data/NPCGiftTastes")["Entries"][npc_id]
+            love_ids = gift_entry.split("/")[1].split()
+            self.assertIn("{{ModId}}_frost_tea", love_ids)
+            self.assertIn("{{ModId}}_lantern_charm", love_ids)
+
+            # 3. Movies & Concessions
+            movie_patch = next(p for p in changes if p["Target"] == "Data/MoviesReactions")
+            self.assertEqual(movie_patch["Entries"][npc_id]["NPCName"], npc_id)
+            tags = [r["Tag"] for r in movie_patch["Entries"][npc_id]["Reactions"]]
+            self.assertLess(tags.index("fall_movie_0"), tags.index("love"))
+            conc_patch = next(p for p in changes if p["Target"] == "Data/ConcessionTastes")
+            self.assertEqual(conc_patch["Entries"][npc_id]["Name"], npc_id)
+            strings_patch = next(p for p in changes if p["Target"] == "Strings/Characters")
+            self.assertIn(f"MovieInvite_Spouse_{npc_id}", strings_patch["Entries"])
+
+            # 4. Mail, Quests & TriggerActions
+            mail_patch = next(p for p in changes if p["Target"] == "Data/mail")
+            self.assertIn("%item cookingRecipe Herbal Frost Tea %%", mail_patch["Entries"]["{{ModId}}_mail_tea_recipe"])
+            self.assertIn("%item craftingRecipe Lantern_Charm %%", mail_patch["Entries"]["{{ModId}}_mail_charm_recipe"])
+            self.assertIn("%item quest {{ModId}}_quest_warm_cup %%", mail_patch["Entries"]["{{ModId}}_mail_tea_favor"])
+            quest_patch = next(p for p in changes if p["Target"] == "Data/Quests")
+            self.assertEqual(len(quest_patch["Entries"]["{{ModId}}_quest_warm_cup"].split("/")), 10)
+            trig_patch = next(p for p in changes if p["Target"] == "Data/TriggerActions")
+            for tk, tv in trig_patch["Entries"].items():
+                self.assertEqual(tv["Id"], tk)
+            self.assertEqual(trig_patch["Entries"]["{{ModId}}_trigger_mail_charm_recipe"]["Trigger"], "DayStarted")
+            self.assertTrue(trig_patch["Entries"]["{{ModId}}_trigger_mail_charm_recipe"]["Action"].endswith(" Now"))
+
+            # 5. Resort dialogue merge preserves authored Resort + Resort_Bar (never shadowed by RESORT_GREETING)
+            self.assertEqual(dialogue["Resort"], "My custom island line!$h")
+            self.assertEqual(dialogue["Resort_Bar"], "Cold cider by the sea.")
+
+            # 6. Dynamic README reports actual authored festivals & Track 2 features
+            self.assertNotIn("Festival participation is disabled.", readme)
+            self.assertIn("Flower Dance", readme)
+            self.assertIn("Movies & concessions", readme)
+            self.assertIn("Mailbox & quests", readme)
+            self.assertIn("Custom signature items", readme)
+            self.assertIn("FriendsAndFamily", readme)
+
+            # 7. Every patch carries a valid [MEETC#TE:<anchor>] LogName round-tripping through smapi_log_parser
+            for patch in changes:
+                log_name = patch.get("LogName", "")
+                anchor = extract_log_name_anchor(log_name)
+                self.assertIsNotNone(anchor, patch)
+                self.assertIsNotNone(parse_studio_anchor(anchor), anchor)
+            sample_patch = mail_patch
+            sim_log = f'[12:00:00 ERROR Content Patcher] Can\'t apply data patch "{sample_patch["LogName"]}" to Data/mail: test.'
+            diags = parse_smapi_log_for_mod(sim_log, mod_id=manifest["UniqueID"], npc_internal_name="Maren", npc_id=npc_id)
+            self.assertEqual(len(diags), 1)
+            self.assertEqual(diags[0].studio_anchor, "mail:")
+
+    def test_explicit_flower_dance_and_winter_star_flags_remain_honored(self):
+        explicit = copy.deepcopy(self.data)
+        explicit["routine"]["special_days"]["flower_dance_can_dance"] = False
+        explicit["routine"]["special_days"]["winter_star_participant"] = "FALSE"
+        blob = build_mod_archive(explicit, self.portrait, self.sprite, project_root=self.root)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            changes = json.loads(zf.read("[CP] Maren/content.json"))["Changes"]
+            npc = next(iter(next(p for p in changes if p["Target"] == "Data/Characters")["Entries"].values()))
+            self.assertIs(npc["FlowerDanceCanDance"], False)
+            self.assertEqual(npc["WinterStarParticipant"], "FALSE")
+
+        explicit["routine"]["special_days"]["flower_dance_can_dance"] = True
+        explicit["routine"]["special_days"]["winter_star_participant"] = "TRUE"
+        blob2 = build_mod_archive(explicit, self.portrait, self.sprite, project_root=self.root)
+        with zipfile.ZipFile(io.BytesIO(blob2)) as zf:
+            changes2 = json.loads(zf.read("[CP] Maren/content.json"))["Changes"]
+            npc2 = next(iter(next(p for p in changes2 if p["Target"] == "Data/Characters")["Entries"].values()))
+            self.assertIs(npc2["FlowerDanceCanDance"], True)
+            self.assertEqual(npc2["WinterStarParticipant"], "TRUE")
+
+    def test_validate_draft_accepts_v2_routine_and_all_track2_keys_and_projects_copy_custom_items(self):
+        from meetcute_core.projects import ProjectError, copy_project, save_project
+        from meetcute_core.validation import DraftValidationError, validate_draft
+
+        # Base bug fixed: validate_draft no longer raises {"routine": "This field is not editable."}
+        cleaned = validate_draft(self.data)
+        for key in ("routine", "movies", "mail", "quests", "custom_items", "custom_recipes", "relationships"):
+            self.assertIn(key, cleaned)
+
+        # Invalid game_relation type is caught by validate_draft
+        bad_rel = copy.deepcopy(self.data)
+        bad_rel["relationships"][0]["export_to_game"] = "yes"
+        with self.assertRaises(DraftValidationError) as raised:
+            validate_draft(bad_rel)
+        self.assertIn("relationships.0.export_to_game", raised.exception.errors)
+
+        # projects.py saves & atomically copies custom_items/*.png while blocking path traversal
+        doc = {"format": "meetcute-project", "version": 1, "character": copy.deepcopy(self.data), "artwork": {"portrait": None, "sprite": None}}
+        src_file = save_project(doc, self.root / "character.json")
+        dst_dir = self.root / "copied_proj"
+        dst_file = copy_project(load_project(src_file), src_file, dst_dir / "character.json")
+        self.assertTrue((dst_dir / "custom_items" / "frost_tea.png").is_file())
+        self.assertEqual((dst_dir / "custom_items" / "frost_tea.png").read_bytes(), self.tea_png.read_bytes())
+        self.assertEqual(load_project(dst_file)["character"]["custom_items"][0]["slug"], "frost_tea")
+
+        bad_doc = copy.deepcopy(doc)
+        bad_doc["character"]["custom_items"][0]["sprite_ref"] = "../outside.png"
+        with self.assertRaises(ProjectError):
+            save_project(bad_doc, self.root / "bad_proj" / "character.json")
+
+    def test_custom_item_gift_reaction_tokens_export_via_editdata_and_pass_verifier(self):
+        from meetcute_core.anchors import extract_log_name_anchor
+        from meetcute_core.story import exported_mod_id
+        from scripts.verify_full_mod_export import verify_mod_archive
+
+        data = copy.deepcopy(self.data)
+        mod_id = exported_mod_id(data)
+        data["dialogues"].extend([
+            {
+                "id": "d-gift-token",
+                "trigger": "AcceptGift_(O){{ModId}}_frost_tea",
+                "text": "Fresh Herbal Frost Tea?! You remembered my favorite blend!$l",
+            },
+            {
+                "id": "d-gift-resolved",
+                "trigger": f"AcceptGift_(O){mod_id}_lantern_charm",
+                "text": "A Lantern Charm! I'll hang it right beside my desk.$h",
+            },
+            {
+                "id": "d-bday-token",
+                "trigger": "AcceptBirthdayGift_(O){{ModId}}_frost_tea",
+                "text": "Birthday frost tea! Best morning of the year!$l",
+                "alternatives": ["Another year, another steaming cup of frost tea!$h"],
+            },
+        ])
+        issues = validate_character(data, self.portrait, self.sprite, project_root=self.root)
+        self.assertEqual([i for i in issues if i["level"] == "error"], [])
+
+        # Arbitrary CP tokens in dialogue keys remain rejected
+        bad_token = copy.deepcopy(data)
+        bad_token["dialogues"].append({"id": "d-evil", "trigger": "Mon_{{Evil}}", "text": "Nope"})
+        bad_errors = [i for i in validate_character(bad_token, self.portrait, self.sprite, project_root=self.root) if i["level"] == "error"]
+        self.assertTrue(any(i["field"].startswith("dialogues.") for i in bad_errors))
+
+        # Duplicate token vs concrete resolved key is caught
+        dup_token = copy.deepcopy(data)
+        dup_token["dialogues"].append({
+            "id": "d-dup",
+            "trigger": f"AcceptGift_(O){mod_id}_frost_tea",
+            "text": "Duplicate resolved trigger",
+        })
+        dup_errors = [i for i in validate_character(dup_token, self.portrait, self.sprite, project_root=self.root) if i["level"] == "error"]
+        self.assertTrue(any("repeated" in i["message"] for i in dup_errors))
+
+        blob = build_mod_archive(data, self.portrait, self.sprite, project_root=self.root)
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            content = json.loads(zf.read("[CP] Maren/content.json"))
+            dialogue_json = json.loads(zf.read("[CP] Maren/assets/dialogue.json"))
+            changes = content["Changes"]
+            npc_id = next(iter(next(p for p in changes if p["Target"] == "Data/Characters")["Entries"]))
+
+            # Load JSON must NEVER contain un-substituted {{ModId}} keys
+            self.assertFalse(any("{{" in k for k in dialogue_json))
+            self.assertIn(f"AcceptGift_(O){mod_id}_lantern_charm", dialogue_json)
+
+            # {{ModId}} gift reactions are emitted via EditData in content.json with dialogue:gift LogName
+            gift_edits = [
+                p for p in changes
+                if p.get("Action") == "EditData"
+                and p.get("Target") == f"Characters/Dialogue/{npc_id}"
+                and isinstance(p.get("Entries"), dict)
+                and "AcceptGift_(O){{ModId}}_frost_tea" in p["Entries"]
+            ]
+            self.assertEqual(len(gift_edits), 1)
+            self.assertEqual(extract_log_name_anchor(gift_edits[0]["LogName"]), "dialogue:gift")
+            self.assertIn("AcceptBirthdayGift_(O){{ModId}}_frost_tea", gift_edits[0]["Entries"])
+
+        report = verify_mod_archive(blob, game_root=None)
+        self.assertTrue(report.passed, report)
+        self.assertEqual(report.total_errors, 0)
+        self.assertEqual(report.total_warnings, 0)
+
+    def test_patio_dialogue_routes_to_marriage_dialogue_with_load_before_editdata(self):
+        from scripts.verify_full_mod_export import verify_mod_archive
+
+        # Case A: patio_dialogue in routine.special_days WITHOUT life.spouse_dialogue
+        data_a = copy.deepcopy(self.data)
+        data_a["routine"]["special_days"]["patio_dialogue"] = "Morning breeze on the patio feels wonderful, @.$h"
+        blob_a = build_mod_archive(data_a, self.portrait, self.sprite, project_root=self.root)
+        with zipfile.ZipFile(io.BytesIO(blob_a)) as zf:
+            content = json.loads(zf.read("[CP] Maren/content.json"))
+            dialogue_json = json.loads(zf.read("[CP] Maren/assets/dialogue.json"))
+            changes = content["Changes"]
+            npc_id = next(iter(next(p for p in changes if p["Target"] == "Data/Characters")["Entries"]))
+            marriage_target = f"Characters/Dialogue/MarriageDialogue{npc_id}"
+
+            self.assertFalse(any(k.startswith("patio_") for k in dialogue_json))
+            reg_edits = [
+                p for p in changes
+                if p.get("Action") == "EditData" and p.get("Target") == f"Characters/Dialogue/{npc_id}"
+            ]
+            self.assertFalse(any(k.startswith("patio_") for p in reg_edits for k in (p.get("Entries") or {})))
+
+            load_indices = [i for i, p in enumerate(changes) if p.get("Action") == "Load" and p.get("Target") == marriage_target]
+            edit_indices = [i for i, p in enumerate(changes) if p.get("Action") == "EditData" and p.get("Target") == marriage_target]
+            self.assertEqual(len(load_indices), 1)
+            self.assertGreaterEqual(len(edit_indices), 1)
+            self.assertLess(load_indices[0], edit_indices[0])
+            self.assertIn("[CP] Maren/assets/marriage-dialogue.json", zf.namelist())
+            patio_entries = {k: v for i in edit_indices for k, v in changes[i]["Entries"].items()}
+            self.assertEqual(patio_entries[f"patio_{npc_id}"], "Morning breeze on the patio feels wonderful, @.$h")
+
+        report_a = verify_mod_archive(blob_a, game_root=None)
+        self.assertTrue(report_a.passed, report_a)
+
+        # Case B: patio_dialogue WITH enabled life.spouse_dialogue keeps single Load before ALL EditData
+        from meetcute_core.life import new_life_record, normalize_life
+
+        data_b = copy.deepcopy(data_a)
+        life = normalize_life()
+        sp_line = new_life_record("spouse_dialogue", data_b)
+        sp_line.update(enabled=True, name="Morning tea", moment="morning", text="Fresh mint tea on the stove, @.$l")
+        life["spouse_dialogue"].append(sp_line)
+        data_b["life"] = life
+        blob_b = build_mod_archive(data_b, self.portrait, self.sprite, project_root=self.root)
+        with zipfile.ZipFile(io.BytesIO(blob_b)) as zf:
+            changes_b = json.loads(zf.read("[CP] Maren/content.json"))["Changes"]
+            npc_id = next(iter(next(p for p in changes_b if p["Target"] == "Data/Characters")["Entries"]))
+            marriage_target = f"Characters/Dialogue/MarriageDialogue{npc_id}"
+            load_indices_b = [i for i, p in enumerate(changes_b) if p.get("Action") == "Load" and p.get("Target") == marriage_target]
+            edit_indices_b = [i for i, p in enumerate(changes_b) if p.get("Action") == "EditData" and p.get("Target") == marriage_target]
+            self.assertEqual(len(load_indices_b), 1)
+            self.assertGreaterEqual(len(edit_indices_b), 2)
+            self.assertLess(load_indices_b[0], min(edit_indices_b))
+
+        report_b = verify_mod_archive(blob_b, game_root=None)
+        self.assertTrue(report_b.passed, report_b)
+
+        # Case C: direct patio_Maren in dialogues[] routes cleanly to MarriageDialogue{npc_id}
+        data_c = copy.deepcopy(self.data)
+        data_c["dialogues"].append({"id": "d-patio", "trigger": "patio_Maren", "text": "Direct patio line.$h"})
+        blob_c = build_mod_archive(data_c, self.portrait, self.sprite, project_root=self.root)
+        with zipfile.ZipFile(io.BytesIO(blob_c)) as zf:
+            dialogue_c = json.loads(zf.read("[CP] Maren/assets/dialogue.json"))
+            self.assertFalse(any(k.startswith("patio_") for k in dialogue_c))
+            changes_c = json.loads(zf.read("[CP] Maren/content.json"))["Changes"]
+            npc_id = next(iter(next(p for p in changes_c if p["Target"] == "Data/Characters")["Entries"]))
+            m_edits = [
+                p for p in changes_c
+                if p.get("Action") == "EditData" and p.get("Target") == f"Characters/Dialogue/MarriageDialogue{npc_id}"
+            ]
+            self.assertTrue(any(p["Entries"].get(f"patio_{npc_id}") == "Direct patio line.$h" for p in m_edits))
+        report_c = verify_mod_archive(blob_c, game_root=None)
+        self.assertTrue(report_c.passed, report_c)
+
+    def test_heart_event_props_outfits_and_cutscene_maps_tag_with_story_log_name(self):
+        from meetcute_core.anchors import extract_log_name_anchor
+        from meetcute_core.event_assets import CutsceneMap, EventAssetPack, EventOutfit, PropAsset, serialize_event_assets
+        from meetcute_core.story import (
+            ActorPlacement,
+            AmbientMood,
+            Beat,
+            CameraStart,
+            DialogueAnchor,
+            EndBehavior,
+            EventTrigger,
+            MapRef,
+            OutfitAction,
+            PropAction,
+            SceneCut,
+            SceneTransition,
+            StoryEvent,
+            serialize_event,
+        )
+        from scripts.verify_full_mod_export import _SYNTHETIC_CUTSCENE_TMX, verify_mod_archive
+
+        outfit_sp = self.root / "event_assets" / "outfits" / "alder_coat_sprite.png"
+        outfit_pt = self.root / "event_assets" / "outfits" / "alder_coat_portrait.png"
+        prop_png = self.root / "event_assets" / "props" / "star_lantern.png"
+        cmap_tmx = self.root / "event_assets" / "maps" / "alder_pier.tmx"
+        for p in (outfit_sp, outfit_pt, prop_png, cmap_tmx):
+            p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (64, 128), (120, 140, 180, 255)).save(outfit_sp)
+        Image.new("RGBA", (128, 192), (120, 140, 180, 255)).save(outfit_pt)
+        Image.new("RGBA", (16, 16), (250, 220, 110, 255)).save(prop_png)
+        cmap_tmx.write_bytes(_SYNTHETIC_CUTSCENE_TMX)
+
+        assets = EventAssetPack(
+            outfits=(EventOutfit(id="out-coat", name="Evening Coat", suffix="EveningCoat", sprite_ref="event_assets/outfits/alder_coat_sprite.png", portrait_ref="event_assets/outfits/alder_coat_portrait.png"),),
+            props=(PropAsset(id="prop-star", slug="star_lantern", name="Star Lantern", texture_ref="event_assets/props/star_lantern.png", frame_width=16, frame_height=16, frame_count=1, scale=1),),
+            cutscene_maps=(CutsceneMap(id="cmap-pier", slug="alder_pier", name="Alder Pier", tmx_ref="event_assets/maps/alder_pier.tmx", is_outdoors=True),),
+        )
+        ev = StoryEvent(
+            id="ev-lantern",
+            name="Lantern Walk",
+            game_event_slug="maren_lantern_walk",
+            status="ready",
+            trigger_location="Town",
+            trigger=EventTrigger(min_hearts=2, time_start=1700, time_end=2200),
+            scenes=(
+                SceneCut(
+                    id="cut-1",
+                    name="Square",
+                    map_ref=MapRef(kind="vanilla", target_id="Town"),
+                    transition_in=SceneTransition(kind="black_reveal"),
+                    music="continue",
+                    camera_start=CameraStart(mode="actor", x=32, y=62, actor="$npc"),
+                    ambient_mood=AmbientMood(lighting_mode="sunset"),
+                    actors=(
+                        ActorPlacement(id="a1", actor_id="$npc", x=32, y=62, facing=2),
+                        ActorPlacement(id="a2", actor_id="farmer", x=32, y=64, facing=0),
+                    ),
+                    beats=(
+                        Beat(
+                            id="b1",
+                            cues=(
+                                OutfitAction(id="of1", actor="$npc", outfit_id="out-coat"),
+                                PropAction(id="pr1", mode="spawn_prop", instance_id="p1", prop_asset_id="prop-star", x=33, y=62),
+                            ),
+                            anchor=DialogueAnchor(actor="$npc", text="Let's head to the pier!$h"),
+                        ),
+                    ),
+                ),
+                SceneCut(
+                    id="cut-2",
+                    name="Pier",
+                    map_ref=MapRef(kind="cutscene_map", target_id="cmap-pier"),
+                    transition_in=SceneTransition(kind="black_reveal"),
+                    music="continue",
+                    camera_start=CameraStart(mode="tile", x=6, y=5),
+                    ambient_mood=AmbientMood(lighting_mode="night"),
+                    actors=(
+                        ActorPlacement(id="a3", actor_id="$npc", x=5, y=5, facing=1, outfit_id="out-coat"),
+                        ActorPlacement(id="a4", actor_id="farmer", x=7, y=5, facing=3),
+                    ),
+                    beats=(Beat(id="b2", anchor=DialogueAnchor(actor="$npc", text="Look at the water.$l")),),
+                ),
+            ),
+            end_behavior=EndBehavior(kind="position", x=32, y=62, return_location="Town"),
+        )
+        data = copy.deepcopy(self.data)
+        data["events"] = [serialize_event(ev)]
+        blob = build_mod_archive(
+            data,
+            self.portrait,
+            self.sprite,
+            project_root=self.root,
+            event_assets=serialize_event_assets(assets),
+        )
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+            changes = json.loads(zf.read("[CP] Maren/content.json"))["Changes"]
+            prop_patch = next(p for p in changes if "EventProps/star_lantern" in str(p.get("Target")))
+            outfit_sprite_patch = next(p for p in changes if "event_outfits/out-coat_sprite.png" in str(p.get("FromFile")))
+            outfit_portrait_patch = next(p for p in changes if "event_outfits/out-coat_portrait.png" in str(p.get("FromFile")))
+            cmap_patch = next(p for p in changes if "event_maps/alder_pier/map.tmx" in str(p.get("FromFile")))
+            for label, patch in (
+                ("prop", prop_patch),
+                ("outfit_sprite", outfit_sprite_patch),
+                ("outfit_portrait", outfit_portrait_patch),
+                ("cutscene_map", cmap_patch),
+            ):
+                with self.subTest(label=label):
+                    self.assertEqual(extract_log_name_anchor(patch["LogName"]), "story:", patch)
+
+        report = verify_mod_archive(blob, game_root=None)
+        self.assertTrue(report.passed, report)
+        self.assertTrue(report.gates[7].passed, report.gates[7])
+
+    def test_macos_contents_root_detects_macos_mods_smapi_and_content_patcher(self):
+        from meetcute_core.game_install import inspect_game
+
+        game_root = self.root / "Stardew Valley"
+        contents = game_root / "Contents"
+        (contents / "Resources/Content/Maps").mkdir(parents=True)
+        (contents / "Resources/Content/Maps/Town.xnb").write_bytes(b"stub")
+        macos = contents / "MacOS"
+        macos.mkdir(parents=True)
+        (macos / "Stardew Valley.dll").write_bytes(b"")
+        (macos / "Stardew Valley.deps.json").write_text(
+            json.dumps({"libraries": {"Stardew Valley/1.6.15.24356": {}}}),
+            encoding="utf-8",
+        )
+        (macos / "StardewModdingAPI").write_bytes(b"")
+        cp_manifest = macos / "Mods/ContentPatcher/manifest.json"
+        cp_manifest.parent.mkdir(parents=True)
+        cp_manifest.write_text(
+            json.dumps({"UniqueID": "Pathoschild.ContentPatcher", "Version": "2.9.1"}),
+            encoding="utf-8",
+        )
+
+        # Pointing directly at Stardew Valley/Contents/ must detect Contents/MacOS/Mods
+        install = inspect_game(contents)
+        self.assertEqual(install.executable_dir, macos.resolve())
+        self.assertEqual(install.mods, (macos / "Mods").resolve())
+        self.assertTrue(install.smapi)
+        self.assertEqual(install.version, "1.6.15")
+        self.assertEqual(install.content_patcher, "2.9.1")
 
 
 if __name__ == "__main__":

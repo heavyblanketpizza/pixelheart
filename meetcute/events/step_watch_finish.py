@@ -496,7 +496,7 @@ class WatchFinishStep(QWidget):
         sl.addLayout(pub_row)
 
         # Synced hidden QCheckBox retained for callers/tests reading export_toggle
-        self.export_toggle = QCheckBox("Include this event in exported mod")
+        self.export_toggle = QCheckBox("Include this event in exported mod", self)
         self.export_toggle.setVisible(False)
         self.export_toggle.toggled.connect(self._on_status_toggled)
 

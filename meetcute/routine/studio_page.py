@@ -10,8 +10,8 @@ from typing import Any
 import uuid
 
 from PIL import Image
-from PySide6.QtCore import QSignalBlocker, QSize, Qt, Signal
-from PySide6.QtGui import QImage, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -27,14 +27,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from meetcute_core.anchors import StudioAnchor, parse_studio_anchor
 from meetcute_core.event_assets import (
     AnimationClip,
     EventAssetPack,
     parse_event_assets,
     serialize_event_assets,
 )
-from meetcute_core.locations import location_name
-from meetcute_core.projects import resolve_artwork
+from meetcute_core.locations import LOCATIONS_BY_ID, location_name
+from meetcute_core.world import exported_location_id
+from meetcute_core.projects import PROJECT_FILENAME, ProjectError, resolve_artwork
 from meetcute_core.rehearsal import preview_dialogue
 from meetcute_core.route_maps import load_route_map
 from meetcute_core.routine import (
@@ -112,10 +114,14 @@ def _slugify(text: str) -> str:
     return slug or "npc"
 
 
+_EXPORTED_LOCATION_ID_RE = re.compile(r"^(?:MeetCute|Pixelheart)_[0-9a-fA-F]{6,16}_(.+)$")
+
+
 class RoutineStudioPage(QWidget):
     """Unified Stage-First Daily Routine & Festivals Studio workspace (zero outer QScrollArea)."""
 
     changed = Signal()
+    contextChanged = Signal()
     focusStageToggled = Signal(bool)
     openSpritesRequested = Signal(int, str)  # (frame_index, outfit_name)
     openPatioRequested = Signal()
@@ -128,10 +134,12 @@ class RoutineStudioPage(QWidget):
 
         # Core State
         self._loading: bool = False
+        self._last_context_snapshot: dict[str, Any] | None = None
         self._character: dict[str, Any] = {}
         self._world: dict[str, Any] = {}
         self._appearances: dict[str, Any] = {}
         self._project_root: Path | None = None
+        self._project_file: Path | None = None
         self._game_root: Path | None = None
         self._sprite_path: Path | None = None
         self._portrait_path: Path | None = None
@@ -140,6 +148,7 @@ class RoutineStudioPage(QWidget):
         self._portrait_frames: list = []
         self._outfit_frame_counts: dict[str, int] = {}
         self._extra_locations: dict[str, str] = {}
+        self._location_display_names: dict[str, str] = {}
 
         self._pack: RoutinePack = new_routine_pack()
         self._assets: EventAssetPack = EventAssetPack()
@@ -170,6 +179,9 @@ class RoutineStudioPage(QWidget):
         self._anim_playing: bool = False
         self._dialogue_preview_open: bool = False
         self._dialogue_preview_text: str = ""
+        self._map_title_full: str = ""
+        self._deferred_map_args: tuple[str, str, tuple[str, ...], str] | None = None
+        self._defer_map_sync: bool = False
 
         # Responsive & Focus State
         self._layout_mode: str = ""
@@ -320,12 +332,13 @@ class RoutineStudioPage(QWidget):
         self.medium_left_layout.setContentsMargins(0, 0, 0, 0)
         self.medium_left_layout.setSpacing(0)
 
-        self.medium_bottom_tray = QFrame()
+        self.medium_bottom_tray = QFrame(self.medium_left)
         self.medium_bottom_tray.setObjectName("mediumBottomTray")
         self.medium_bottom_tray.setFixedHeight(134)
         self.medium_bottom_tray.setStyleSheet(
             f"QFrame#mediumBottomTray {{ background: {COLORS['paper']}; border-top: 1px solid {COLORS['rule']}; }}"
         )
+        self.medium_bottom_tray.hide()
         mbt_lay = QVBoxLayout(self.medium_bottom_tray)
         mbt_lay.setContentsMargins(0, 0, 0, 0)
         mbt_lay.setSpacing(0)
@@ -440,7 +453,11 @@ class RoutineStudioPage(QWidget):
         mtl.setSpacing(4)
 
         self.map_title_lbl = label("Pelican Town · Spring", "fieldLabel")
+        self.map_title_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.map_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.map_title_lbl.setContentsMargins(0, 0, 8, 0)
+        self.map_toolbar.installEventFilter(self)
+        self.map_title_lbl.installEventFilter(self)
         mtl.addWidget(self.map_title_lbl, 1)
 
         self.fit_btn = QToolButton()
@@ -449,6 +466,7 @@ class RoutineStudioPage(QWidget):
         self.fit_btn.setToolTip("Fit stops or full map in view")
         self.fit_btn.clicked.connect(self._on_fit_clicked)
         mtl.addWidget(self.fit_btn)
+        self._set_map_title("Pelican Town · Spring")
 
         self.walkable_btn = QToolButton()
         self.walkable_btn.setText("Walkable")
@@ -574,9 +592,64 @@ class RoutineStudioPage(QWidget):
     def minimumSizeHint(self) -> QSize:
         return QSize(480, 420)
 
+    def _set_map_title(self, title: str) -> None:
+        self._map_title_full = str(title or "")
+        self.map_title_lbl.setToolTip(self._map_title_full)
+        self._update_map_title_elision()
+
+    def _update_map_title_elision(self) -> None:
+        full = self._map_title_full
+        if not full:
+            if self.map_title_lbl.text():
+                self.map_title_lbl.setText("")
+            return
+        if not self.map_toolbar.isVisible() or self.map_title_lbl.width() <= 0:
+            if self.map_title_lbl.text() != full:
+                self.map_title_lbl.setText(full)
+            return
+        clearance = 10
+        lbl_w = self.map_title_lbl.contentsRect().width()
+        if self.fit_btn.isVisible() and self.fit_btn.x() > self.map_title_lbl.x():
+            avail_w = min(lbl_w, self.fit_btn.x() - self.map_title_lbl.x() - clearance)
+        else:
+            avail_w = lbl_w - clearance
+        avail_w = max(40, avail_w)
+        elided = QFontMetrics(self.map_title_lbl.font()).elidedText(
+            full,
+            Qt.TextElideMode.ElideRight,
+            avail_w,
+        )
+        if self.map_title_lbl.text() != elided:
+            self.map_title_lbl.setText(elided)
+
+    def ensure_map_loaded(self) -> bool:
+        """Flush any deferred stage map and crowd decode immediately."""
+        if self._deferred_map_args is None:
+            return False
+        self._deferred_map_args = None
+        self._defer_map_sync = False
+        self._sync_stage_canvas()
+        return True
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self.ensure_map_loaded()
+        self._update_map_title_elision()
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched in (self.map_toolbar, self.map_title_lbl) and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+            QEvent.Type.LayoutRequest,
+            QEvent.Type.FontChange,
+        ):
+            self._update_map_title_elision()
+        return super().eventFilter(watched, event)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.update_responsive_layout(self.width())
+        self._update_map_title_elision()
 
     def _sync_top_bar_density(self, width: int) -> None:
         compact = width < 840
@@ -745,13 +818,16 @@ class RoutineStudioPage(QWidget):
         sprite_path: Path | str | None = None,
         portrait_path: Path | str | None = None,
         game_root: Path | str | None = None,
+        defer_map: bool = False,
     ) -> None:
         self._loading = True
+        self._deferred_map_args = None
         try:
             self._character = deepcopy(character) if isinstance(character, dict) else {}
             self._world = deepcopy(world) if isinstance(world, dict) else {}
             self._appearances = deepcopy(appearances) if isinstance(appearances, dict) else {}
             self._project_root = Path(project_root) if project_root else None
+            self._project_file = None
             self._game_root = Path(game_root) if game_root else None
             self._sprite_path = Path(sprite_path) if sprite_path else None
             self._portrait_path = Path(portrait_path) if portrait_path else None
@@ -782,7 +858,11 @@ class RoutineStudioPage(QWidget):
         finally:
             self._loading = False
 
-        self._sync_all_views()
+        self._defer_map_sync = bool(defer_map)
+        try:
+            self._sync_all_views()
+        finally:
+            self._defer_map_sync = False
 
     def refresh_context(
         self,
@@ -796,6 +876,7 @@ class RoutineStudioPage(QWidget):
         portrait_path: Path | str | None = None,
         game_root: Path | str | None = None,
         refresh_map: bool = True,
+        defer_map: bool = False,
     ) -> None:
         if character is not None:
             self._character.update(deepcopy(character))
@@ -811,6 +892,7 @@ class RoutineStudioPage(QWidget):
             self._assets = event_assets if isinstance(event_assets, EventAssetPack) else parse_event_assets(event_assets)
         if project_root is not None:
             self._project_root = Path(project_root)
+            self._project_file = None
         if sprite_path is not None:
             self._sprite_path = Path(sprite_path)
         if portrait_path is not None:
@@ -823,29 +905,456 @@ class RoutineStudioPage(QWidget):
         if refresh_map:
             self._map_cache.clear()
             self._current_map_key = None
-        self._sync_all_views()
+        self._defer_map_sync = bool(defer_map)
+        try:
+            self._sync_all_views()
+        finally:
+            self._defer_map_sync = False
 
     def refresh_locations(self, extra_locations: list[dict[str, Any]] | Mapping[str, str] | None = None) -> None:
         resolved: dict[str, str] = {}
+        display_names: dict[str, str] = {}
         if isinstance(extra_locations, Mapping):
             for k, v in extra_locations.items():
                 if isinstance(k, str) and k.strip():
-                    resolved[k.strip()] = str(v or k)
+                    clean_key = k.strip()
+                    friendly = str(v or clean_key).strip()
+                    resolved[clean_key] = friendly
+                    display_names[clean_key.casefold()] = friendly
         else:
             raw_list = extra_locations if isinstance(extra_locations, list) else self._world.get("locations", [])
             if isinstance(raw_list, list):
                 for loc in raw_list:
-                    if not isinstance(loc, dict) or loc.get("spouse_room"):
+                    if not isinstance(loc, dict):
                         continue
-                    internal = str(loc.get("internal_name") or loc.get("id") or "").strip()
+                    internal = str(loc.get("internal_name") or "").strip()
+                    loc_id = str(loc.get("id") or "").strip()
+                    key = internal or loc_id
+                    if not key:
+                        continue
+                    friendly = str(loc.get("name") or key).strip()
+                    if not loc.get("spouse_room"):
+                        resolved[key] = friendly
+                    display_names[key.casefold()] = friendly
+                    if loc_id:
+                        display_names[loc_id.casefold()] = friendly
                     if internal:
-                        resolved[internal] = str(loc.get("name") or internal)
+                        display_names[internal.casefold()] = friendly
+                        if isinstance(self._character, dict):
+                            try:
+                                exp_id = exported_location_id(loc, self._character)
+                            except (KeyError, TypeError, ValueError):
+                                exp_id = ""
+                            if exp_id:
+                                display_names[exp_id.casefold()] = friendly
+                                suffix = exp_id.split("_", 1)[1] if "_" in exp_id else ""
+                                if suffix:
+                                    display_names[f"MeetCute_{suffix}".casefold()] = friendly
+                                    display_names[f"Pixelheart_{suffix}".casefold()] = friendly
 
         self._extra_locations = resolved
+        self._location_display_names = display_names
         self.daily_inspector.set_extra_locations(resolved)
         self.special_days_panel.set_extra_locations(resolved)
         for selector in self.findChildren(MapSelector):
             selector.set_extra_locations(resolved)
+
+    def _friendly_location_name(self, loc_id: str) -> str:
+        raw = str(loc_id or "").strip()
+        if not raw:
+            return ""
+        vanilla = LOCATIONS_BY_ID.get(raw)
+        if vanilla is not None:
+            return vanilla.name
+        hit = self._location_display_names.get(raw.casefold())
+        if hit:
+            return hit
+        match = _EXPORTED_LOCATION_ID_RE.match(raw)
+        if match is not None:
+            suffix = match.group(1).strip()
+            if suffix:
+                hit = self._location_display_names.get(suffix.casefold())
+                if hit:
+                    return hit
+                vanilla_suffix = LOCATIONS_BY_ID.get(suffix)
+                if vanilla_suffix is not None:
+                    return vanilla_suffix.name
+        return raw
+
+    def _load_stop_strip(
+        self,
+        rule: ScheduleRule | None,
+        *,
+        selected_stop_index: int = -1,
+        active_sim_stop_index: int = -1,
+    ) -> None:
+        self.stop_strip.load_rule(
+            rule,
+            selected_stop_index=selected_stop_index,
+            active_sim_stop_index=active_sim_stop_index,
+        )
+        if rule is None:
+            return
+        buttons = getattr(self.stop_strip, "_buttons", ())
+        for idx, (stop, btn) in enumerate(zip(rule.stops, buttons)):
+            is_bed = stop.stop_kind == "bed" or stop.location.casefold() == "bed"
+            if is_bed or not stop.location.strip():
+                continue
+            raw_place = location_name(stop.location) or stop.location
+            friendly = self._friendly_location_name(stop.location)
+            if not friendly or friendly == raw_place:
+                continue
+            place = friendly if len(friendly) <= 18 else (friendly[:17] + "…")
+            t_str = format_clock_time(stop.time, time_mode=stop.time_mode).replace(" (next day)", "+")
+            tags: list[str] = []
+            if stop.behavior_kind == "square":
+                tags.append(f"{stop.square_w}×{stop.square_h}")
+            elif stop.behavior_kind == "animation":
+                tags.append("Anim")
+            elif stop.behavior_kind == "island_attire":
+                tags.append("Beach")
+            if stop.dialogue_text.strip():
+                tags.append("Line")
+            tag_str = (" · " + " · ".join(tags)) if tags else ""
+            sim_dot = "● " if idx == active_sim_stop_index else ""
+            raw_card_text = f"{sim_dot}{idx + 1}. {t_str}\n{place}{tag_str}"
+            btn.setText(raw_card_text.replace("&", "&&"))
+            fm = btn.fontMetrics()
+            max_line_w = max(fm.horizontalAdvance(line) for line in raw_card_text.split("\n"))
+            btn.setMinimumWidth(max(120, max_line_w + 24))
+            btn.setAccessibleName(f"Stop {idx + 1}: {t_str} at {friendly}")
+            btn.setToolTip(f"Stop {idx + 1}: {t_str} · {friendly}")
+
+    def workspace_context_fragment(self) -> dict[str, Any]:
+        """Return locked WorkspaceContext fields for the schedule/routine studio."""
+        mode = self._mode
+        rule = self._pack.get_rule(self._selected_rule_id) if mode == "daily" else None
+        rule_key = (rule.resolved_schedule_key() or rule.id) if rule is not None else ""
+        rule_name = rule.name if rule is not None else ""
+        stop_idx = (
+            self._selected_stop_index
+            if (rule is not None and 0 <= self._selected_stop_index < len(rule.stops))
+            else None
+        )
+        if mode == "festivals":
+            if self._selected_fest_kind == "active":
+                fest_id = self._selected_festival_id
+                fest_year: int | None = self._festival_year
+                fest_phase = self._festival_phase
+            else:
+                fest_id = self._selected_passive_id
+                fest_year = None
+                fest_phase = ""
+        else:
+            fest_id = ""
+            fest_year = None
+            fest_phase = ""
+        return {
+            "routine_mode": mode,
+            "selected_rule_key": rule_key,
+            "selected_rule_name": rule_name,
+            "selected_stop_index": stop_idx,
+            "selected_festival_id": fest_id,
+            "selected_festival_year": fest_year,
+            "selected_festival_phase": fest_phase,
+        }
+
+    def _emit_context_if_changed(self) -> None:
+        if self._loading:
+            return
+        snap = self.workspace_context_fragment()
+        if snap != self._last_context_snapshot:
+            self._last_context_snapshot = dict(snap)
+            self.contextChanged.emit()
+
+    def _find_rule_by_key_or_id(self, token: str) -> ScheduleRule | None:
+        clean = (token or "").strip()
+        if not clean:
+            return None
+        by_id = self._pack.get_rule(clean)
+        if by_id is not None:
+            return by_id
+        by_key = self._pack.rule_by_key(clean)
+        if by_key is not None:
+            return by_key
+        folded = clean.casefold()
+        for rule in self._pack.rules:
+            if rule.custom_key.strip().casefold() == folded or rule.name.strip().casefold() == folded:
+                return rule
+        if clean.isdigit():
+            idx = int(clean)
+            if 0 <= idx < len(self._pack.rules):
+                return self._pack.rules[idx]
+        return None
+
+    def focus_anchor(self, anchor: StudioAnchor | str | None) -> bool:
+        """Navigate directly to a canonical ``routine:*`` or ``festival:*`` studio anchor."""
+        parsed = anchor if isinstance(anchor, StudioAnchor) else parse_studio_anchor(anchor)
+        if parsed is None:
+            return False
+
+        if parsed.scheme == "routine":
+            if not parsed.action and not parsed.target_id:
+                self.set_mode("daily")
+                return True
+            if parsed.action == "special":
+                self.set_mode("special")
+                return self.special_days_panel.select_tab_by_key(parsed.target_id)
+            if parsed.action == "rule":
+                rule = self._find_rule_by_key_or_id(parsed.target_id)
+                if rule is None:
+                    return False
+                self._selected_rule_id = rule.id
+                stop_tok = parsed.param("stop")
+                if stop_tok != "":
+                    stop_idx = int(stop_tok)
+                    if 0 <= stop_idx < len(rule.stops):
+                        self._selected_stop_index = stop_idx
+                    else:
+                        self._selected_stop_index = 0 if rule.stops else -1
+                    self.daily_inspector.select_tab("stop")
+                else:
+                    self._selected_stop_index = 0 if rule.stops else -1
+                    self.daily_inspector.select_tab("rule")
+                self.set_mode("daily")
+                return True
+            if parsed.action == "animation":
+                target_cf = parsed.target_id.casefold()
+                matched_clip_ids = {
+                    c.id
+                    for c in self._assets.clips
+                    if c.id.casefold() == target_cf or c.schedule_animation_key.strip().casefold() == target_cf
+                }
+                for rule in self._pack.rules:
+                    for s_idx, stop in enumerate(rule.stops):
+                        if (
+                            stop.animation_clip_id in matched_clip_ids
+                            or stop.animation_key.strip().casefold() == target_cf
+                        ):
+                            self._selected_rule_id = rule.id
+                            self._selected_stop_index = s_idx
+                            self.set_mode("daily")
+                            self.daily_inspector.select_tab("stop")
+                            self.daily_inspector.focus_stop_field("animation")
+                            return True
+                if matched_clip_ids:
+                    self.set_mode("daily")
+                    return True
+                return False
+            return False
+
+        if parsed.scheme == "festival":
+            if not parsed.action and not parsed.target_id:
+                self.set_mode("festivals")
+                return True
+            if parsed.action == "vendor":
+                self._selected_fest_kind = "passive"
+                self._selected_passive_id = "DesertFestival"
+                self.set_mode("festivals")
+                self.festival_inspector.desert_vendor_chk.setFocus()
+                return True
+            if parsed.action == "passive":
+                folded = parsed.target_id.casefold()
+                matched_pf = next(
+                    (pf_id for pf_id in PASSIVE_FESTIVAL_BY_ID if pf_id.casefold() == folded),
+                    None,
+                )
+                if matched_pf is None:
+                    return False
+                self._selected_fest_kind = "passive"
+                self._selected_passive_id = matched_pf
+                self.set_mode("festivals")
+                return True
+
+            folded = parsed.target_id.casefold()
+            matched_fid = next(
+                (fid for fid in ACTIVE_FESTIVAL_BY_ID if fid.casefold() == folded),
+                None,
+            )
+            if matched_fid is not None:
+                fdef = ACTIVE_FESTIVAL_BY_ID[matched_fid]
+                self._selected_fest_kind = "active"
+                self._selected_festival_id = matched_fid
+                year_tok = parsed.param("year")
+                if year_tok in ("1", "2"):
+                    self._festival_year = int(year_tok)
+                phase_tok = parsed.param("phase")
+                if phase_tok in ("set_up", "main_event"):
+                    self._festival_phase = phase_tok if (phase_tok == "set_up" or fdef.has_main_event) else "set_up"
+                    self.festival_inspector.select_subtab(0)
+                elif phase_tok == "dialogue":
+                    self.festival_inspector.select_subtab(1)
+                elif phase_tok == "special":
+                    self.festival_inspector.select_subtab(2)
+                elif not fdef.has_main_event:
+                    self._festival_phase = "set_up"
+                self.set_mode("festivals")
+                return True
+
+            matched_pf = next(
+                (pf_id for pf_id in PASSIVE_FESTIVAL_BY_ID if pf_id.casefold() == folded),
+                None,
+            )
+            if matched_pf is not None:
+                self._selected_fest_kind = "passive"
+                self._selected_passive_id = matched_pf
+                self.set_mode("festivals")
+                return True
+            return False
+
+        return False
+
+    def refresh_from_external_edit(
+        self,
+        document: dict[str, Any],
+        *,
+        project_file: Path | str | None = None,
+        game_root: Path | str | None = None,
+        receipt: dict[str, Any] | None = None,
+    ) -> None:
+        """Diff-aware reload after AI Designer / Undo / external edits, preserving selection and mode."""
+        if not isinstance(document, dict):
+            return
+
+        prev_mode = self._mode
+        prev_rule_id = self._selected_rule_id
+        prev_rule = self._pack.get_rule(prev_rule_id)
+        prev_rule_key = prev_rule.resolved_schedule_key() if prev_rule is not None else ""
+        prev_stop_idx = self._selected_stop_index
+        prev_stop_id = (
+            prev_rule.stops[prev_stop_idx].id
+            if (prev_rule is not None and 0 <= prev_stop_idx < len(prev_rule.stops))
+            else ""
+        )
+        prev_daily_tab = self.daily_inspector.active_tab()
+        prev_fest_kind = self._selected_fest_kind
+        prev_fest_id = self._selected_festival_id
+        prev_passive_id = self._selected_passive_id
+        prev_fest_year = self._festival_year
+        prev_fest_phase = self._festival_phase
+        prev_fest_subtab = self.festival_inspector.active_subtab_index()
+        prev_special_tab = self.special_days_panel.current_tab_index()
+        prev_project_root = self._project_root
+        prev_game_root = self._game_root
+        prev_locations = dict(self._extra_locations)
+
+        self._loading = True
+        try:
+            character = document.get("character", {})
+            world = document.get("world", {})
+            artwork = document.get("artwork", {})
+            self._character = deepcopy(character) if isinstance(character, dict) else {}
+            self._world = deepcopy(world) if isinstance(world, dict) else {}
+            if isinstance(artwork, dict) and isinstance(artwork.get("variants"), dict):
+                self._appearances = deepcopy(artwork["variants"])
+
+            if project_file is not None:
+                p_path = Path(project_file)
+                self._project_file = p_path if p_path.suffix else (p_path / PROJECT_FILENAME)
+                self._project_root = p_path.parent if p_path.suffix else p_path
+            if game_root is not None:
+                self._game_root = Path(game_root)
+
+            eff_project_file = self._effective_project_file()
+            if eff_project_file is not None and isinstance(artwork, dict):
+                if artwork.get("sprite") is not None:
+                    try:
+                        resolved_spr = resolve_artwork(document, eff_project_file, "sprite")
+                        if resolved_spr is not None:
+                            self._sprite_path = resolved_spr
+                    except (ProjectError, ValueError, OSError):
+                        pass
+                if artwork.get("portrait") is not None:
+                    try:
+                        resolved_por = resolve_artwork(document, eff_project_file, "portrait")
+                        if resolved_por is not None:
+                            self._portrait_path = resolved_por
+                    except (ProjectError, ValueError, OSError):
+                        pass
+
+            raw_assets = document.get("event_assets")
+            if raw_assets is None:
+                self._assets = EventAssetPack()
+            elif isinstance(raw_assets, EventAssetPack):
+                self._assets = raw_assets
+            else:
+                self._assets = parse_event_assets(raw_assets)
+
+            self._pack = migrate_character_to_routine(self._character)
+            self._load_media_assets()
+            self.refresh_locations()
+
+            roots_or_locs_changed = (
+                self._project_root != prev_project_root
+                or self._game_root != prev_game_root
+                or self._extra_locations != prev_locations
+            )
+            if roots_or_locs_changed:
+                self._map_cache.clear()
+                self._current_map_key = None
+
+            # Restore stable rule & stop selection
+            matched_rule = self._pack.get_rule(prev_rule_id)
+            if matched_rule is None and prev_rule_key:
+                matched_rule = self._pack.rule_by_key(prev_rule_key)
+            if matched_rule is None and self._pack.rules:
+                matched_rule = self._pack.rules[0]
+
+            if matched_rule is not None:
+                self._selected_rule_id = matched_rule.id
+                if prev_stop_id:
+                    found_stop = next(
+                        (i for i, st in enumerate(matched_rule.stops) if st.id == prev_stop_id),
+                        -1,
+                    )
+                else:
+                    found_stop = -1
+                if found_stop >= 0:
+                    self._selected_stop_index = found_stop
+                elif matched_rule.stops:
+                    self._selected_stop_index = max(0, min(prev_stop_idx, len(matched_rule.stops) - 1))
+                else:
+                    self._selected_stop_index = -1
+            else:
+                self._selected_rule_id = ""
+                self._selected_stop_index = -1
+
+            # Restore mode & festival / special-day selections
+            self._mode = prev_mode
+            self._selected_fest_kind = prev_fest_kind
+            self._selected_festival_id = (
+                prev_fest_id if prev_fest_id in ACTIVE_FESTIVAL_BY_ID else "spring13"
+            )
+            self._selected_passive_id = (
+                prev_passive_id if prev_passive_id in PASSIVE_FESTIVAL_BY_ID else "DesertFestival"
+            )
+            self._festival_year = prev_fest_year if prev_fest_year in (1, 2) else 1
+            fdef = ACTIVE_FESTIVAL_BY_ID[self._selected_festival_id]
+            self._festival_phase = (
+                prev_fest_phase
+                if (prev_fest_phase == "set_up" or (prev_fest_phase == "main_event" and fdef.has_main_event))
+                else "set_up"
+            )
+            self.daily_inspector.select_tab(prev_daily_tab)
+            self.festival_inspector.select_subtab(prev_fest_subtab)
+            self.special_days_panel._select_tab(prev_special_tab)
+            for key, btn in self.mode_buttons.items():
+                with QSignalBlocker(btn):
+                    btn.setChecked(key == self._mode)
+            self._sync_mode_visibility()
+        finally:
+            self._loading = False
+
+        keep_deferred = not self.isVisible() and self._deferred_map_args is not None
+        self._defer_map_sync = keep_deferred
+        try:
+            self._sync_all_views()
+        finally:
+            self._defer_map_sync = False
+        if isinstance(receipt, Mapping):
+            anchor_uri = receipt.get("anchor")
+            if isinstance(anchor_uri, str) and anchor_uri.strip():
+                self.focus_anchor(anchor_uri)
 
     def dump_routine(self) -> RoutinePack:
         return self._pack
@@ -1004,9 +1513,12 @@ class RoutineStudioPage(QWidget):
                 npc_slug=npc_slug,
                 parent=self,
             )
-            if dlg_anim.exec() == QDialog.DialogCode.Accepted:
-                return dlg_anim.result_clip()
-            return None
+            try:
+                if dlg_anim.exec() == QDialog.DialogCode.Accepted:
+                    return dlg_anim.result_clip()
+                return None
+            finally:
+                dlg_anim.deleteLater()
 
         dlg = RoutineAssetsDialog(
             pack=self._pack,
@@ -1055,6 +1567,13 @@ class RoutineStudioPage(QWidget):
 
     # === Media & Artwork Loading ===
 
+    def _effective_project_file(self) -> Path | None:
+        if self._project_file is not None:
+            return self._project_file
+        if self._project_root is not None:
+            return self._project_root / PROJECT_FILENAME
+        return None
+
     def _load_media_assets(self) -> None:
         self._sprite_pil = None
         self._sprite_qimg = QImage()
@@ -1072,15 +1591,20 @@ class RoutineStudioPage(QWidget):
             except OSError:
                 pass
 
-        if self._appearances and self._project_root is not None:
+        eff_project_file = self._effective_project_file()
+        if self._appearances and eff_project_file is not None:
             for variant_key, entry in self._appearances.items():
                 if not isinstance(entry, dict):
                     continue
-                spr_ref = entry.get("sprite")
-                if spr_ref is not None:
+                if entry.get("sprite") is not None:
                     try:
-                        resolved = resolve_artwork(spr_ref, self._project_root)
-                    except Exception:
+                        resolved = resolve_artwork(
+                            {"artwork": {"variants": {variant_key: entry}}},
+                            eff_project_file,
+                            "sprite",
+                            variant=variant_key,
+                        )
+                    except (ProjectError, ValueError, OSError):
                         resolved = None
                     cnt = _sprite_frame_count(resolved)
                     if cnt is not None:
@@ -1122,6 +1646,7 @@ class RoutineStudioPage(QWidget):
             npc_slug=npc_slug,
             portrait_frames_list=self._portrait_frames,
         )
+        self.special_days_panel.set_portraits(self._portrait_frames)
         self.dialogue_box_preview.set_portraits(self._portrait_frames)
 
     # === Simulation, Validation & Map Synchronization ===
@@ -1207,7 +1732,7 @@ class RoutineStudioPage(QWidget):
             selected_rule_id=self._selected_rule_id,
             winning_rule_id=winning_id,
         )
-        self.stop_strip.load_rule(
+        self._load_stop_strip(
             rule,
             selected_stop_index=self._selected_stop_index,
             active_sim_stop_index=active_sim_stop_idx,
@@ -1247,6 +1772,7 @@ class RoutineStudioPage(QWidget):
         self.assets_library_btn.setText(f"{base_lbl} ({asset_total})" if asset_total else base_lbl)
 
         self._sync_stage_canvas()
+        self._emit_context_if_changed()
 
     def _active_sim_stop_index(self, rule: ScheduleRule | None) -> int:
         if rule is None or not rule.stops or self._sim_result is None:
@@ -1277,9 +1803,9 @@ class RoutineStudioPage(QWidget):
             if self._special_preview_map is not None:
                 loc, _x, _y, s = self._special_preview_map
                 overlays = ("Island_Resort",) if loc == "IslandSouth" else ()
-                return (loc, s, overlays, f"{location_name(loc) or loc} · {s.title()}")
+                return (loc, s, overlays, f"{self._friendly_location_name(loc)} · {s.title()}")
             home_map = str(self._character.get("home_map") or "Town")
-            return (home_map, season, (), f"Home: {location_name(home_map) or home_map} · {season.title()}")
+            return (home_map, season, (), f"Home: {self._friendly_location_name(home_map)} · {season.title()}")
 
         rule = self._pack.get_rule(self._selected_rule_id)
         overlays: tuple[str, ...] = ()
@@ -1307,10 +1833,10 @@ class RoutineStudioPage(QWidget):
             loc = "IslandSouth"
         if loc == "IslandSouth" and not overlays:
             overlays = ("Island_Resort",)
-        return (loc, eff_season, overlays, f"{location_name(loc) or loc} · {eff_season.title()}")
+        return (loc, eff_season, overlays, f"{self._friendly_location_name(loc)} · {eff_season.title()}")
 
     def _load_map_into_canvas(self, map_name: str, season: str, overlays: tuple[str, ...], title: str) -> None:
-        self.map_title_lbl.setText(title)
+        self._set_map_title(title)
         key = (map_name, season, overlays, str(self._game_root or ""), str(self._project_root or ""))
         if key == self._current_map_key:
             return
@@ -1337,7 +1863,7 @@ class RoutineStudioPage(QWidget):
                 "foreground": image_from_pixels(raw.get("foreground")),
                 "collision_grid": raw.get("collision_grid"),
                 "map_size": raw.get("map_size"),
-                "label": raw.get("label") or map_name,
+                "label": raw.get("label") or self._friendly_location_name(map_name),
                 "note": raw.get("note") or "",
             }
             if len(self._map_cache) > 24:
@@ -1452,12 +1978,20 @@ class RoutineStudioPage(QWidget):
 
     def _load_event_outfit_qimg(self, sprite_name: str) -> QImage | None:
         key = str(sprite_name or "").strip()
-        if not key:
+        eff_project_file = self._effective_project_file()
+        if not key or eff_project_file is None:
             return None
+        key_cf = key.casefold()
         for outfit in self._assets.outfits:
-            if outfit.suffix.casefold() == key.casefold() or outfit.id.casefold() == key.casefold() or outfit.name.casefold() == key.casefold():
-                resolved = resolve_artwork(self._project_root, outfit.sprite_path) if outfit.sprite_path else None
-                if resolved is not None and resolved.exists():
+            if key_cf in (outfit.suffix.casefold(), outfit.id.casefold(), outfit.name.casefold()):
+                ref = getattr(outfit, "sprite_ref", None) or getattr(outfit, "sprite_path", None)
+                if not ref:
+                    continue
+                try:
+                    resolved = resolve_artwork({"artwork": {"sprite": ref}}, eff_project_file, "sprite")
+                except (ProjectError, ValueError, OSError):
+                    resolved = None
+                if resolved is not None and resolved.is_file():
                     img = QImage(str(resolved))
                     if not img.isNull():
                         return img
@@ -1465,12 +1999,20 @@ class RoutineStudioPage(QWidget):
 
     def _load_temp_actor_qimg(self, sheet_name: str, w: int, h: int) -> QImage | None:
         key = str(sheet_name or "").strip()
-        if not key:
+        eff_project_file = self._effective_project_file()
+        if not key or eff_project_file is None:
             return None
+        key_cf = key.casefold()
         for ta in self._assets.temp_actors:
-            if ta.id.casefold() == key.casefold() or ta.name.casefold() == key.casefold():
-                resolved = resolve_artwork(self._project_root, ta.sprite_path) if ta.sprite_path else None
-                if resolved is not None and resolved.exists():
+            if key_cf in (ta.id.casefold(), ta.slug.casefold(), ta.name.casefold()):
+                ref = getattr(ta, "sprite_ref", None) or getattr(ta, "sprite_path", None)
+                if not ref:
+                    continue
+                try:
+                    resolved = resolve_artwork({"artwork": {"sprite": ref}}, eff_project_file, "sprite")
+                except (ProjectError, ValueError, OSError):
+                    resolved = None
+                if resolved is not None and resolved.is_file():
                     img = QImage(str(resolved))
                     if not img.isNull():
                         cw = min(max(1, int(w)), img.width())
@@ -1480,6 +2022,11 @@ class RoutineStudioPage(QWidget):
 
     def _sync_stage_canvas(self) -> None:
         map_name, season, overlays, title = self._effective_map_and_overlays()
+        self._set_map_title(title)
+        if self._defer_map_sync:
+            self._deferred_map_args = (map_name, season, overlays, title)
+            return
+        self._deferred_map_args = None
         self._load_map_into_canvas(map_name, season, overlays, title)
 
         own_names = {
@@ -1785,7 +2332,7 @@ class RoutineStudioPage(QWidget):
         if self._mode == "daily" and active_idx >= 0 and active_idx != self._selected_stop_index and self.day_sim_bar.play_day_btn.isChecked():
             self._selected_stop_index = active_idx
             self.daily_inspector.load_selection(self._pack, rule, self._selected_stop_index, sim_result=self._sim_result)
-        self.stop_strip.load_rule(
+        self._load_stop_strip(
             rule,
             selected_stop_index=self._selected_stop_index,
             active_sim_stop_index=active_idx,
@@ -2014,6 +2561,7 @@ class RoutineStudioPage(QWidget):
         self._festival_phase = phase
         self._stop_anim_preview()
         self._sync_stage_canvas()
+        self._emit_context_if_changed()
 
     def _on_passive_rule_jump(self, passive_id: str, day_num: int, married: bool) -> None:
         trigger = "marriage_passive_festival" if married else "passive_festival"
@@ -2061,15 +2609,18 @@ class RoutineStudioPage(QWidget):
     # === Map Toolbar, Canvas Interaction, Animation & Dialogue Preview ===
 
     def _on_fit_clicked(self) -> None:
+        self.ensure_map_loaded()
         if self.canvas.actors or getattr(self.canvas, "_routine_stops", None):
             self.canvas.fit()
         else:
             self.canvas.fit_map()
 
     def _on_walkable_toggled(self, checked: bool) -> None:
+        self.ensure_map_loaded()
         self.canvas.set_collision_overlay_visible(checked)
 
     def _on_villagers_toggled(self, checked: bool) -> None:
+        self.ensure_map_loaded()
         self._show_crowd = bool(checked)
         if hasattr(self.canvas, "set_show_crowd"):
             self.canvas.set_show_crowd(self._show_crowd)
@@ -2079,6 +2630,7 @@ class RoutineStudioPage(QWidget):
             self.canvas.set_patrol_pick_mode(bool(enabled))
 
     def _on_canvas_stop_selected(self, overlay_index: int) -> None:
+        self.ensure_map_loaded()
         if self._mode != "daily":
             return
         if hasattr(self.canvas, "set_routine_overlay"):
@@ -2088,6 +2640,7 @@ class RoutineStudioPage(QWidget):
             self._on_stop_selected(self._visible_stop_index_map[overlay_index])
 
     def _on_canvas_stop_moved(self, overlay_index: int, tx: int, ty: int) -> None:
+        self.ensure_map_loaded()
         if self._mode == "daily":
             if hasattr(self.canvas, "set_routine_overlay"):
                 s_idx = overlay_index
@@ -2101,6 +2654,7 @@ class RoutineStudioPage(QWidget):
             self.festival_inspector.set_spot_tile_from_map(int(tx), int(ty))
 
     def _on_canvas_offset_changed(self, ox: int, oy: int) -> None:
+        self.ensure_map_loaded()
         if self._mode == "festivals" and self._selected_fest_kind == "active":
             self.festival_inspector.apply_offset_from_canvas(int(ox), int(oy))
         elif self._mode == "daily":
@@ -2114,10 +2668,12 @@ class RoutineStudioPage(QWidget):
                     self._on_assets_updated(replace(self._assets, clips=clips))
 
     def _on_canvas_patrol_tile_clicked(self, tx: int, ty: int) -> None:
+        self.ensure_map_loaded()
         if self._mode == "festivals" and self._selected_fest_kind == "active":
             self.festival_inspector.append_patrol_tile_from_canvas(int(tx), int(ty))
 
     def _on_toolbar_anim_toggled(self, checked: bool) -> None:
+        self.ensure_map_loaded()
         if not checked:
             self._stop_anim_preview()
             return

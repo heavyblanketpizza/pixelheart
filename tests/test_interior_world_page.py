@@ -856,6 +856,115 @@ class InteriorWorldPageTests(QtTestCase):
         dialog.canvas.leaveEvent(QEvent(QEvent.Type.Leave))
         self.assertEqual(dialog.position.text(), dialog._DEFAULT_POSITION_TEXT)
 
+    def test_world_page_context_fragment_focus_anchors_and_external_refresh(self):
+        from PySide6.QtCore import QSettings
+
+        self.addCleanup(self.page.reset_workspace)
+        settings = QSettings(str(self.root / "settings_ctx.ini"), QSettings.Format.IniFormat)
+        self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=settings))
+        self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=settings))
+
+        ctx_spy = QSignalSpy(self.page.contextChanged)
+        changed_spy = QSignalSpy(self.page.changed)
+
+        # Set up a residence with furniture, a spouse room, a story place, and a dependency
+        rug_def = {
+            "id": "rug-1",
+            "name": "Cozy Rug",
+            "kind": "rug",
+            "width": 1,
+            "height": 1,
+            "tiles": [[0]],
+        }
+        res_design = new_interior("residence")
+        res_design["catalog"] = [deepcopy(rug_def)]
+        res_design["furniture"] = [{"id": "f1", "item_id": "rug-1", "x": 3, "y": 5}]
+        spouse_design = new_interior("spouse")
+        spouse_design["catalog"] = [deepcopy(rug_def)]
+        spouse_design["furniture"] = [
+            {"id": "s1", "item_id": "rug-1", "x": 2, "y": 5},
+            {"id": "s2", "item_id": "rug-1", "x": 3, "y": 5},
+        ]
+
+        self.page.add_location()
+        self.page.world["locations"][0].update(
+            id="loc-res", name="Maren's Cottage", internal_name="MarenHome", interior=res_design
+        )
+        self.page.select_location(0)
+        self.page.assign_home()
+
+        self.page.add_location()
+        self.page.world["locations"][1].update(
+            id="loc-spouse", name="Maren's Spouse Room", internal_name="MarenSpouse",
+            spouse_room=True, interior=spouse_design,
+        )
+
+        self.page.add_location()
+        self.page.world["locations"][2].update(
+            id="loc-atelier", name="Old Atelier", internal_name="MarenAtelier",
+        )
+
+        self.page.add_dependency()
+        self.page.world["dependencies"][0]["id"] = "Author.CozyTiles"
+
+        # 1. home:residence
+        self.assertTrue(self.page.focus_anchor("home:residence"))
+        frag = self.page.workspace_context_fragment()
+        self.assertEqual(frag["subtab"], "home")
+        self.assertEqual(frag["active_location_id"], "MarenHome")
+        self.assertEqual(frag["active_room_name"], "Maren's Cottage")
+        self.assertEqual(frag["placed_furniture_count"], 1)
+
+        # 2. home:spouse
+        self.assertTrue(self.page.focus_anchor("home:spouse"))
+        frag = self.page.workspace_context_fragment()
+        self.assertEqual(frag["subtab"], "spouse_room")
+        self.assertEqual(frag["active_location_id"], "MarenSpouse")
+        self.assertEqual(frag["active_room_name"], "Maren's Spouse Room")
+        self.assertEqual(frag["placed_furniture_count"], 2)
+
+        # 3. home:patio
+        self.assertTrue(self.page.focus_anchor("home:patio"))
+        frag = self.page.workspace_context_fragment()
+        self.assertEqual(frag["subtab"], "spouse_patio")
+        self.assertEqual(frag["active_location_id"], "spouse_patio")
+        self.assertEqual(frag["active_room_name"], "Spouse patio")
+
+        # 4. home:catalogue
+        self.assertTrue(self.page.focus_anchor("home:catalogue"))
+        frag = self.page.workspace_context_fragment()
+        self.assertEqual(frag["subtab"], "catalogue")
+        self.assertEqual(frag["active_room_name"], "Furniture catalogue")
+        self.assertIsNone(frag["placed_furniture_count"])
+
+        # 5. home:location:<id_or_idx> (story place opens settings dialog)
+        self.assertTrue(self.page.focus_anchor("home:location:MarenAtelier"))
+        self.assertTrue(self.page.settings_dialog.isVisible())
+        self.assertEqual(self.page.location_index, 2)
+        self.page.settings_dialog.hide()
+
+        # 6. home:dependency:<id>
+        self.assertTrue(self.page.focus_anchor("home:dependency:Author.CozyTiles"))
+        self.assertTrue(self.page.settings_dialog.isVisible())
+        self.assertEqual(self.page.tabs.currentIndex(), 1)
+        self.assertEqual(self.page.dependency_index, 0)
+        self.page.settings_dialog.hide()
+
+        # Unknown location/dependency returns False cleanly
+        self.assertFalse(self.page.focus_anchor("home:location:DoesNotExist"))
+        self.assertFalse(self.page.focus_anchor("home:dependency:DoesNotExist"))
+        self.assertGreater(ctx_spy.count(), 0)
+
+        # refresh_from_external_edit preserves active room without emitting changed
+        self.assertTrue(self.page.focus_anchor("home:spouse"))
+        before_changes = changed_spy.count()
+        updated_doc = {"world": deepcopy(self.page.dump()), "character": deepcopy(self.window.document["character"])}
+        updated_doc["world"]["locations"][1]["name"] = "Clara's Spouse Room"
+        self.page.refresh_from_external_edit(updated_doc)
+        self.assertEqual(changed_spy.count(), before_changes)
+        self.assertEqual(self.page._room_kind, "spouse")
+        self.assertEqual(self.page.workspace_context_fragment()["active_room_name"], "Clara's Spouse Room")
+
 
 if __name__ == "__main__":
     unittest.main()

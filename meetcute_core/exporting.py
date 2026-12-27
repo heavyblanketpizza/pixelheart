@@ -18,9 +18,37 @@ from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
+from .anchors import extract_log_name_anchor, format_log_name, format_patch_log_name
 from .artwork import PORTRAIT_REQUIREMENTS, portrait_scale, sprite_dimensions_valid
 from .birthdays import birthdays_on
+from .custom_items import (
+    CustomItemError,
+    compile_custom_items_patches,
+    parse_custom_items,
+    parse_custom_recipes,
+    unqualified_custom_item_id,
+    validate_custom_items_and_recipes,
+)
 from .event_assets import parse_event_assets, serialize_event_assets
+from .mail_quests import (
+    MailQuestError,
+    compile_mail_and_quest_patches,
+    parse_mail_letters,
+    parse_story_quests,
+    validate_mail_and_quests,
+)
+from .movies_festivals import (
+    MovieValidationError,
+    compile_movie_patches,
+    movies_issues,
+    parse_movie_tastes,
+)
+from .social_circle import (
+    compile_friends_and_family,
+    exports_to_friends_and_family,
+    parse_social_circle,
+    validate_social_circle,
+)
 from .story import (
     compile_story,
     event_game_id,
@@ -32,15 +60,15 @@ from .story import (
     story_repeat_events,
 )
 from .story_compiler import compile_event_pack, validate_event_pack
-from .routine import is_v2_routine, parse_routine
-from .routine_compiler import compile_routine_pack
+from .routine import ACTIVE_FESTIVAL_BY_ID, is_v2_routine, parse_routine
+from .routine_compiler import compile_routine_pack, festival_reserved_entry_issues
 from .routine_sim import validate_routine_pack
 from .life import compile_life, life_issues
 from .world import WorldError, world_character, world_issues, compile_world, exported_location_id
 from .validation import GENDERS
 from .dialogue_templates import MAX_DIALOGUES
 from .gift_reactions import birthday_patches, dialogue_lines, is_gift_dialogue, reaction_lines
-from .hd_portraits import register_portraits, SCALE_UP_MIN_VERSION, SCALE_UP_URL
+from .hd_portraits import register_portraits, SCALE_UP_MIN_VERSION, SCALE_UP_TOKEN, SCALE_UP_URL
 from .installation import _compare_semver, _parse_semver
 from .provenance import artwork_source_metadata, source_metadata
 
@@ -98,7 +126,9 @@ DEFAULT_ENGAGEMENT_DIALOGUE = (
 FACING = {"up": 0, "right": 1, "down": 2, "left": 3}
 IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 MAP_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}\Z")
-DIALOGUE_KEY = re.compile(r"[A-Za-z0-9_.*()+:-]{1,160}\Z")
+DIALOGUE_KEY = re.compile(
+    r"(?:[A-Za-z0-9_.*()+:-]{1,160}|Accept(?:Birthday)?Gift_(?:\([A-Za-z]+\))?\{\{ModId\}\}_[A-Za-z][A-Za-z0-9_]{0,63})\Z"
+)
 
 
 class ExportValidationError(ValueError):
@@ -144,7 +174,11 @@ def _facing(value):
     return result
 
 
-def _gift_id(value):
+_CUSTOM_SLUG_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,47}\Z")
+_MOD_ITEM_ID_RE = re.compile(r"(?:\(O\))?\{\{ModId\}\}_([A-Za-z][A-Za-z0-9_]{0,47})\Z")
+
+
+def _gift_id(value, custom_items=()):
     if isinstance(value, bool) or not isinstance(value, (str, int)):
         raise ValueError("Enter an item name or ID")
     value = str(value).strip()
@@ -152,6 +186,30 @@ def _gift_id(value):
         return GIFT_IDS[value.casefold()]
     if re.fullmatch(r"-?\d+", value):
         return str(int(value))
+
+    if custom_items:
+        candidate_slug = value
+        if value.startswith("custom:"):
+            candidate_slug = value[len("custom:") :].strip()
+        else:
+            mod_match = _MOD_ITEM_ID_RE.fullmatch(value)
+            if mod_match:
+                candidate_slug = mod_match.group(1)
+        for item in custom_items:
+            if value == item.id or value == item.slug or candidate_slug == item.slug:
+                if _CUSTOM_SLUG_RE.fullmatch(item.slug):
+                    return unqualified_custom_item_id(item.slug)
+
+    mod_match = _MOD_ITEM_ID_RE.fullmatch(value)
+    if mod_match:
+        return f"{{{{ModId}}}}_{mod_match.group(1)}"
+
+    if value.startswith("custom:"):
+        slug = value[len("custom:") :].strip()
+        if not _CUSTOM_SLUG_RE.fullmatch(slug):
+            raise ValueError(f'Unknown custom gift "{value}".')
+        raise ValueError(f'Unknown custom item "{value}". Define it in Signature items first.')
+
     if re.fullmatch(r"\(O\)[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}", value):
         return value[3:]
 
@@ -407,6 +465,67 @@ def _validate_extra_portrait_indices(data, size, add, appearance=None):
             for label in _invalid_portrait_labels(line, frame_count):
                 add("error", f"engagement_dialogue.{slot}",
                     f"{detail}Engagement dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.")
+    # Quest hand-in reaction lines use the NPC's portrait sheet in-game.
+    raw_quests = data.get("quests")
+    if isinstance(raw_quests, list):
+        for q_idx, quest in enumerate(parse_story_quests(raw_quests)):
+            if not quest.enabled or not quest.reaction_text.strip():
+                continue
+            for label in _invalid_portrait_labels(quest.reaction_text, frame_count):
+                add(
+                    "error",
+                    f"quests.{q_idx}.reaction_text",
+                    f"{detail}Quest reaction portrait ${label} is outside your {frame_count}-frame portrait sheet.",
+                )
+    # Active festival & special-day dialogues use the NPC's portrait sheet.
+    if is_v2_routine(data.get("routine")):
+        rpack = parse_routine(data.get("routine"))
+        for fid, entry in rpack.festivals.items():
+            if not entry.attends:
+                continue
+            for year_tag, plan in (("year1", entry.year1), ("year2", entry.resolved_year2())):
+                for slot_name, text_val in (
+                    ("dialogue", plan.dialogue),
+                    ("spouse_dialogue", plan.spouse_dialogue),
+                    ("roommate_dialogue", plan.roommate_dialogue),
+                ):
+                    if not text_val.strip():
+                        continue
+                    for label in _invalid_portrait_labels(text_val, frame_count):
+                        add(
+                            "error",
+                            f"routine.festivals.{fid}.{year_tag}.{slot_name}",
+                            f"{detail}Festival dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.",
+                        )
+        sd = rpack.special_days
+        for key_name, text_val in (
+            ("flower_dance_accept", sd.flower_dance_accept),
+            ("flower_dance_accept_spouse", sd.flower_dance_accept_spouse),
+            ("flower_dance_accept_roommate", sd.flower_dance_accept_roommate),
+            ("flower_dance_decline", sd.flower_dance_decline),
+            ("winter_star_give_before", sd.winter_star_give_before),
+            ("winter_star_give_after", sd.winter_star_give_after),
+            ("winter_star_receive_gift", sd.winter_star_receive_gift),
+            ("green_rain_dialogue_y1", sd.green_rain_dialogue_y1),
+            ("green_rain_dialogue_y2", sd.green_rain_dialogue_y2),
+            ("green_rain_finished_dialogue", sd.green_rain_finished_dialogue),
+            ("patio_dialogue", sd.patio_dialogue),
+        ):
+            if text_val.strip():
+                for label in _invalid_portrait_labels(text_val, frame_count):
+                    add(
+                        "error",
+                        f"routine.special_days.{key_name}",
+                        f"{detail}Special-day dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.",
+                    )
+        for rk, rv in sd.resort_dialogues.items():
+            if rv.strip():
+                for label in _invalid_portrait_labels(rv, frame_count):
+                    add(
+                        "error",
+                        f"routine.special_days.resort_dialogues.{rk}",
+                        f"{detail}Resort dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.",
+                    )
 
 
 def validate_character(data, portrait_path=None, sprite_path=None, *, appearances=None, world=None, project_root=None, event_assets=None):
@@ -481,7 +600,9 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
         dialogues = []
     if len(dialogues) > MAX_DIALOGUES:
         add("error", "dialogues", f"A character can have up to {MAX_DIALOGUES} dialogue entries.")
+    mod_id_for_dialogue = exported_mod_id(data) if IDENTIFIER.fullmatch(_text(data.get("internal_name"))) else ""
     seen = set()
+    seen_resolved = set()
     for index, entry in enumerate(dialogues):
         field = f"dialogues.{index}"
         if not isinstance(entry, dict):
@@ -494,9 +615,11 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
         key, line = _text(entry.get("trigger")), _text(entry.get("text"))
         if not DIALOGUE_KEY.fullmatch(key):
             add("error", field, "Use a game dialogue key such as Introduction, Mon, or spring_Mon2.")
-        if key in seen:
+        resolved_key = key.replace("{{ModId}}", mod_id_for_dialogue) if mod_id_for_dialogue and "{{ModId}}" in key else key
+        if key in seen or resolved_key in seen_resolved:
             add("error", field, f'Dialogue key "{key}" is repeated. Each trigger must be unique.')
         seen.add(key)
+        seen_resolved.add(resolved_key)
         if not line:
             add("error", field, "Dialogue text cannot be empty.")
         if "{{" in line:
@@ -556,6 +679,31 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
             add("warning", "schedule", "Activity descriptions are saved as author notes. Exported stops set position and facing, without custom animations.")
         add("warning", "schedule", "Map names, walkable tiles, and routes require in-game testing. One daily route is used for all seasons and weather.")
 
+    raw_custom_items = data.get("custom_items")
+    raw_custom_recipes = data.get("custom_recipes")
+    custom_items = ()
+    custom_recipes = ()
+    if raw_custom_items is not None and not isinstance(raw_custom_items, list):
+        add("error", "custom_items", "Custom items must be a list.")
+    elif isinstance(raw_custom_items, list):
+        if any(not isinstance(entry, Mapping) for entry in raw_custom_items):
+            for idx, entry in enumerate(raw_custom_items):
+                if not isinstance(entry, Mapping):
+                    add("error", f"custom_items.{idx}", "Each custom item must be an object.")
+        else:
+            custom_items = parse_custom_items(raw_custom_items)
+    if raw_custom_recipes is not None and not isinstance(raw_custom_recipes, list):
+        add("error", "custom_recipes", "Custom recipes must be a list.")
+    elif isinstance(raw_custom_recipes, list):
+        if any(not isinstance(entry, Mapping) for entry in raw_custom_recipes):
+            for idx, entry in enumerate(raw_custom_recipes):
+                if not isinstance(entry, Mapping):
+                    add("error", f"custom_recipes.{idx}", "Each custom recipe must be an object.")
+        else:
+            custom_recipes = parse_custom_recipes(raw_custom_recipes)
+    if custom_items or custom_recipes:
+        issues.extend(validate_custom_items_and_recipes(custom_items, custom_recipes, project_root=project_root))
+
     gifts = data.get("gifts", {})
     if not isinstance(gifts, dict):
         add("error", "gifts", "Group gifts by love, like, neutral, dislike or hate.")
@@ -568,13 +716,27 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
             continue
         for value in values:
             try:
-                gift_id = _gift_id(value)
+                gift_id = _gift_id(value, custom_items=custom_items)
             except ValueError as exc:
                 add("error", f"gifts.{taste}", str(exc))
                 continue
             if gift_id in gift_tastes and gift_tastes[gift_id] != taste:
                 add("error", f"gifts.{taste}", f"Gift {value} appears in more than one taste. Choose one preference.")
             gift_tastes[gift_id] = taste
+    for idx, item in enumerate(custom_items):
+        if item.placeholder or not item.gift_taste or item.gift_taste not in ALL_GIFT_TASTES:
+            continue
+        if _CUSTOM_SLUG_RE.fullmatch(item.slug):
+            cid = unqualified_custom_item_id(item.slug)
+            if cid in gift_tastes and gift_tastes[cid] != item.gift_taste:
+                add(
+                    "error",
+                    f"custom_items.{idx}.gift_taste",
+                    f"Custom item '{item.display_name or item.slug}' is set to '{item.gift_taste}' "
+                    f"but also listed under gifts.{gift_tastes[cid]}. Choose one preference.",
+                )
+            else:
+                gift_tastes[cid] = item.gift_taste
     if "reactions" in gifts and gifts["reactions"] is not None:
         reactions = gifts["reactions"]
         if not isinstance(reactions, Mapping):
@@ -630,6 +792,8 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
     _validate_story_portrait_indices(data, portrait_size, add)
     _validate_life_portrait_indices(data, portrait_size, add)
     _validate_extra_portrait_indices(data, portrait_size, add)
+    if data.get("movies") is not None:
+        issues.extend(movies_issues(data, portrait_frames=_portrait_count(portrait_size) if portrait_size else None))
     appearance_sheets = _appearance_sheets(appearances, add)
     for variant, sheets in appearance_sheets.items():
         def add_appearance(level, kind, message):
@@ -644,12 +808,20 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
                 _validate_story_portrait_indices(data, size, add, variant)
                 _validate_life_portrait_indices(data, size, add, variant)
                 _validate_extra_portrait_indices(data, size, add, variant)
+                if data.get("movies") is not None and size:
+                    for movie_issue in movies_issues(data, portrait_frames=_portrait_count(size)):
+                        if "Portrait expression" in movie_issue.get("message", ""):
+                            add("error", movie_issue["field"], f"{variant.title()} appearance: {movie_issue['message']}")
     if "beach" in appearance_sheets:
         if type(data.get("island_visits", True)) is not bool:
             add("error", "appearances.beach", "Choose whether to enable visits to the island resort.")
         elif island_visits_enabled(data, appearance_sheets):
             note = "Beach art is island attire. Visits are eligible when the resort opens. Check the outfit and return route in game."
-            if not any(isinstance(row, dict) and _text(row.get("trigger")).strip() == "Resort" for row in dialogues):
+            has_resort_line = any(isinstance(row, dict) and _text(row.get("trigger")).strip() == "Resort" for row in dialogues)
+            if not has_resort_line and has_v2_routine:
+                sd_resort = parse_routine(data.get("routine")).special_days.resort_dialogues
+                has_resort_line = bool(sd_resort.get("Resort", "").strip())
+            if not has_resort_line:
                 note += f" The pack includes a fallback Resort line “{RESORT_GREETING}” Write your own in Conversations → At the island resort."
             add("warning", "appearances.beach", note)
         else:
@@ -683,19 +855,79 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
                 except (OSError, UnidentifiedImageError):
                     pass
         parsed_assets = parse_event_assets(event_assets) if event_assets is not None else None
+        parsed_routine = parse_routine(data.get("routine"))
         issues.extend(
             validate_routine_pack(
-                parse_routine(data.get("routine")),
+                parsed_routine,
                 event_assets=parsed_assets,
                 character=data,
                 outfit_frame_counts=outfit_counts or None,
             )
         )
+        issues.extend(festival_reserved_entry_issues(parsed_routine))
     if event_assets is not None:
         issues.extend(
             validate_event_pack(data, event_assets, world=world, project_root=project_root)
         )
-    issues.extend(story_issues(data, event_assets=event_assets))
+    raw_mail = data.get("mail")
+    raw_quests = data.get("quests")
+    mail_letters = ()
+    story_quests = ()
+    if raw_mail is not None and not isinstance(raw_mail, list):
+        add("error", "mail", "Mail letters must be a list.")
+    elif isinstance(raw_mail, list):
+        if any(not isinstance(entry, Mapping) for entry in raw_mail):
+            for idx, entry in enumerate(raw_mail):
+                if not isinstance(entry, Mapping):
+                    add("error", f"mail.{idx}", "Each mail letter must be an object.")
+        else:
+            mail_letters = parse_mail_letters(raw_mail)
+    if raw_quests is not None and not isinstance(raw_quests, list):
+        add("error", "quests", "Story quests must be a list.")
+    elif isinstance(raw_quests, list):
+        if any(not isinstance(entry, Mapping) for entry in raw_quests):
+            for idx, entry in enumerate(raw_quests):
+                if not isinstance(entry, Mapping):
+                    add("error", f"quests.{idx}", "Each story quest must be an object.")
+        else:
+            story_quests = parse_story_quests(raw_quests)
+    if mail_letters or story_quests:
+        issues.extend(
+            validate_mail_and_quests(
+                mail_letters,
+                story_quests,
+                custom_items=custom_items,
+                custom_recipes=custom_recipes,
+                events=data.get("events") if isinstance(data.get("events"), list) else (),
+            )
+        )
+
+    raw_story_issues = story_issues(data, event_assets=event_assets)
+    raw_relationships = data.get("relationships") if isinstance(data.get("relationships"), list) else []
+    for item in raw_story_issues:
+        field_name = item.get("field", "")
+        if (
+            item.get("level") == "warning"
+            and field_name.startswith("relationships.")
+            and "Relationship notes stay in the project" in item.get("message", "")
+        ):
+            parts = field_name.split(".")
+            if len(parts) == 2 and parts[1].isdigit():
+                rel_idx = int(parts[1])
+                if 0 <= rel_idx < len(raw_relationships) and exports_to_friends_and_family(raw_relationships[rel_idx], data):
+                    continue
+        issues.append(item)
+
+    if raw_relationships:
+        self_ids = {s for s in (_text(data.get("internal_name")), exported_npc_id(data)) if s}
+        social_issues = validate_social_circle(raw_relationships, self_npc_ids=self_ids)
+        issues.extend(social_issues)
+        if not any(i.get("level") == "error" for i in social_issues):
+            exported_social = compile_friends_and_family(parse_social_circle(raw_relationships), self_npc_ids=self_ids)
+            if exported_social:
+                noun = "villager" if len(exported_social) == 1 else "villagers"
+                add("success", "relationships", f"Social circle exports {len(exported_social)} {noun} to Data/Characters (FriendsAndFamily).")
+
     if has_v2_routine and isinstance(data.get("life"), dict):
         life_only_data = {**data, "life": {**data["life"], "routines": []}}
         issues.extend(life_issues(life_only_data))
@@ -905,6 +1137,158 @@ def _asset_credits(document):
     return "\n".join(lines)
 
 
+def _infer_patch_log_name(patch: dict, *, npc_id: str, mod_id: str) -> str:
+    """Return a deterministic Content Patcher ``LogName`` with ``[MEETC#TE:<anchor>]``."""
+    existing = patch.get("LogName")
+    if isinstance(existing, str) and extract_log_name_anchor(existing):
+        return existing
+    target = str(patch.get("Target") or "").replace("\\", "/")
+    action = str(patch.get("Action") or "")
+    from_file = str(patch.get("FromFile") or "").replace("\\", "/").lower()
+    folded = target.casefold()
+    entries = patch.get("Entries") if isinstance(patch.get("Entries"), Mapping) else {}
+    when = patch.get("When") if isinstance(patch.get("When"), Mapping) else {}
+
+    def _variant_from_tail(tail: str) -> str:
+        tail_cf = tail.casefold()
+        for variant in APPEARANCE_VARIANTS:
+            if tail_cf.endswith(f"_{variant}") or f"_{variant}/" in tail_cf:
+                return variant
+        return "default"
+
+    anchor = "home:residence"
+    default_label = f"{action} {target}".strip()
+
+    if target == SCALE_UP_TOKEN:
+        anchor = "artwork:default:portrait"
+        default_label = "HD portrait registration"
+    elif "event_outfits/" in from_file or "event_assets/outfits/" in from_file:
+        anchor = "story:"
+        default_label = "Event outfit portrait" if folded.startswith("portraits/") else "Event outfit sprite"
+    elif "event_props/" in from_file or "/eventprops/" in folded:
+        anchor = "story:"
+        default_label = "Heart event prop"
+    elif "event_actors/" in from_file:
+        anchor = "story:"
+        default_label = "Heart event temporary actor"
+    elif "event_maps/" in from_file:
+        anchor = "story:"
+        default_label = "Cutscene map"
+    elif folded.startswith(f"mods/{mod_id.casefold()}/portraits/"):
+        variant = _variant_from_tail(target)
+        anchor = f"artwork:{variant}:portrait"
+        default_label = f"HD portrait cell ({variant})"
+    elif folded.startswith("portraits/"):
+        variant = _variant_from_tail(target.split("/", 1)[1])
+        anchor = f"artwork:{variant}:portrait"
+        default_label = f"{variant.title()} portrait sheet" if variant != "default" else "Default portrait sheet"
+    elif folded.startswith("characters/dialogue/marriagedialogue"):
+        anchor = "dialogue:marriage"
+        default_label = "Marriage dialogue"
+    elif folded.startswith("characters/dialogue/"):
+        if action == "Load":
+            anchor = "dialogue:everyday"
+            default_label = "Everyday dialogue"
+        elif any("year" in str(k).casefold() for k in when):
+            anchor = "dialogue:gift"
+            default_label = "Birthday gift dialogue"
+        elif any(k.startswith(("AcceptGift_", "AcceptBirthdayGift_")) for k in entries):
+            anchor = "dialogue:gift"
+            default_label = "Custom item gift dialogue"
+        elif any(k.startswith(("FlowerDance_", "WinterStar_", "GreenRain", "Resort")) for k in entries):
+            anchor = "routine:special:resort" if any(k.startswith("Resort") for k in entries) else "festival:list"
+            default_label = "Special day & festival dialogue"
+        else:
+            anchor = "dialogue:reactions"
+            default_label = "Conditional dialogue"
+    elif folded.startswith("characters/schedules/") or folded.startswith("strings/schedules/"):
+        anchor = "routine:daily"
+        default_label = "Schedule dialogue strings" if folded.startswith("strings/") else "Daily schedule"
+    elif folded in ("data/animationdescriptions", "strings/animationdescriptions"):
+        anchor = "routine:daily"
+        default_label = "Schedule animations"
+    elif folded.startswith("characters/"):
+        variant = _variant_from_tail(target.split("/", 1)[1])
+        anchor = f"artwork:{variant}:sprite"
+        default_label = f"{variant.title()} sprite sheet" if variant != "default" else "Default sprite sheet"
+    elif folded == "data/characters":
+        anchor = "social:profile"
+        default_label = "Character definition"
+    elif folded == "data/npcgifttastes":
+        anchor = "gifts:taste:love"
+        default_label = "Gift tastes"
+    elif folded == "data/engagementdialogue":
+        anchor = "dialogue:engagement"
+        default_label = "Engagement dialogue"
+    elif folded == "data/moviesreactions":
+        anchor = "movie:"
+        default_label = "Movie reactions"
+    elif folded == "data/concessiontastes":
+        anchor = "movie:concessions"
+        default_label = "Movie concession tastes"
+    elif folded == "strings/characters":
+        anchor = "movie:invites"
+        default_label = "Spouse movie invitation"
+    elif folded.startswith("data/festivals/"):
+        fid = target.split("/", 2)[2] if target.count("/") >= 2 else ""
+        anchor = f"festival:{fid}" if fid and fid.casefold() != "festivaldates" else "festival:list"
+        default_label = f"Festival {fid}" if fid else "Festivals"
+    elif folded == "data/shops" and any(str(k).startswith("DesertFestival_") for k in entries):
+        anchor = "festival:vendor"
+        default_label = "Desert Festival vendor booth"
+    elif folded == "data/quests":
+        anchor = "quest:"
+        default_label = "Story quests"
+    elif folded == "data/mail":
+        anchor = "mail:"
+        default_label = "Mailbox letters"
+    elif folded == "data/triggeractions":
+        anchor = "mail:"
+        default_label = "Mail and quest triggers"
+    elif folded in ("data/objects", "data/cookingrecipes", "data/craftingrecipes") or (
+        folded.startswith("mods/") and folded.endswith("/objects")
+    ):
+        anchor = "item:"
+        default_label = "Custom items & recipes"
+    elif folded.startswith("data/events/"):
+        anchor = "story:"
+        default_label = f"Heart events ({target.split('/', 2)[2]})" if target.count("/") >= 2 else "Heart events"
+    elif folded == "data/furniture":
+        anchor = "home:catalogue"
+        default_label = "Custom home furniture"
+    elif folded == "data/locations" or folded.startswith("maps/"):
+        if "spouse" in folded or "spouse" in from_file:
+            anchor = "home:patio" if "patio" in folded or "patio" in from_file else "home:spouse"
+            default_label = "Spouse patio map" if anchor == "home:patio" else "Spouse room map"
+        elif "events/" in from_file or "cutscene" in folded:
+            anchor = "story:"
+            default_label = "Cutscene map"
+        else:
+            anchor = "home:residence"
+            default_label = "Custom home map"
+    elif folded.startswith("mods/") and ("events/" in from_file or "/events/" in folded or "/props/" in folded or "/outfits/" in folded):
+        anchor = "story:"
+        default_label = "Heart event asset"
+    elif "interiors" in folded or "interior" in from_file:
+        anchor = "home:residence"
+        default_label = "Home interior design"
+
+    if isinstance(existing, str) and existing.strip():
+        return format_patch_log_name(existing.strip(), anchor)
+    return format_log_name(npc_id, default_label, anchor)
+
+
+def _stamp_patch_log_names(changes: list[dict], *, npc_id: str, mod_id: str) -> list[dict]:
+    """Return shallow-copied patches where every patch has a valid ``[MEETC#TE:<anchor>]`` LogName."""
+    stamped: list[dict] = []
+    for patch in changes:
+        if not isinstance(patch, dict):
+            continue
+        log_name = _infer_patch_log_name(patch, npc_id=npc_id, mod_id=mod_id)
+        stamped.append({"LogName": log_name, **{k: v for k, v in patch.items() if k != "LogName"}})
+    return stamped
+
+
 def build_mod_archive(
     data,
     portrait_path: str | PathLike[str] | None = None,
@@ -941,6 +1325,7 @@ def build_mod_archive(
     internal = data["internal_name"].strip()
     mod_id = exported_mod_id(data)
     npc_id = f"{mod_id}_{internal}"
+    has_v2_routine = is_v2_routine(data.get("routine"))
     manifest = {
         "Name": f"{data['name'].strip()} — a MEETC#TE NPC",
         "Author": "MEETC#TE creator",
@@ -962,21 +1347,27 @@ def build_mod_archive(
         "HomeRegion": "Town", "CanSocialize": "TRUE", "CanReceiveGifts": True,
         "CanBeRomanced": data.get("romanceable", False), "TextureName": npc_id,
         "SpawnIfMissing": True, "CanVisitIsland": "FALSE", "IntroductionsQuest": False,
-        "WinterStarParticipant": "FALSE", "FlowerDanceCanDance": False,
         "Home": [{"Id": "Default", "Location": data["home_map"].strip(),
                   "Tile": {"X": _integer(data["home_x"]), "Y": _integer(data["home_y"])}, "Direction": "down"}],
     }
+    if not has_v2_routine:
+        npc["WinterStarParticipant"] = "FALSE"
+        npc["FlowerDanceCanDance"] = False
+    social_links = parse_social_circle(data.get("relationships"))
+    friends_and_family = compile_friends_and_family(social_links, self_npc_ids={internal, npc_id})
+    if friends_and_family:
+        npc["FriendsAndFamily"] = friends_and_family
     if world_content:
         npc.update(world_content["npc_fields"])
     if data.get("romanceable") and ("kiss_sprite_index" in data or "kiss_sprite_facing_right" in data):
         npc.update(KissSpriteIndex=data.get("kiss_sprite_index", 28),
                    KissSpriteFacingRight=data.get("kiss_sprite_facing_right", True))
     changes = [
-        {"Action": "Load", "Target": f"Portraits/{npc_id}", "FromFile": "assets/portraits.png"},
-        {"Action": "Load", "Target": f"Characters/{npc_id}", "FromFile": "assets/sprites.png"},
-        {"Action": "Load", "Target": f"Characters/Dialogue/{npc_id}", "FromFile": "assets/dialogue.json"},
-        {"Action": "Load", "Target": f"Characters/schedules/{npc_id}", "FromFile": "assets/schedule.json"},
-        {"Action": "EditData", "Target": "Data/Characters", "Entries": {npc_id: npc}},
+        {"LogName": format_log_name(npc_id, "Default portrait sheet", "artwork:default:portrait"), "Action": "Load", "Target": f"Portraits/{npc_id}", "FromFile": "assets/portraits.png"},
+        {"LogName": format_log_name(npc_id, "Default sprite sheet", "artwork:default:sprite"), "Action": "Load", "Target": f"Characters/{npc_id}", "FromFile": "assets/sprites.png"},
+        {"LogName": format_log_name(npc_id, "Everyday dialogue", "dialogue:everyday"), "Action": "Load", "Target": f"Characters/Dialogue/{npc_id}", "FromFile": "assets/dialogue.json"},
+        {"LogName": format_log_name(npc_id, "Daily schedule", "routine:daily"), "Action": "Load", "Target": f"Characters/schedules/{npc_id}", "FromFile": "assets/schedule.json"},
+        {"LogName": format_log_name(npc_id, "Character definition", "social:profile"), "Action": "EditData", "Target": "Data/Characters", "Entries": {npc_id: npc}},
     ]
     appearance_files = {}
     appearance_backup = {}
@@ -995,43 +1386,112 @@ def build_mod_archive(
             appearance[kind.title()] = target
             appearance_files[filename] = sheets[kind]
             appearance_backup[variant][kind] = filename
-            changes.append({"Action": "Load", "Target": target, "FromFile": filename})
+            changes.append({
+                "LogName": format_log_name(npc_id, f"{variant.title()} {kind} sheet", f"artwork:{variant}:{kind}"),
+                "Action": "Load",
+                "Target": target,
+                "FromFile": filename,
+            })
         npc.setdefault("Appearance", []).append(appearance)
     if island_visits_enabled(data, appearance_backup):
         npc["CanVisitIsland"] = "TRUE"
+
+    # Track 2: Custom Signature Items & Recipes (MUST precede Gifts, Events, Quests, Mail!)
+    custom_items = parse_custom_items(data.get("custom_items"))
+    custom_recipes = parse_custom_recipes(data.get("custom_recipes"))
+    ready_custom_items = [item for item in custom_items if not item.placeholder]
+    if ready_custom_items and project_root is None:
+        raise ExportValidationError([{
+            "level": "error",
+            "field": "custom_items",
+            "message": "Custom signature items require a project folder (project_root) to pack assets/objects.png.",
+        }])
+    try:
+        custom_item_patches, custom_item_files = compile_custom_items_patches(
+            custom_items,
+            custom_recipes,
+            npc_id,
+            project_root=project_root,
+        )
+    except CustomItemError as exc:
+        raise ExportValidationError([{"level": "error", "field": "custom_items", "message": str(exc)}]) from exc
+    changes.extend(custom_item_patches)
+
     raw_reactions = data.get("gifts", {}).get("reactions")
     custom_reactions = raw_reactions if isinstance(raw_reactions, Mapping) else {}
+    custom_gift_overrides: dict[str, list[str]] = {taste: [] for taste in ALL_GIFT_TASTES}
+    for item in ready_custom_items:
+        if item.gift_taste in custom_gift_overrides:
+            custom_gift_overrides[item.gift_taste].append(unqualified_custom_item_id(item.slug))
     tastes = []
     for taste in ALL_GIFT_TASTES:
         # Stardew chooses a whole || branch before processing its dialogue boxes.
         custom = "||".join(_normalize_dialogue(line) for line in reaction_lines(custom_reactions.get(taste, "")))
         reaction = custom or DEFAULT_GIFT_REACTIONS[taste]
         values = data.get("gifts", {}).get(taste, [])
-        tastes.extend((reaction, " ".join(dict.fromkeys(_gift_id(value) for value in values))))
-    changes.append({"Action": "EditData", "Target": "Data/NPCGiftTastes", "Entries": {npc_id: "/".join(tastes) + "/"}})
-    dialogue, birthdays = {}, {}
+        resolved_ids = [_gift_id(value, custom_items=custom_items) for value in values]
+        resolved_ids.extend(custom_gift_overrides[taste])
+        tastes.extend((reaction, " ".join(dict.fromkeys(resolved_ids))))
+    changes.append({
+        "LogName": format_log_name(npc_id, "Gift tastes", "gifts:taste:love"),
+        "Action": "EditData",
+        "Target": "Data/NPCGiftTastes",
+        "Entries": {npc_id: "/".join(tastes) + "/"},
+    })
+    dialogue, token_dialogues, birthdays, marriage_dialogue = {}, {}, {}, {}
     for entry in data["dialogues"]:
         trigger = entry["trigger"].strip()
         lines = [_normalize_dialogue(line) for line in dialogue_lines(entry)]
-        if trigger.startswith("AcceptBirthdayGift") and len(lines) > 1:
+        if trigger in (f"patio_{internal}", f"patio_{npc_id}"):
+            marriage_dialogue[f"patio_{npc_id}"] = "||".join(lines)
+        elif trigger.startswith("AcceptBirthdayGift") and len(lines) > 1:
             birthdays[trigger] = lines
-            dialogue[trigger] = lines[0]
+            if "{{" in trigger:
+                token_dialogues[trigger] = lines[0]
+            else:
+                dialogue[trigger] = lines[0]
+        elif "{{" in trigger:
+            token_dialogues[trigger] = "||".join(lines)
         else:
             dialogue[trigger] = "||".join(lines)
-    if npc["CanVisitIsland"] == "TRUE":
-        dialogue.setdefault("Resort", RESORT_GREETING)
+    explicit_dialogue_keys = set(dialogue.keys()) | set(token_dialogues.keys()) | {
+        key.replace("{{ModId}}", mod_id) for key in token_dialogues
+    }
+    if token_dialogues:
+        changes.append({
+            "LogName": format_log_name(npc_id, "Custom item gift dialogue", "dialogue:gift"),
+            "Action": "EditData",
+            "Target": f"Characters/Dialogue/{npc_id}",
+            "Entries": dict(token_dialogues),
+        })
     changes.extend(birthday_patches(npc_id, birthdays))
     if data.get("romanceable"):
         eng0, eng1 = _engagement_lines(data)
-        changes.append({"Action": "EditData", "Target": "Data/EngagementDialogue", "Entries": {
-            npc_id + "0": eng0,
-            npc_id + "1": eng1,
-        }})
+        changes.append({
+            "LogName": format_log_name(npc_id, "Engagement dialogue", "dialogue:engagement"),
+            "Action": "EditData",
+            "Target": "Data/EngagementDialogue",
+            "Entries": {
+                npc_id + "0": eng0,
+                npc_id + "1": eng1,
+            },
+        })
+
+    # Track 2: Movies & Concessions
+    movie_tastes = parse_movie_tastes(data.get("movies")) if data.get("movies") is not None else None
+    movie_patches: list[dict] = []
+    if movie_tastes is not None and not movie_tastes.is_empty:
+        try:
+            movie_patches = compile_movie_patches(movie_tastes, npc_id, mod_id=mod_id)
+        except MovieValidationError as exc:
+            raise ExportValidationError(exc.issues) from exc
+        changes.extend(movie_patches)
+
     # Strict Content Patcher 2.x dependency ordering (MF-13):
-    # 1. Base character + appearance + custom event asset Load patches
+    # 1. Base character + appearance + custom signature items + custom event asset Load patches
     # 2. World custom location patches (Data/Locations, Maps/..., AddWarps, Load Data/Events/<CustomLoc>)
     # 3. Story EditData patches (Data/Events/<Loc> including Data/Events/Temp & custom locs)
-    # 4. Life patches + remaining world companion/furniture/patio/interior patches
+    # 4. Routine/Festivals + Track 2 Quests/Mail/TriggerActions + Life + remaining world patches
     has_v2_ready = any(
         isinstance(ev, dict) and is_v2_event(ev) and ev.get("status") == "ready"
         for ev in (data.get("events") or [])
@@ -1084,16 +1544,21 @@ def build_mod_archive(
             target = patch["Target"]
             merged_story_entries.setdefault(target, {}).update(patch["Entries"])
     story_patches = [
-        {"Action": "EditData", "Target": target, "Entries": entries}
+        {
+            "LogName": format_log_name(npc_id, f"Heart events ({target.removeprefix('Data/Events/')})", "story:"),
+            "Action": "EditData",
+            "Target": target,
+            "Entries": entries,
+        }
         for target, entries in merged_story_entries.items()
     ]
     changes.extend(story_patches)
-    has_v2_routine = is_v2_routine(data.get("routine"))
     compiled_routine = None
-    if has_v2_routine:
+    routine_pack = parse_routine(data.get("routine")) if has_v2_routine else None
+    if has_v2_routine and routine_pack is not None:
         compiled_routine = compile_routine_pack(
             data,
-            parse_routine(data.get("routine")),
+            routine_pack,
             npc_id=npc_id,
             mod_id=mod_id,
             event_assets=parse_event_assets(event_assets) if event_assets is not None else None,
@@ -1103,8 +1568,30 @@ def build_mod_archive(
             npc.update(compiled_routine.npc_fields)
         if compiled_routine.dialogue_entries:
             for dk, dv in compiled_routine.dialogue_entries.items():
-                dialogue.setdefault(dk, dv)
+                if dk not in explicit_dialogue_keys:
+                    dialogue[dk] = dv
         changes.extend(compiled_routine.patches)
+    if npc.get("CanVisitIsland") == "TRUE":
+        dialogue.setdefault("Resort", RESORT_GREETING)
+
+    # Track 2: Quests -> Mail -> TriggerActions
+    mail_letters = parse_mail_letters(data.get("mail"))
+    story_quests = parse_story_quests(data.get("quests"))
+    mail_quest_patches: list[dict] = []
+    if mail_letters or story_quests:
+        try:
+            mail_quest_patches = compile_mail_and_quest_patches(
+                mail_letters,
+                story_quests,
+                npc_id,
+                custom_items=custom_items,
+                custom_recipes=custom_recipes,
+                events=data.get("events") or (),
+                character=data,
+            )
+        except MailQuestError as exc:
+            raise ExportValidationError([{"level": "error", "field": "mail", "message": str(exc)}]) from exc
+        changes.extend(mail_quest_patches)
 
     life_source = (
         {**data, "life": {**data["life"], "routines": []}}
@@ -1113,6 +1600,46 @@ def build_mod_archive(
     )
     life_content = compile_life(life_source, npc_id=npc_id)
     changes.extend(life_content["patches"])
+    marriage_target = f"Characters/Dialogue/MarriageDialogue{npc_id}"
+    if marriage_dialogue:
+        changes.append({
+            "LogName": format_log_name(npc_id, "Spouse patio dialogue", "dialogue:marriage"),
+            "Action": "EditData",
+            "Target": marriage_target,
+            "Entries": dict(marriage_dialogue),
+        })
+    marriage_edit_indices = [
+        idx for idx, patch in enumerate(changes)
+        if isinstance(patch, dict)
+        and patch.get("Action") == "EditData"
+        and patch.get("Target") == marriage_target
+    ]
+    if marriage_edit_indices:
+        marriage_load_indices = [
+            idx for idx, patch in enumerate(changes)
+            if isinstance(patch, dict)
+            and patch.get("Action") == "Load"
+            and patch.get("Target") == marriage_target
+        ]
+        if marriage_load_indices:
+            load_patch = changes.pop(marriage_load_indices[0])
+            for extra_idx in reversed(marriage_load_indices[1:]):
+                changes.pop(extra_idx)
+        else:
+            load_patch = {
+                "LogName": format_log_name(npc_id, "Marriage dialogue", "dialogue:marriage"),
+                "Action": "Load",
+                "Target": marriage_target,
+                "FromFile": "assets/marriage-dialogue.json",
+            }
+        first_edit_idx = next(
+            idx for idx, patch in enumerate(changes)
+            if isinstance(patch, dict)
+            and patch.get("Action") == "EditData"
+            and patch.get("Target") == marriage_target
+        )
+        changes.insert(first_edit_idx, load_patch)
+        life_content["files"].setdefault("assets/marriage-dialogue.json", {})
     if world_content:
         if "other_patches" in world_content:
             changes.extend(world_content["other_patches"])
@@ -1136,6 +1663,8 @@ def build_mod_archive(
         "project.json": {"format": "meetcute-project", "version": 1, "character": original_data},
         "validation.json": issues,
     }
+    if custom_item_files:
+        files.update(custom_item_files)
     if compiled_routine is not None:
         files.update(compiled_routine.files)
     if event_assets is not None:
@@ -1149,6 +1678,7 @@ def build_mod_archive(
         files.update(world_content["files"])
         files["project.json"]["world"] = world_content["world"]
     has_hd = register_portraits(manifest, changes, files, {"assets/portraits.png": portrait_path, **appearance_files})
+    files["content.json"]["Changes"] = _stamp_patch_log_names(changes, npc_id=npc_id, mod_id=mod_id)
     repeat_events = story_repeat_events(data, npc_id=npc_id, mod_id=mod_id, event_assets=event_assets)
     if world_content:
         repeat_events.extend(world_content["repeat_events"])
@@ -1234,6 +1764,59 @@ def build_mod_archive(
         f"Install it in Mods alongside Content Patcher before playing.\n{SCALE_UP_URL}\n\n"
         if has_hd else ""
     )
+    anim_count = len(compiled_routine.animation_descriptions) if compiled_routine is not None else 0
+    anim_sentence = (
+        f"Includes {anim_count} schedule/sleep animation description{'s' if anim_count != 1 else ''} in Data/animationDescriptions."
+        if anim_count
+        else "Sleep animations require separate setup."
+    )
+    attending_festivals = [
+        ACTIVE_FESTIVAL_BY_ID[fid].name if fid in ACTIVE_FESTIVAL_BY_ID else fid
+        for fid, entry in (routine_pack.festivals.items() if routine_pack is not None else ())
+        if entry.attends
+    ]
+    if attending_festivals:
+        festival_sentence = (
+            f"Active festival participation is enabled for {len(attending_festivals)} "
+            f"festival{'s' if len(attending_festivals) != 1 else ''}: {', '.join(attending_festivals)}."
+        )
+    else:
+        festival_sentence = "Festival participation is disabled."
+    social_sentence = (
+        f"Social circle exports {len(friends_and_family)} villager{'s' if len(friends_and_family) != 1 else ''} "
+        f"to Data/Characters (FriendsAndFamily)."
+        if friends_and_family
+        else "Relationship arcs use linked events and player friendship effects, not custom NPC family data."
+    )
+    track2_clauses: list[str] = []
+    if movie_patches and movie_tastes is not None:
+        track2_clauses.append(
+            f"Movies & concessions ({len(movie_tastes.reactions)} reaction rule{'s' if len(movie_tastes.reactions) != 1 else ''})"
+        )
+    enabled_mail_count = sum(1 for letter in mail_letters if letter.enabled)
+    enabled_quest_count = sum(1 for quest in story_quests if quest.enabled)
+    if enabled_mail_count or enabled_quest_count:
+        track2_clauses.append(
+            f"Mailbox & quests ({enabled_mail_count} letter{'s' if enabled_mail_count != 1 else ''}, "
+            f"{enabled_quest_count} quest{'s' if enabled_quest_count != 1 else ''})"
+        )
+    exported_recipe_count = sum(
+        1 for r in custom_recipes
+        if not any(i.placeholder and r.item_id in (i.id, i.slug) for i in custom_items)
+    )
+    if ready_custom_items or exported_recipe_count:
+        track2_clauses.append(
+            f"Custom signature items & recipes ({len(ready_custom_items)} item{'s' if len(ready_custom_items) != 1 else ''}, "
+            f"{exported_recipe_count} recipe{'s' if exported_recipe_count != 1 else ''})"
+        )
+    if friends_and_family:
+        track2_clauses.append(
+            f"Social circle ({len(friends_and_family)} FriendsAndFamily link{'s' if len(friends_and_family) != 1 else ''})"
+        )
+    track2_summary = (
+        "Included valley systems: " + "; ".join(track2_clauses) + ".\n"
+        if track2_clauses else ""
+    )
     readme = f"""{data['name']} — MEETC#TE NPC pack
 
 Target: Stardew Valley 1.6, SMAPI 4+, Content Patcher {CONTENT_PATCHER_FORMAT}+.
@@ -1256,8 +1839,7 @@ exported as playable event scripts; if present, STORY_TESTING.txt lists their
 triggers, event IDs, answer outcomes, repeat rules, and relationship arcs for
 in-game verification. Daily scenes require Event Repeater 6.5.8 or later. Ideas,
 outlines, relationship descriptions, biography, activity descriptions, and
-appearance palette remain authoring notes in project.json. Relationship arcs
-use linked events and player friendship effects, not custom NPC family data.
+appearance palette remain authoring notes in project.json. {social_sentence}
 The game gender is the selected Male, Female, or Undefined value. Legacy data
 without a gender field uses he/him for Male, she/her for Female, and Undefined
 otherwise. Original pronouns are preserved in project.json. Unlisted gifts follow
@@ -1268,8 +1850,8 @@ Romance uses the game's courtship and marriage systems, kiss frame {npc.get('Kis
 and generic spouse dialogue wherever authored lines do not apply. A supplied
 spouse-room section replaces the default room. Supporting cast and supplied maps
 are included when authored; WORLD_TESTING.txt records their identities and entrances.
-Sleep animations require separate setup. Festival participation is disabled.
-Island resort visits are {'enabled once the resort opens' if npc['CanVisitIsland'] == 'TRUE' else 'disabled'}.
+{anim_sentence} {festival_sentence}
+{track2_summary}Island resort visits are {'enabled once the resort opens' if npc['CanVisitIsland'] == 'TRUE' else 'disabled'}.
 Beach artwork is specific to the resort. project.json is an authoring
 backup. Desktop exports can reopen it after extracting the complete pack folder;
 they retain the creator plan, test records, and selected artwork and map references.

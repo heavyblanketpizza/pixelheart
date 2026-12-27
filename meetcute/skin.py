@@ -525,6 +525,7 @@ QTabBar::tab {{ font-family: {body}; font-size: {size}px; font-weight: 500; colo
 QTabBar::tab:selected {{ margin-top: 0px; color: {c['text']}; font-weight: 600; background: {c['paper']}; border-color: {c['cedar_button']}; border-top: 2px solid {c['gold']}; border-bottom-color: {c['paper']}; }}
 QTabBar::tab:hover:!selected {{ color: {c['text']}; }}
 QTabWidget#storyEventSteps > QTabBar::tab, QTabWidget#sceneInspector QTabBar::tab {{ font-size: {size - 1}px; padding: 2px 9px; min-height: 22px; }}
+QTabWidget#conversationTabs[compact="true"] > QTabBar::tab {{ font-size: {size - 1}px; padding: 2px 6px; margin-right: 2px; min-height: 22px; }}
 QScrollArea {{ border: none; }}
 """ + _table_cell_rules(c) + _semantic_rules(c) + _shared_chrome_rules(c, body, size) + _widget_rules(c, size)
 
@@ -662,6 +663,7 @@ QTabBar::tab:selected {{ {_border(pieces, 'tab')} margin-top: 0px; color: {c['te
 QTabBar::tab:hover:!selected {{ color: {c['text']}; }}
 QTabBar::tab:focus {{ color: {c['text']}; outline: 1px dotted {c['cedar_dark']}; outline-offset: -3px; }}
 QTabWidget#storyEventSteps > QTabBar::tab, QTabWidget#sceneInspector QTabBar::tab {{ font-size: {size - 1}px; padding: 2px 9px; min-height: 22px; }}
+QTabWidget#conversationTabs[compact="true"] > QTabBar::tab {{ font-size: {size - 1}px; padding: 2px 6px; margin-right: 2px; min-height: 22px; }}
 QScrollArea {{ border: none; }}
 QScrollBar:vertical {{ width: 10px; background: transparent; margin: 2px; }}
 QScrollBar:horizontal {{ height: 10px; background: transparent; margin: 2px; }}

@@ -1,14 +1,12 @@
-"""Their life beyond the first meeting: married-life lines, conditional lines and conditional routines, as daily-life rules.
+"""Their life beyond the first meeting: married-life lines and conditional story-reaction lines.
 
-All three tools write ``character["life"]`` records through the core's own validator. A rule that is valid
+Both tools write ``character["life"]`` dialogue records through the core's own validator. A rule that is valid
 goes into the mod at once; one that waits on a heart event the creator has not marked ready is kept as
-a draft, the same state the app's own editors start from.
+a draft, the same state the app's own editors start from. Conditional routines live in ``routine.py`` and
+write directly into v2 ``character["routine"]``.
 """
 from __future__ import annotations
 
-import uuid
-
-from meetcute_core.game_clock import clock_label, game_minutes, game_time
 from meetcute_core.life import (MOMENTS, SEASONS, WEEKDAYS, life_issues, life_structure_issues, new_conditions,
                                   new_life_record, normalize_life)
 
@@ -16,7 +14,6 @@ from ..providers import ToolSpec
 from ..summary import condition_captions
 from . import ToolError, ToolOutcome
 from .dialogue import check_text, provenance_source
-from .routine import STOPS_SCHEMA, build_stops, stops_detail
 
 
 MAX_LINES = 20
@@ -25,9 +22,6 @@ WEATHERS = ("sunny", "rainy", "snowy")
 RELATIONSHIPS = ("unmarried", "dating", "married")
 READY_FIRST = "Mark the required story event ready before including this rule."
 CAPTIONS = {"dialogues": "Story reactions", "spouse_dialogue": "Marriage dialogue"}
-DAY_END = 1560
-
-FARMHOUSE = {"location": "bed", "x": 0, "y": 0, "facing": "down", "activity": "Return to the spouse's home"}
 
 
 def _nullable_enum(choices, description):
@@ -69,7 +63,6 @@ def _when(relationship):
 
 
 WHEN = _when("married moves the line to their conversations at home.")
-ROUTINE_WHEN = _when("A married routine ends with the game's return to the farmhouse.")
 
 MARRIED_SPEC = ToolSpec(
     "write_married_life",
@@ -94,17 +87,6 @@ CONDITIONAL_SPEC = ToolSpec(
                                          "text": {"type": ["string", "null"], "description": "Spoken line; may be null when remove is true."},
                                          "when": WHEN,
                                          "remove": {"type": ["boolean", "null"], "description": "Set true to delete the matching conditional line."}})}}),
-)
-ROUTINE_SPEC = ToolSpec(
-    "plan_conditional_routine",
-    "Plan, rewrite or remove a routine that replaces their everyday one while a condition holds: rainy days, a season, a "
-    "weekday, a friendship level, dating or married, after a heart event, or a farmhouse size. Give the whole day's stops "
-    "in time order, with the same times and place ids as plan_routine. A married routine ends with the game's return to "
-    "the farmhouse automatically. A routine with the same conditions is rewritten; later routines win over earlier ones. "
-    "Set remove to true (with empty stops) to delete the matching conditional routine. "
-    "The creator places each stop on the map afterwards.",
-    _object({"when": ROUTINE_WHEN, "stops": STOPS_SCHEMA,
-             "remove": {"type": ["boolean", "null"], "description": "Set true (with stops: []) to delete the routine matching 'when'."}}),
 )
 
 
@@ -190,14 +172,6 @@ def _name(caption, conditions, events, *, home=False):
     """"Caption · conditions in words"; at home, being married is understood and left out."""
     parts = [part for part in condition_captions(conditions, events) if not (home and part == "married")]
     return (caption + (" · " + ", ".join(parts) if parts else ""))[:100]
-
-
-def _return_home(stops):
-    """The app's "+ Return to farmhouse" stop: an hour after the last stop, 10:00 PM at the earliest, or None once the day is over."""
-    last = game_minutes(stops[-1]["time"])
-    if last is None or last >= DAY_END:
-        return None
-    return {"id": str(uuid.uuid4()), "time": game_time(max(1320, min(DAY_END, last + 60))), **FARMHOUSE}
 
 
 def _write(character, life, kind, planned, keyer):
@@ -384,54 +358,4 @@ def write_conditional_lines(document, input, context):
     return _outcome(document, "dialogues", len(planned), rewritten, drafts, removed=removed)
 
 
-def plan_conditional_routine(document, input, context):
-    character = document["character"]
-    life, events = _life(character), _events(character)
-    conditions = _conditions(input.get("when"), events, home=False)
-    if conditions == new_conditions():
-        raise ToolError("Give at least one condition; the everyday routine belongs in plan_routine.")
-    key = _key(conditions)
-    if input.get("remove") is True:
-        _remove_keys(character, life, "routines", [key], lambda row: _key(row["conditions"]))
-        name = _name("Routine", conditions, events)
-        detail = f"Removed {name}"
-        receipt = {
-            "section": "schedule",
-            "title": "Updated Conditional routines",
-            "detail": detail,
-            "life_kind": "routines",
-        }
-        return ToolOutcome(document, receipt, f"Done. {detail}.")
-    current = next((row for row in life["routines"] if _key(row["conditions"]) == key), None)
-
-    placed = [*(_rows(current["stops"]) if current is not None else []), *_rows(character.get("schedule")),
-              *(stop for row in life["routines"] if row is not current for stop in _rows(row["stops"]))]
-    stops = build_stops(document, input.get("stops"), placed)
-    home = _return_home(stops) if conditions["relationship"] == "married" else None
-    if home is not None:
-        stops.append(home)
-    name = _name("Routine", conditions, events)
-    rewritten, pending = _write(character, life, "routines", [(key, {"name": name, "stops": stops, "conditions": conditions})],
-                                lambda row: _key(row["conditions"]))
-    drafts = _settle(character, "routines", pending)
-    detail = stops_detail(len(stops))
-    message = (f"Done. {detail}. '{name}' replaces their everyday routine on the days it matches; stops stand on a default "
-               "tile until the creator places them in Daily routine → Conditional routines.")
-    if rewritten:
-        message += " It took the place of the routine that had the same conditions."
-    if home is not None:
-        message += f" It ends with the game's return to the farmhouse at {clock_label(game_minutes(home['time']))}."
-    elif conditions["relationship"] == "married":
-        message += (" It does not finish at home: the last stop is already at 2:00 AM, so move it earlier "
-                    "if they should sleep at the farmhouse.")
-    more_detail, more_message = _draft_notes(character, "routines", drafts, subject="It is a draft")
-    receipt = {
-        "section": "schedule",
-        "title": "Updated Conditional routines",
-        "detail": detail + more_detail,
-        "life_kind": "routines",
-    }
-    return ToolOutcome(document, receipt, message + more_message)
-
-
-TOOLS = ((MARRIED_SPEC, write_married_life), (CONDITIONAL_SPEC, write_conditional_lines), (ROUTINE_SPEC, plan_conditional_routine))
+TOOLS = ((MARRIED_SPEC, write_married_life), (CONDITIONAL_SPEC, write_conditional_lines))

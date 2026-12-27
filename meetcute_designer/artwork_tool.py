@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from meetcute_core.custom_items import parse_custom_items
 from meetcute_core.event_assets import EventAssetError, parse_event_assets
 from meetcute_core.projects import APPEARANCE_VARIANTS
 
-from .artwork import ARTWORK_KINDS, EVENT_ARTWORK_KINDS, HOME_SIZES
+from .artwork import ARTWORK_KINDS, EVENT_ARTWORK_KINDS, HOME_SIZES, ITEM_ARTWORK_KINDS
 from .providers import ToolSpec
 from .tools import ToolError
 
@@ -22,9 +23,9 @@ ARTWORK_TOOL = ToolSpec(
             "kind": {
                 "type": "string",
                 "enum": list(ARTWORK_KINDS),
-                "description": "Portrait or sprite sheet, residence wallpaper and flooring together, "
-                               "decorative furniture, or a Heart Event asset (event_outfit_sprite, "
-                               "event_outfit_portrait, event_prop, event_temp_actor).",
+                "description": "Portrait or sprite sheet, residence finishes, furniture, Heart Event asset "
+                               "(event_outfit_sprite, event_outfit_portrait, event_prop, event_temp_actor), "
+                               "or custom_item (16x16 inventory icon).",
             },
             "prompt": {
                 "type": "string",
@@ -38,8 +39,7 @@ ARTWORK_TOOL = ToolSpec(
             },
             "asset_id": {
                 "type": ["string", "null"],
-                "description": "Required existing EventAsset ID for event_outfit_sprite, event_outfit_portrait, "
-                               "event_prop, or event_temp_actor; null otherwise.",
+                "description": "Required existing asset ID/slug for event_* or custom_item; null otherwise.",
             },
         },
         "required": ["kind", "prompt", "variant", "asset_id"],
@@ -52,6 +52,7 @@ _EVENT_TITLES = {
     "event_outfit_portrait": "Event outfit portrait",
     "event_prop": "Event prop",
     "event_temp_actor": "Event cameo/creature sprite",
+    "custom_item": "Signature item icon",
 }
 
 
@@ -75,7 +76,7 @@ class ArtworkRequest:
         variant = args.get("variant", "default")
         raw_asset_id = args.get("asset_id")
         if kind not in ARTWORK_KINDS:
-            raise ToolError("Choose portraits, sprites, residence finishes, furniture, or a supported Heart Event asset kind.")
+            raise ToolError("Choose portraits, sprites, residence finishes, furniture, custom_item, or a supported Heart Event asset kind.")
         if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 4000:
             raise ToolError("Describe the artwork in 1 to 4,000 characters.")
         if not isinstance(variant, str) or variant not in ("default", *APPEARANCE_VARIANTS):
@@ -88,9 +89,15 @@ class ArtworkRequest:
             if not isinstance(raw_asset_id, str) or not raw_asset_id.strip():
                 raise ToolError(f"{kind} requires asset_id of an existing Heart Event asset.")
             asset_id: str | None = raw_asset_id.strip()
+        elif kind in ITEM_ARTWORK_KINDS:
+            if variant != "default":
+                raise ToolError("Use the default variant for custom_item icon artwork.")
+            if not isinstance(raw_asset_id, str) or not raw_asset_id.strip():
+                raise ToolError("custom_item requires asset_id (ID or slug) of an existing signature item.")
+            asset_id = raw_asset_id.strip()
         else:
             if raw_asset_id is not None and str(raw_asset_id).strip():
-                raise ToolError(f"Pass asset_id=null for {kind}; asset_id is only for Heart Event assets.")
+                raise ToolError(f"Pass asset_id=null for {kind}; asset_id is only for Heart Event assets and custom items.")
             asset_id = None
         return cls(kind, prompt.strip(), None if variant == "default" else variant, asset_id)
 
@@ -148,6 +155,37 @@ def resolve_event_artwork_target(document: dict, request: ArtworkRequest) -> tup
     if actor is None:
         raise ToolError(f"No temp actor found with asset_id '{request.asset_id}'. Create it first with manage_event_asset.")
     return actor.name or actor.id, (actor.frame_width, actor.frame_height)
+
+
+def resolve_custom_item_artwork_target(document: dict, request: ArtworkRequest) -> tuple[str, tuple[int, int] | None]:
+    """Pre-billing validation for ``custom_item`` 16×16 icon artwork targets.
+
+    Returns ``(item_name, (16, 16))`` or raises ``ToolError`` BEFORE any billable
+    image provider call is issued.
+    """
+    if request.kind not in ITEM_ARTWORK_KINDS:
+        return "", None
+    if not request.asset_id:
+        raise ToolError("custom_item requires asset_id (ID or slug) of an existing signature item.")
+    character = document.get("character") if isinstance(document, dict) else {}
+    raw_items = character.get("custom_items") if isinstance(character, dict) else None
+    items = parse_custom_items(raw_items)
+    target = request.asset_id.strip()
+    matched = next((item for item in items if item.id == target or item.slug == target), None)
+    if matched is None:
+        raise ToolError(
+            f"No custom item found with asset_id '{target}'. Create it first with manage_custom_items."
+        )
+    return matched.display_name or matched.slug, (16, 16)
+
+
+def resolve_artwork_target(document: dict, request: ArtworkRequest) -> tuple[str, tuple[int, int] | None]:
+    """Unified pre-billing target validator for event assets and custom signature items."""
+    if request.kind in EVENT_ARTWORK_KINDS:
+        return resolve_event_artwork_target(document, request)
+    if request.kind in ITEM_ARTWORK_KINDS:
+        return resolve_custom_item_artwork_target(document, request)
+    return "", None
 
 
 @dataclass(frozen=True)

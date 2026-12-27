@@ -10,7 +10,7 @@ from typing import Protocol
 from meetcute_core.pixel_sheets import SheetError
 
 from .artwork import artwork_request, prepare_artwork
-from .artwork_tool import ARTWORK_TOOL, ArtworkRequest, GeneratedArtwork, artwork_enabled, resolve_event_artwork_target
+from .artwork_tool import ARTWORK_TOOL, ArtworkRequest, GeneratedArtwork, artwork_enabled, resolve_artwork_target
 from .context import WORKSPACE_HEADING, WorkspaceContext
 from .prompts import ARTWORK_SYSTEM_PROMPT, CONTEXT_HEADING, SYSTEM_PROMPT, context_block
 from .providers import (
@@ -300,8 +300,8 @@ class DesignerSession:
             raise ToolError("Choose an image model in Set up AI designer to generate artwork.")
         doc = snapshot if snapshot is not None else self.port.snapshot()
         character = doc["character"]
-        # Pre-billing validation for Heart Event asset targets: fails BEFORE any paid image call.
-        _, frame_size = resolve_event_artwork_target(doc, request)
+        # Pre-billing validation for Heart Event and custom item targets: fails BEFORE any paid image call.
+        _, frame_size = resolve_artwork_target(doc, request)
         romanceable = request.needs_romance_frames(character)
         description = request.prompt
         if request.variant:
@@ -326,7 +326,7 @@ class DesignerSession:
                 request = ArtworkRequest.from_input(call.input)
                 # Pre-billing check BEFORE locking the per-turn attempt slot.
                 doc = self.port.snapshot()
-                resolve_event_artwork_target(doc, request)
+                resolve_artwork_target(doc, request)
                 # A provider may retry a failed function automatically. Never bill twice for a preview.
                 key = request.attempt_key
                 if key in attempted_images:

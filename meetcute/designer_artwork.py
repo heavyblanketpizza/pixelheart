@@ -13,6 +13,14 @@ from PySide6.QtCore import QRect, QSignalBlocker, Qt, QUrl, Signal
 from PySide6.QtGui import QImage, QPainter, QPixmap, QTextDocument
 from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
+from meetcute_core.custom_items import (
+    CustomItemError,
+    MAX_CUSTOM_ITEM_BYTES,
+    custom_item_asset_relpath,
+    parse_custom_items,
+    resolve_custom_item_path,
+    serialize_custom_items,
+)
 from meetcute_core.event_assets import (
     EventAssetError,
     parse_event_assets,
@@ -22,9 +30,9 @@ from meetcute_core.event_assets import (
 )
 from meetcute_core.pixel_sheets import SheetError, new_sheet_size, open_png
 from meetcute_core.projects import import_generated_artwork
-from meetcute_designer.artwork import EVENT_ARTWORK_KINDS, HOME_SIZES
+from meetcute_designer.artwork import EVENT_ARTWORK_KINDS, HOME_SIZES, ITEM_ARTWORK_KINDS
 from meetcute_designer.artwork_tool import ArtworkRequest, GeneratedArtwork
-from meetcute_designer.context import build_asset_anchor
+from meetcute_designer.context import build_asset_anchor, build_studio_anchor
 from meetcute_designer.image_models import image_efforts, image_models
 from meetcute_designer.thinking import AUTO, level_label
 
@@ -265,6 +273,88 @@ def build_event_artwork_prompt(
     return f"{lead} Use crisp square pixels, a warm cozy Stardew palette, and a clear transparent background."
 
 
+def resolve_custom_item_name(document: dict | None, request: ArtworkRequest) -> str:
+    """Return the human display name of the target CustomItem, falling back safely."""
+    if request.kind not in ITEM_ARTWORK_KINDS or not request.asset_id:
+        return ""
+    if not isinstance(document, dict):
+        return request.asset_id
+    character = document.get("character") if isinstance(document.get("character"), dict) else {}
+    items = parse_custom_items(character.get("custom_items"))
+    target = request.asset_id.strip()
+    matched = next((it for it in items if it.id == target or it.slug == target), None)
+    if matched is not None and (matched.display_name.strip() or matched.slug):
+        return matched.display_name.strip() or matched.slug
+    return request.asset_id
+
+
+def resolve_artwork_asset_name(document: dict | None, request: ArtworkRequest) -> str:
+    """Return the display name for either a Heart Event asset or custom signature item."""
+    if request.kind in ITEM_ARTWORK_KINDS:
+        return resolve_custom_item_name(document, request)
+    if request.kind in EVENT_ARTWORK_KINDS:
+        return resolve_event_asset_name(document, request)
+    return ""
+
+
+def build_custom_item_artwork_prompt(
+    document: dict | None,
+    item_id: str,
+    description: str = "",
+) -> str:
+    """Build an editable, self-contained AI prompt for a 16×16 signature item icon."""
+    clean_id = str(item_id or "").strip()
+    if not clean_id:
+        raise ValueError("item_id must be nonempty text.")
+    character = document.get("character", {}) if isinstance(document, dict) else {}
+    char_name = str(character.get("name") or "").strip()
+    if not char_name or char_name == "New character":
+        char_name = "my NPC"
+
+    item_name = clean_id
+    target_ref = clean_id
+    item_brief = str(description or "").strip()
+    item_desc = ""
+    if isinstance(document, dict):
+        items = parse_custom_items(character.get("custom_items"))
+        matched = next((it for it in items if it.id == clean_id or it.slug == clean_id), None)
+        if matched is not None:
+            item_name = matched.display_name.strip() or matched.slug or item_name
+            target_ref = matched.slug or matched.id
+            if not item_brief:
+                item_brief = matched.placeholder_description.strip()
+            item_desc = matched.description.strip()
+
+    lead = (
+        f'Generate a custom_item (16×16 Stardew Valley inventory icon) for {char_name}\'s '
+        f'signature item "{item_name}" (asset_id: {target_ref}).'
+    )
+    details = [bit for bit in (item_brief, item_desc) if bit]
+    if details:
+        joined = " ".join(dict.fromkeys(details))
+        return (
+            f"{lead} Visual brief: {joined} "
+            "Keep a crisp centered 16×16 silhouette in cozy Stardew pixel art style with a clear transparent background."
+        )
+    return (
+        f"{lead} Use crisp square pixels, a warm cozy Stardew Valley palette, "
+        "a readable centered 16×16 silhouette, and a clear transparent background."
+    )
+
+
+def _custom_item_preview(sheet: QImage, *, enlarged: bool = False) -> QImage:
+    """Render a crisp nearest-neighbor integer-scaled checkerboard preview for a 16×16 item icon."""
+    sw, sh = max(1, sheet.width()), max(1, sheet.height())
+    scale = 12 if enlarged else 8
+    w, h = sw * scale, sh * scale
+    pad = 16 if enlarged else 12
+    sample = QImage(w + pad * 2, h + pad * 2, QImage.Format.Format_RGB32)
+    with QPainter(sample) as painter:
+        _checkerboard(painter, sample.rect())
+        painter.drawImage(QRect(pad, pad, w, h), sheet)
+    return sample
+
+
 def _home_preview(sheet: QImage, kind: str, *, enlarged=False) -> QImage:
     """Show the actual repeated tiles or the transparent object at integer zoom."""
     width = 320 if enlarged else 192
@@ -327,9 +417,11 @@ def _event_preview(sheet: QImage, kind: str, *, enlarged: bool = False) -> QImag
 
 
 def _thumbnail(sheet: QImage, kind: str) -> QImage:
-    """Show character frames, event asset frames, or a Home sample at an integer scale."""
+    """Show character frames, event asset frames, custom items, or a Home sample at an integer scale."""
     if kind in HOME_SIZES:
         return _home_preview(sheet, kind)
+    if kind in ITEM_ARTWORK_KINDS:
+        return _custom_item_preview(sheet, enlarged=False)
     if kind in EVENT_ARTWORK_KINDS:
         return _event_preview(sheet, kind, enlarged=False)
     if kind == "portrait":
@@ -354,6 +446,8 @@ def _apply_text(kind: str, *, asset_name: str = "") -> str:
         return "Use finishes in Home"
     if kind == "furniture":
         return "Add furniture to Home"
+    if kind in ITEM_ARTWORK_KINDS:
+        return f'Apply to "{asset_name}"' if asset_name else "Apply to signature item"
     if kind in EVENT_ARTWORK_KINDS:
         return f'Apply to "{asset_name}"' if asset_name else "Apply to event asset"
     return "Apply to character…"
@@ -362,7 +456,8 @@ def _apply_text(kind: str, *, asset_name: str = "") -> str:
 def insert_preview(transcript, key: str, preview: GeneratedArtwork, *, asset_name: str = "") -> None:
     sheet = QImage.fromData(preview.png, "PNG")
     kind = preview.request.kind
-    display_title = f"{preview.request.title} · {asset_name}" if (kind in EVENT_ARTWORK_KINDS and asset_name) else preview.request.title
+    has_named_asset = kind in EVENT_ARTWORK_KINDS or kind in ITEM_ARTWORK_KINDS
+    display_title = f"{preview.request.title} · {asset_name}" if (has_named_asset and asset_name) else preview.request.title
     title = html.escape(display_title)
     resource = QUrl(f"preview:{key}")
     transcript.document().addResource(QTextDocument.ResourceType.ImageResource, resource,
@@ -373,7 +468,11 @@ def insert_preview(transcript, key: str, preview: GeneratedArtwork, *, asset_nam
         return (f'<a href="artwork:{action}:{key}" style="color:{color}; '
                 f'font-weight:600; text-decoration:underline;">{html.escape(text)}</a>')
 
-    review_label = "Review pixel art" if (kind in HOME_SIZES or kind == "event_prop") else "Review all frames"
+    review_label = (
+        "Review pixel art"
+        if (kind in HOME_SIZES or kind == "event_prop" or kind in ITEM_ARTWORK_KINDS)
+        else "Review all frames"
+    )
     review = link("review", review_label)
     transcript.append(
         f'<table width="100%" cellspacing="0" cellpadding="8" bgcolor="{COLORS["gold_soft"]}">'
@@ -389,20 +488,27 @@ def insert_preview(transcript, key: str, preview: GeneratedArtwork, *, asset_nam
 def review_preview(parent, preview: GeneratedArtwork, *, apply=False, asset_name: str = "") -> bool:
     """Inspect generated pixels with no project writes, even when reviewing an import."""
     kind = preview.request.kind
-    if kind not in HOME_SIZES and kind not in EVENT_ARTWORK_KINDS:
+    if kind not in HOME_SIZES and kind not in EVENT_ARTWORK_KINDS and kind not in ITEM_ARTWORK_KINDS:
         with tempfile.TemporaryDirectory(prefix="meetcute-preview-") as directory:
             path = Path(directory) / "preview.png"
             path.write_bytes(preview.png)
             return confirm_changes(parent.window.artwork, preview.request.variant, {kind: path},
                                    "Use generated sheet" if apply else "Done")
 
-    heading_text = f"{preview.request.title} — {asset_name}" if (kind in EVENT_ARTWORK_KINDS and asset_name) else preview.request.title
+    has_named_asset = kind in EVENT_ARTWORK_KINDS or kind in ITEM_ARTWORK_KINDS
+    heading_text = f"{preview.request.title} — {asset_name}" if (has_named_asset and asset_name) else preview.request.title
     dialog = QDialog(parent)
     dialog.setWindowTitle(heading_text)
     dialog.resize(520, 460)
     layout = QVBoxLayout(dialog)
     layout.addWidget(label(heading_text, "sectionTitle"))
-    if kind in EVENT_ARTWORK_KINDS:
+    if kind in ITEM_ARTWORK_KINDS:
+        note = (
+            "16×16 Stardew Valley inventory icon with a transparent background. "
+            "Applying saves the PNG into custom_items/ and marks the signature item ready."
+        )
+        pixels = _custom_item_preview(QImage.fromData(preview.png, "PNG"), enlarged=True)
+    elif kind in EVENT_ARTWORK_KINDS:
         note = _EVENT_REVIEW_CAPTIONS[kind]
         pixels = _event_preview(QImage.fromData(preview.png, "PNG"), kind, enlarged=True)
     else:
@@ -572,9 +678,99 @@ def apply_event_asset_artwork(window, preview: GeneratedArtwork) -> dict | None:
     return receipt
 
 
+def _write_custom_item_png(project_root: Path, slug: str, payload: bytes) -> str:
+    """Atomically write validated 16×16 custom item PNG inside project_root without clobbering Undo history."""
+    safe_slug = _safe_asset_slug(slug, "item")
+    try:
+        base_rel = custom_item_asset_relpath(safe_slug)
+        destination = resolve_custom_item_path(project_root, base_rel)
+    except CustomItemError as exc:
+        raise SheetError(str(exc)) from exc
+    if destination is None:
+        raise SheetError("Could not resolve project folder for signature item sprite.")
+    if destination.is_symlink():
+        raise SheetError("Refusing to write a signature item sprite through a symlink.")
+    rel_to_use = base_rel
+    if destination.exists():
+        if destination.read_bytes() == payload:
+            return base_rel
+        digest = hashlib.sha256(payload).hexdigest()[:8]
+        hashed_slug = f"{safe_slug[:39]}_{digest}"
+        try:
+            rel_to_use = custom_item_asset_relpath(hashed_slug)
+            destination = resolve_custom_item_path(project_root, rel_to_use)
+        except CustomItemError as exc:
+            raise SheetError(str(exc)) from exc
+        if destination is None or destination.is_symlink():
+            raise SheetError("Refusing to write a signature item sprite through a symlink.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=".meetcute-item-", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return rel_to_use
+
+
+def apply_custom_item_artwork(window, preview: GeneratedArtwork) -> dict | None:
+    """Approve generated 16×16 pixel art for a signature item as 1 atomic Undo step."""
+    request = preview.request
+    if request.kind not in ITEM_ARTWORK_KINDS or not request.asset_id:
+        raise SheetError("This preview is not a signature item icon.")
+    if not window.ensure_saved():
+        return None
+    document = window.project_snapshot()
+    character = document["character"]
+    if character["id"] != preview.character_id:
+        raise SheetError("This preview belongs to another character.")
+    if len(preview.png) > MAX_CUSTOM_ITEM_BYTES:
+        raise SheetError("Signature item icon exceeds the 256 KB size limit.")
+    with open_png(preview.png) as sheet:
+        width, height = sheet.size
+        n_frames = getattr(sheet, "n_frames", 1)
+    if (width, height) != (16, 16) or n_frames != 1:
+        raise SheetError("Signature item icon must be a single 16×16 transparent PNG. Regenerate this preview.")
+
+    items = list(parse_custom_items(character.get("custom_items")))
+    target = request.asset_id.strip()
+    matched_idx = next(
+        (idx for idx, it in enumerate(items) if it.id == target or it.slug == target),
+        -1,
+    )
+    if matched_idx < 0:
+        raise SheetError(f"Signature item '{target}' no longer exists in this project.")
+    item = items[matched_idx]
+    project_root = Path(window.project_file).parent
+    rel_path = _write_custom_item_png(project_root, item.slug, preview.png)
+    items[matched_idx] = replace(item, sprite_ref=rel_path, placeholder=False)
+    character["custom_items"] = serialize_custom_items(items)
+    item_name = item.display_name.strip() or item.slug
+    receipt = {
+        "section": "gifts",
+        "title": f"Applied {request.title.lower()}",
+        "detail": f"{item_name} · 16×16 AI-generated",
+        "item_id": item.id,
+        "item_slug": item.slug,
+        "item_name": item_name,
+        "placeholder": False,
+        "can_generate_art": True,
+        "anchor": build_studio_anchor("item", item.slug),
+    }
+    window.apply_designer_change(document, receipt)
+    return receipt
+
+
 def apply_preview(window, preview: GeneratedArtwork) -> dict | None:
     """Merge with today's edits, preserving uploads, paintings, and other appearances."""
     request = preview.request
+    if request.kind in ITEM_ARTWORK_KINDS:
+        return apply_custom_item_artwork(window, preview)
     if request.kind in EVENT_ARTWORK_KINDS:
         return apply_event_asset_artwork(window, preview)
     if not window.ensure_saved():

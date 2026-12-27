@@ -1,7 +1,9 @@
 """The designer's tools: document in, new document plus a receipt out."""
 import unittest
 
+from meetcute_core.progress import STEP_KEYS
 from meetcute_core.projects import new_project
+from meetcute_core.story import exported_mod_id
 from meetcute_designer.summary import summarize
 from meetcute_designer.tools import ToolContext, ToolError, run_tool, tool_specs
 from meetcute_designer.tools.dialogue import occasion_key, provenance_source
@@ -47,7 +49,7 @@ class RegistryTests(unittest.TestCase):
         document["character"]["day"] = 14  # Haley's birthday
         outcome = run_tool("check_character", document, {"birthday_season": None})
         self.assertIsNone(outcome.receipt)
-        self.assertIn("Project checklist · 0 of 8 steps complete", outcome.message)
+        self.assertIn(f"Project checklist · 0 of {len(STEP_KEYS)} steps complete", outcome.message)
         self.assertIn("Next step:", outcome.message)
         self.assertIn("Export blockers", outcome.message)
         self.assertIn("Haley", outcome.message)
@@ -167,6 +169,75 @@ class DialogueToolTests(unittest.TestCase):
         outcome = run_tool("write_dialogue", new_project(), {"lines": [{"when": {**NULL_WHEN, "occasion": "gift", "item": "309"}, "text": "An acorn!$h"}], "mode": "replace"})
         self.assertEqual(outcome.document["character"]["dialogues"][-1]["trigger"], "AcceptGift_(O)309")
 
+    def test_gift_occasion_supports_authored_custom_signature_items(self):
+        doc = new_project()
+        doc["character"]["name"] = "Maren"
+        doc["character"]["internal_name"] = "Maren"
+        doc["character"]["custom_items"] = [{
+            "id": "ci-berry-tart",
+            "slug": "berry_tart",
+            "display_name": "Wild Berry Tart",
+            "description": "Baked with forest berries.",
+            "category": -7,
+            "item_type": "Cooking",
+            "price": 150,
+            "edibility": 40,
+            "placeholder": True,
+        }]
+        mod_id = exported_mod_id(doc["character"])
+        for variant_ref in (
+            "berry_tart",
+            "ci-berry-tart",
+            "custom:berry_tart",
+            "{{ModId}}_berry_tart",
+            "(O){{ModId}}_berry_tart",
+            f"{mod_id}_berry_tart",
+            f"(O){mod_id}_berry_tart",
+        ):
+            with self.subTest(ref=variant_ref):
+                out = run_tool("write_dialogue", doc, {
+                    "lines": [{"when": {**NULL_WHEN, "occasion": "gift", "item": variant_ref}, "text": ["Fresh from the oven!$h", "Still crisp!$l"]}],
+                    "mode": "replace",
+                })
+                row = out.document["character"]["dialogues"][-1]
+                self.assertEqual(row["trigger"], "AcceptGift_(O){{ModId}}_berry_tart")
+                self.assertEqual(row["text"], "Fresh from the oven!$h")
+                self.assertEqual(row["alternatives"], ["Still crisp!$l"])
+                self.assertEqual(out.receipt["title"], "Updated Gift reactions")
+
+        # Mode fill preserves existing custom gift reaction while writing new vanilla line in same batch
+        seeded = run_tool("write_dialogue", doc, {
+            "lines": [{"when": {**NULL_WHEN, "occasion": "gift", "item": "berry_tart"}, "text": "First reply!$h"}],
+            "mode": "replace",
+        }).document
+        filled = run_tool("write_dialogue", seeded, {
+            "lines": [
+                {"when": {**NULL_WHEN, "occasion": "gift", "item": "custom:berry_tart"}, "text": "Should be kept."},
+                {"when": {**NULL_WHEN, "occasion": "weekday", "day": "Mon"}, "text": "Monday morning."},
+            ],
+            "mode": "fill",
+        })
+        by_trig = {r["trigger"]: r["text"] for r in filled.document["character"]["dialogues"]}
+        self.assertEqual(by_trig["AcceptGift_(O){{ModId}}_berry_tart"], "First reply!$h")
+        self.assertEqual(by_trig["Mon"], "Monday morning.")
+        self.assertEqual(filled.receipt["detail"], "1 lines written · 1 kept")
+
+        # Mode remove deletes canonical (and legacy concrete) custom item gift triggers
+        removed = run_tool("write_dialogue", filled.document, {
+            "lines": [{"when": {**NULL_WHEN, "occasion": "gift", "item": "berry_tart"}, "text": None}],
+            "mode": "remove",
+        })
+        self.assertNotIn("AcceptGift_(O){{ModId}}_berry_tart", {r["trigger"] for r in removed.document["character"]["dialogues"]})
+
+        # Unauthored custom item ref is rejected with clear actionable message
+        for bad_ref in ("custom:ghost_pie", "{{ModId}}_ghost_pie", "(O){{ModId}}_ghost_pie"):
+            with self.assertRaises(ToolError) as caught:
+                run_tool("write_dialogue", doc, {
+                    "lines": [{"when": {**NULL_WHEN, "occasion": "gift", "item": bad_ref}, "text": "Hmm."}],
+                    "mode": "replace",
+                })
+            self.assertIn("manage_custom_items", str(caught.exception))
+
     def test_model_label_is_made_portable(self):
         self.assertEqual(provenance_source("Qwen/qwen2.5:7b")["source_name"], "AI designer · Qwen-qwen2.5-7b")
 
@@ -276,6 +347,7 @@ class RoutineToolTests(unittest.TestCase):
         self.assertEqual([(s["time"], s["location"], s["x"], s["y"], s["facing"], s["activity"]) for s in stops],
                          [("900", "Town", 32, 62, "down", "errands"), ("1700", "Saloon", 10, 20, "left", "")])
         self.assertEqual(outcome.receipt["detail"], "2 stops · place them on the map")
+        self.assertEqual(outcome.receipt["anchor"], "routine:rule:spring")
 
     def test_bad_time_order_and_place_are_rejected(self):
         for stops, fragment in (([{"time": "905", "location": "Town", "activity": None}], "ten-minute steps"),

@@ -36,17 +36,21 @@ class WorkspaceTests(QtTestCase):
         window = self.window
         for kind in ('dialogues', 'routines', 'spouse_dialogue'):
             window.life.editors[kind].add()
-        for field, section, tabs, index in (
-            ('life.routines.0.name', 'schedule', window.schedule_tabs, 1),
-            ('life.spouse_dialogue.0.text', 'dialogue', window.dialogue_tabs, 2),
-            ('life.dialogues.0.text', 'dialogue', window.dialogue_tabs, 1),
-            ('dialogues.0.text', 'dialogue', window.dialogue_tabs, 0),
-            ('schedule.0.time', 'schedule', window.schedule_tabs, 0),
+        for field, section, index in (
+            ('life.routines.0.name', 'schedule', None),
+            ('life.spouse_dialogue.0.text', 'dialogue', 2),
+            ('life.dialogues.0.text', 'dialogue', 1),
+            ('dialogues.0.text', 'dialogue', 0),
+            ('schedule.0.time', 'schedule', None),
         ):
             with self.subTest(field=field):
                 self.open_issue(field)
                 self.assertEqual(window.navigation.currentRow(), SECTION_INDEX[section])
-                self.assertEqual(tabs.currentIndex(), index)
+                if section == 'schedule':
+                    self.assertIs(window.stack.currentWidget(), window.routine)
+                    self.assertEqual(window.routine.mode(), 'daily')
+                else:
+                    self.assertEqual(window.dialogue_tabs.currentIndex(), index)
 
     def test_switching_projects_resets_context_without_changing_new_project(self):
         window = self.window
@@ -62,7 +66,8 @@ class WorkspaceTests(QtTestCase):
         window.load_document(second)
         self.assertEqual(window.navigation.currentRow(), SECTION_INDEX['overview'])
         self.assertEqual(window.dialogue_tabs.currentIndex(), 0)
-        self.assertEqual(window.schedule_tabs.currentIndex(), 0)
+        self.assertIs(window.section_pages['schedule'], window.routine)
+        self.assertEqual(window.routine.mode(), 'daily')
         self.assertIn('SECOND NPC', window.breadcrumb.text())
         self.assertEqual(window.playtest.test_notes.toPlainText(), '')
         self.assertNotIn('creator', window.document)
@@ -79,7 +84,8 @@ class WorkspaceTests(QtTestCase):
         window.collect()
         self.assertEqual(window.document['character']['id'], identity)
         self.assertEqual(window.document['character']['name'], 'One NPC')
-        self.assertEqual(window.document['character']['dialogues'][0]['text'], 'My introduction.')
+        self.assertEqual(window.dialogue.fields['text'].toPlainText(), 'My introduction.')
+        self.assertEqual(window.document['character']['dialogues'][0]['text'], 'My introduction.$h')
         self.assertEqual(window.document['world']['characters'], [])
         self.assertFalse(hasattr(window, 'creator'))
 

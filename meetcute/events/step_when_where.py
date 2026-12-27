@@ -264,6 +264,7 @@ class WhenWhereStep(QWidget):
 
         # Kept for studio_page title sync without repeating the top-bar title in Card 1
         self.event_title_label = label("New event", "statusHeading")
+        self.event_title_label.setParent(self)
         self.event_title_label.setVisible(False)
 
         # Compact header row: title + heart chip + category badge inline (keeps Trigger check above fold!)

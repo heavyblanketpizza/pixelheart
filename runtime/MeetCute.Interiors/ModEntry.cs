@@ -31,9 +31,19 @@ public sealed class ModEntry : Mod
         helper.Events.Content.AssetsInvalidated += OnAssetsInvalidated;
         helper.Events.GameLoop.SaveLoaded += (_, _) => { InitializeWorld(); libraryQueued = !libraryAttempted; };
         helper.Events.GameLoop.UpdateTicked += (_, _) => PrepareLibrary();
-        helper.Events.GameLoop.DayStarted += (_, _) => InitializeWorld();
+        // The resort assigns the same umbrella activity to three different spots.
+        helper.Events.GameLoop.DayStarted += (_, _) =>
+        {
+            InitializeWorld();
+            MatchResortLounger();
+        };
+        helper.Events.Player.Warped += (_, e) =>
+        {
+            if (!e.IsLocalPlayer) return;
+            InitializeWorld();
+            if (e.NewLocation is IslandSouth) MatchResortLounger();
+        };
         helper.Events.GameLoop.ReturnedToTitle += (_, _) => { designs = null; warnings.Clear(); };
-        helper.Events.Player.Warped += (_, e) => { if (e.IsLocalPlayer) InitializeWorld(); };
         helper.Events.Input.ButtonPressed += OnButtonPressed;
         foreach (string prefix in new[] { "meetcute", "pixelheart" })
         {
@@ -41,6 +51,37 @@ public sealed class ModEntry : Mod
             helper.ConsoleCommands.Add($"{prefix}_room", "Change an empty room: meetcute_room <location> <roomId> <on|off>", RoomCommand);
             helper.ConsoleCommands.Add($"{prefix}_interiors_retry", "Retry blocked initial furniture without replacing anything.", (_, _) => InitializeWorld());
             helper.ConsoleCommands.Add($"{prefix}_export_furniture", "Export this installation's resolved furniture previews for MEETC#TE into a new local exports folder.", ExportFurniture);
+        }
+    }
+
+    private void MatchResortLounger()
+    {
+        if (!Context.IsMainPlayer || Game1.getLocationFromName("IslandSouth") is not IslandSouth resort)
+            return;
+
+        // Only the west parasol has a deck chair and footrest immediately to its right.
+        // Leave the usual umbrella pose intact on maps that move or remove the seat.
+        if (resort.getTileIndexAt(11, 26, "Buildings") != 1318 ||
+            resort.getTileIndexAt(11, 27, "Buildings") != 1350)
+            return;
+
+        foreach (string name in Game1.characterData.Keys)
+        {
+            if (!Game1.IsVisitingIslandToday(name) || Game1.getCharacterFromName(name)?.Schedule is not { } schedule)
+                continue;
+
+            string prefix = name.ToLowerInvariant() + "_beach_";
+            foreach (var stop in schedule.Values)
+            {
+                if (stop.targetLocationName != "IslandSouth" || stop.targetTile != new Point(10, 27) ||
+                    stop.endOfRouteBehavior != prefix + "umbrella")
+                    continue;
+
+                // Opt in per actor. Preserve vanilla routing, arrival time, and dialogue.
+                var animations = Helper.GameContent.Load<Dictionary<string, string>>("Data/animationDescriptions");
+                if (animations.ContainsKey(prefix + "lounger"))
+                    stop.endOfRouteBehavior = prefix + "lounger";
+            }
         }
     }
 

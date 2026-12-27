@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLayout,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QScrollArea,
@@ -39,8 +41,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from meetcute_core.custom_items import (
+    CustomItem,
+    CustomItemError,
+    parse_custom_items,
+    qualified_custom_item_id,
+    resolve_custom_item_path,
+)
 from meetcute_core.life import COLLECTIONS, normalize_life
 from meetcute_core.locations import VANILLA_LOCATIONS
+from meetcute_core.mail_quests import (
+    MailQuestError,
+    mail_key_for,
+    parse_mail_letters,
+    parse_story_quests,
+    quest_key_for,
+)
 from meetcute_core.story import (
     ChoiceBranch,
     ConversationTopicGrant,
@@ -143,30 +159,154 @@ def _friendly_item_name(item_id: str) -> str:
     return (item_id or "").strip() or "Gift item"
 
 
-class _ItemCatalogModel(QAbstractListModel):
-    """Lazy-icon list model over Stardew's bundled item catalog (zero eager pixmap cost)."""
+def _custom_item_icon(item: CustomItem, project_root: Path | None, size: int = 20) -> QIcon:
+    if project_root is not None and item.sprite_ref:
+        try:
+            resolved = resolve_custom_item_path(project_root, item.sprite_ref)
+        except CustomItemError:
+            resolved = None
+        if resolved is not None and resolved.is_file():
+            pix = QPixmap(str(resolved))
+            if not pix.isNull():
+                scaled = pix.scaled(
+                    size,
+                    size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.FastTransformation,
+                )
+                return QIcon(scaled)
+    return event_icon("star", size)
 
-    def __init__(self, items: tuple[dict[str, Any], ...], parent=None):
+
+def _custom_item_records(
+    character: dict[str, Any] | None,
+    project_root: Path | None = None,
+) -> tuple[dict[str, Any], ...]:
+    if not isinstance(character, dict):
+        return ()
+    items = parse_custom_items(character.get("custom_items"))
+    records: list[dict[str, Any]] = []
+    for ci in items:
+        slug = (ci.slug or "").strip()
+        if not slug:
+            continue
+        try:
+            qid = qualified_custom_item_id(slug)
+        except CustomItemError:
+            continue
+        display = (ci.display_name or "").strip() or slug
+        records.append({
+            "id": qid,
+            "qualified_id": qid,
+            "slug": slug,
+            "item_id": ci.id,
+            "display_name": display,
+            "name": f"\u2605 {display} (Signature item)",
+            "category_name": "Signature item",
+            "is_custom": True,
+            "custom_item": ci,
+            "project_root": project_root,
+        })
+    return tuple(records)
+
+
+def _authored_mail_choices(character: dict[str, Any] | None) -> list[tuple[str, str, str]]:
+    """Return ``[(display_label, mail_key, title)]`` for authored mailbox letters."""
+    if not isinstance(character, dict):
+        return []
+    out: list[tuple[str, str, str]] = []
+    for letter in parse_mail_letters(character.get("mail")):
+        slug = (letter.slug or "").strip()
+        if not slug:
+            continue
+        try:
+            key = mail_key_for(letter)
+        except MailQuestError:
+            continue
+        title = (letter.title or "").strip() or slug
+        out.append((f"{title} ({slug})", key, title))
+    return out
+
+
+def _authored_quest_choices(character: dict[str, Any] | None) -> list[tuple[str, str, str]]:
+    """Return ``[(display_label, quest_key, title)]`` for authored story quests."""
+    if not isinstance(character, dict):
+        return []
+    out: list[tuple[str, str, str]] = []
+    for quest in parse_story_quests(character.get("quests")):
+        slug = (quest.slug or "").strip()
+        if not slug:
+            continue
+        try:
+            key = quest_key_for(quest)
+        except MailQuestError:
+            continue
+        title = (quest.title or "").strip() or slug
+        out.append((f"{title} ({slug})", key, title))
+    return out
+
+
+class _ItemCatalogModel(QAbstractListModel):
+    """Lazy-icon list model over custom signature items + Stardew's bundled item catalog."""
+
+    def __init__(
+        self,
+        items: tuple[dict[str, Any], ...],
+        parent=None,
+        *,
+        custom_items: tuple[dict[str, Any], ...] = (),
+    ):
         super().__init__(parent)
-        self._items = items
+        self._vanilla_items = items
+        self._custom_items = custom_items
+        self._items: tuple[dict[str, Any], ...] = (*custom_items, *items)
+        self._icon_cache: dict[int, QIcon] = {}
+
+    def set_custom_items(self, custom_items: tuple[dict[str, Any], ...]) -> None:
+        if custom_items == self._custom_items:
+            return
+        self.beginResetModel()
+        self._custom_items = custom_items
+        self._items = (*custom_items, *self._vanilla_items)
+        self._icon_cache.clear()
+        self.endResetModel()
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._items)
 
     def data(self, index: QModelIndex, role: int = int(Qt.ItemDataRole.DisplayRole)) -> Any:
-        if not index.isValid() or not (0 <= index.row() < len(self._items)):
+        if role not in (
+            Qt.ItemDataRole.DisplayRole,
+            Qt.ItemDataRole.EditRole,
+            Qt.ItemDataRole.DecorationRole,
+            Qt.ItemDataRole.UserRole,
+            Qt.ItemDataRole.ToolTipRole,
+        ):
             return None
-        rec = self._items[index.row()]
+        row = index.row()
+        if not index.isValid() or not (0 <= row < len(self._items)):
+            return None
+        rec = self._items[row]
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             return str(rec.get("name") or rec.get("id") or "")
-        if role == Qt.ItemDataRole.UserRole:
-            return f"(O){rec['id']}"
-        if role == Qt.ItemDataRole.ToolTipRole:
-            cat = rec.get("category_name") or ""
-            return f"{rec.get('name')} ({cat})" if cat else str(rec.get("name") or "")
         if role == Qt.ItemDataRole.DecorationRole:
-            return _shared_icon_store().icon(rec, size=20)
-        return None
+            cached = self._icon_cache.get(row)
+            if cached is not None:
+                return cached
+            if rec.get("is_custom"):
+                icon = _custom_item_icon(rec["custom_item"], rec.get("project_root"), size=20)
+            else:
+                icon = _shared_icon_store().icon(rec, size=20)
+            self._icon_cache[row] = icon
+            return icon
+        if role == Qt.ItemDataRole.UserRole:
+            if rec.get("is_custom"):
+                return str(rec["qualified_id"])
+            return f"(O){rec['id']}"
+        if rec.get("is_custom"):
+            return f"{rec['display_name']} ({rec['qualified_id']})"
+        cat = rec.get("category_name") or ""
+        return f"{rec.get('name')} ({cat})" if cat else str(rec.get("name") or "")
 
 
 def _quote_recipe(value: str) -> str:
@@ -330,6 +470,10 @@ class AftermathPanel(QWidget):
         self._branch_name: str | None = None
         self._character: dict[str, Any] = {}
         self._world: dict[str, Any] = {}
+        self._project_root: Path | None = None
+        self._custom_item_records: tuple[dict[str, Any], ...] = ()
+        self._mail_choices: list[tuple[str, str, str]] = []
+        self._quest_choices: list[tuple[str, str, str]] = []
         self._npc_name: str = "Your character"
         self._cast_actor_ids: list[str] = []
         self._loading = False
@@ -549,13 +693,16 @@ class AftermathPanel(QWidget):
         i_row1 = QHBoxLayout()
         i_row1.setSpacing(4)
         self._item_model = _ItemCatalogModel(_vanilla_item_records(), self)
-        item_box = QComboBox()
+        item_box = _compact_combo(QComboBox(), 8)
         item_box.setEditable(True)
         item_box.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        item_box.setModel(self._item_model)
         item_box.setIconSize(QSize(18, 18))
+        item_view = item_box.view()
+        if item_view is not None and hasattr(item_view, "setUniformItemSizes"):
+            item_view.setUniformItemSizes(True)
+        item_box.setModel(self._item_model)
         item_box.setCurrentIndex(-1)
-        self.item_picker_combo = _compact_combo(item_box, 8)
+        self.item_picker_combo = item_box
         self.item_picker_combo.setAccessibleName("Search gift item")
         if self.item_picker_combo.lineEdit() is not None:
             self.item_picker_combo.lineEdit().setPlaceholderText("Search gift item (e.g. Coffee)…")
@@ -563,6 +710,9 @@ class AftermathPanel(QWidget):
         item_completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         item_completer.setFilterMode(Qt.MatchFlag.MatchContains)
         item_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer_popup = QListView(self.item_picker_combo)
+        completer_popup.setUniformItemSizes(True)
+        item_completer.setPopup(completer_popup)
         self.item_picker_combo.setCompleter(item_completer)
 
         self.item_count_spin = QSpinBox()
@@ -598,16 +748,35 @@ class AftermathPanel(QWidget):
         self.mail_kind_combo.addItem("Mail today", "mail_today")
         self.mail_kind_combo.addItem("Story world flag", "flag")
         self.mail_kind_combo.addItem("Add quest", "quest")
+        self.mail_kind_combo.currentIndexChanged.connect(self._refresh_mail_quest_suggestions)
         m_row1.addWidget(self.mail_kind_combo, 1)
         rl.addLayout(m_row1)
 
         m_row2 = QHBoxLayout()
         m_row2.setSpacing(4)
-        self.mail_id_edit = QLineEdit()
+        mail_box = _compact_combo(QComboBox(), 6)
+        mail_box.setEditable(True)
+        mail_box.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        mail_view = mail_box.view()
+        if mail_view is not None and hasattr(mail_view, "setUniformItemSizes"):
+            mail_view.setUniformItemSizes(True)
+        mail_box.setCurrentIndex(-1)
+        self.mail_id_combo = mail_box
+        self.mail_id_combo.setAccessibleName("Letter, story world flag, or quest ID")
+        self.mail_id_edit = self.mail_id_combo.lineEdit()
+        assert self.mail_id_edit is not None
         self.mail_id_edit.setMinimumWidth(0)
         self.mail_id_edit.setPlaceholderText("Letter, story world flag, or quest name")
         self.mail_id_edit.setAccessibleName("Letter, story world flag, or quest ID")
-        m_row2.addWidget(self.mail_id_edit, 1)
+        mail_completer = QCompleter(self.mail_id_combo.model(), self.mail_id_combo)
+        mail_completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        mail_completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        mail_completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        mail_popup = QListView(self.mail_id_combo)
+        mail_popup.setUniformItemSizes(True)
+        mail_completer.setPopup(mail_popup)
+        self.mail_id_combo.setCompleter(mail_completer)
+        m_row2.addWidget(self.mail_id_combo, 1)
         m_row2.addWidget(_compact_btn("+ Add", self._add_mail_flag_quest))
         rl.addLayout(m_row2)
 
@@ -761,6 +930,69 @@ class AftermathPanel(QWidget):
         self.more_rewards_btn.setText(("▾ " if checked else "▸ ") + "More reward types")
         self.more_rewards_panel.setVisible(checked)
 
+    def refresh_custom_catalog(
+        self,
+        character: dict[str, Any] | None = None,
+        *,
+        project_root: Path | str | None = None,
+    ) -> None:
+        """Refresh authored Signature Items, Mailbox Letters, and Quests pickers."""
+        if character is not None:
+            self._character = character
+        if project_root is not None:
+            self._project_root = Path(project_root)
+
+        self._custom_item_records = _custom_item_records(self._character, self._project_root)
+        self._mail_choices = _authored_mail_choices(self._character)
+        self._quest_choices = _authored_quest_choices(self._character)
+
+        prev_item_text = self.item_picker_combo.currentText()
+        with QSignalBlocker(self.item_picker_combo):
+            self._item_model.set_custom_items(self._custom_item_records)
+            if prev_item_text:
+                self.item_picker_combo.setCurrentText(prev_item_text)
+            else:
+                self.item_picker_combo.setCurrentIndex(-1)
+                if self.item_picker_combo.lineEdit() is not None:
+                    self.item_picker_combo.lineEdit().clear()
+
+        self._refresh_mail_quest_suggestions()
+
+    def _refresh_mail_quest_suggestions(self, *_args) -> None:
+        kind = self.mail_kind_combo.currentData()
+        prev_text = self.mail_id_edit.text() if self.mail_id_edit is not None else ""
+        if kind in ("mail_tomorrow", "mail_today"):
+            choices = self._mail_choices
+            placeholder = (
+                "Choose authored letter or type custom ID…"
+                if choices
+                else "Letter ID (e.g. pier_note)"
+            )
+        elif kind == "quest":
+            choices = self._quest_choices
+            placeholder = (
+                "Choose authored quest or type custom ID…"
+                if choices
+                else "Quest ID (e.g. 126)"
+            )
+        else:
+            choices = []
+            placeholder = "Story world flag name"
+
+        with QSignalBlocker(self.mail_id_combo):
+            self.mail_id_combo.clear()
+            for label_text, canonical_key, _title in choices:
+                self.mail_id_combo.addItem(label_text, canonical_key)
+                self.mail_id_combo.setItemData(
+                    self.mail_id_combo.count() - 1,
+                    f"{label_text} — {canonical_key}",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+            self.mail_id_combo.setCurrentIndex(-1)
+            if self.mail_id_edit is not None:
+                self.mail_id_edit.setPlaceholderText(placeholder)
+                self.mail_id_edit.setText(prev_text)
+
     def load_event_aftermath(
         self,
         event: StoryEvent,
@@ -768,6 +1000,7 @@ class AftermathPanel(QWidget):
         character: dict[str, Any] | None = None,
         world: dict[str, Any] | None = None,
         npc_name: str = "",
+        project_root: Path | str | None = None,
     ) -> None:
         has_non_rejoining = any(not b.rejoin for b in event.branches.values())
         cast_ids: list[str] = []
@@ -787,6 +1020,7 @@ class AftermathPanel(QWidget):
             world=world,
             branch_name=None,
             npc_name=npc_name,
+            project_root=project_root,
         )
 
     def load_branch_aftermath(
@@ -797,6 +1031,7 @@ class AftermathPanel(QWidget):
         character: dict[str, Any] | None = None,
         world: dict[str, Any] | None = None,
         npc_name: str = "",
+        project_root: Path | str | None = None,
     ) -> None:
         self.load_aftermath(
             branch.end_behavior,
@@ -809,6 +1044,7 @@ class AftermathPanel(QWidget):
             world=world,
             branch_name=branch.name or branch.id,
             npc_name=npc_name,
+            project_root=project_root,
         )
 
     def load_aftermath(
@@ -824,6 +1060,7 @@ class AftermathPanel(QWidget):
         world: dict[str, Any] | None = None,
         branch_name: str | None = None,
         npc_name: str = "",
+        project_root: Path | str | None = None,
     ) -> None:
         self._loading = True
         try:
@@ -831,6 +1068,9 @@ class AftermathPanel(QWidget):
             self._branch_name = branch_name
             if character is not None:
                 self._character = character
+            if project_root is not None:
+                self._project_root = Path(project_root)
+            self.refresh_custom_catalog()
             resolved_npc = (
                 npc_name.strip()
                 or str(self._character.get("name") or "").strip()
@@ -1046,6 +1286,18 @@ class AftermathPanel(QWidget):
         actor = str(self.friend_actor_combo.currentData() or "$npc")
         self.add_friendship_reward(actor, self.friend_amt_spin.value())
 
+    def _custom_item_for_id(self, item_id: str) -> dict[str, Any] | None:
+        clean = (item_id or "").strip()
+        if not clean:
+            return None
+        folded = clean.casefold()
+        for rec in self._custom_item_records:
+            qid = str(rec["qualified_id"]).casefold()
+            slug = str(rec["slug"]).casefold()
+            if folded in (qid, qid.removeprefix("(o)"), f"custom:{slug}", str(rec["item_id"]).casefold()):
+                return rec
+        return None
+
     def _selected_gift_item_id(self) -> str:
         text = self.item_picker_combo.currentText().strip()
         idx = self.item_picker_combo.currentIndex()
@@ -1054,7 +1306,16 @@ class AftermathPanel(QWidget):
             if data:
                 return str(data)
         if text:
-            rec = _vanilla_item_by_name_lower().get(text.casefold())
+            folded = text.casefold()
+            for rec in self._custom_item_records:
+                if folded in (
+                    str(rec["name"]).casefold(),
+                    str(rec["display_name"]).casefold(),
+                    str(rec["qualified_id"]).casefold(),
+                    str(rec["slug"]).casefold(),
+                ):
+                    return str(rec["qualified_id"])
+            rec = _vanilla_item_by_name_lower().get(folded)
             if rec is not None:
                 return f"(O){rec['id']}"
             return text
@@ -1075,8 +1336,25 @@ class AftermathPanel(QWidget):
             if self.item_picker_combo.lineEdit() is not None:
                 self.item_picker_combo.lineEdit().clear()
 
+    def _selected_mail_flag_quest_id(self) -> str:
+        text = self.mail_id_edit.text().strip()
+        if not text:
+            return ""
+        idx = self.mail_id_combo.currentIndex()
+        if idx >= 0 and self.mail_id_combo.itemText(idx) == text:
+            data = self.mail_id_combo.itemData(idx)
+            if data:
+                return str(data)
+        folded = text.casefold()
+        for row in range(self.mail_id_combo.count()):
+            item_text = self.mail_id_combo.itemText(row)
+            item_data = str(self.mail_id_combo.itemData(row) or "")
+            if folded in (item_text.casefold(), item_data.casefold()):
+                return item_data or text
+        return text
+
     def _add_mail_flag_quest(self) -> None:
-        val = self.mail_id_edit.text().strip()
+        val = self._selected_mail_flag_quest_id()
         if not val:
             return
         kind = self.mail_kind_combo.currentData()
@@ -1088,7 +1366,9 @@ class AftermathPanel(QWidget):
             self._flags.append(val)
         elif kind == "quest":
             self._quests.append(val)
-        self.mail_id_edit.clear()
+        with QSignalBlocker(self.mail_id_combo):
+            self.mail_id_combo.setCurrentIndex(-1)
+            self.mail_id_edit.clear()
         self._rebuild_rewards_list()
         self._emit_changed()
 
@@ -1116,22 +1396,35 @@ class AftermathPanel(QWidget):
             item = QListWidgetItem(f"Friendship: {self._display_actor(fd.actor)} {sign}{fd.amount} pts")
             item.setData(Qt.ItemDataRole.UserRole, ("friendship", idx))
             self.rewards_list.addItem(item)
+        mail_title_by_key = {key.casefold(): title for _lbl, key, title in self._mail_choices}
+        quest_title_by_key = {key.casefold(): title for _lbl, key, title in self._quest_choices}
+
         for idx, it in enumerate(self._items):
             hold = " (hold up)" if it.hold_above_head else ""
-            friendly = _friendly_item_name(it.item_id)
-            rec = _item_record_for_id(it.item_id)
-            item = QListWidgetItem(f"Gift: {friendly} ×{it.count}{hold}")
-            if rec is not None:
-                item.setIcon(_shared_icon_store().icon(rec, size=18))
+            custom_rec = self._custom_item_for_id(it.item_id)
+            if custom_rec is not None:
+                friendly = str(custom_rec["display_name"])
+                item = QListWidgetItem(f"Gift: {friendly} ×{it.count}{hold}")
+                item.setIcon(_custom_item_icon(custom_rec["custom_item"], custom_rec.get("project_root"), size=18))
+            else:
+                friendly = _friendly_item_name(it.item_id)
+                rec = _item_record_for_id(it.item_id)
+                item = QListWidgetItem(f"Gift: {friendly} ×{it.count}{hold}")
+                if rec is not None:
+                    item.setIcon(_shared_icon_store().icon(rec, size=18))
             item.setToolTip(f"{friendly} ({it.item_id})")
             item.setData(Qt.ItemDataRole.UserRole, ("item", idx))
             self.rewards_list.addItem(item)
         for idx, m in enumerate(self._mail_tomorrow):
-            item = QListWidgetItem(f"Mail tomorrow: {m}")
+            display_m = mail_title_by_key.get(m.casefold(), m)
+            item = QListWidgetItem(f"Mail tomorrow: {display_m}")
+            item.setToolTip(f"Mail tomorrow: {m}")
             item.setData(Qt.ItemDataRole.UserRole, ("mail_tomorrow", idx))
             self.rewards_list.addItem(item)
         for idx, m in enumerate(self._mail_today):
-            item = QListWidgetItem(f"Mail today: {m}")
+            display_m = mail_title_by_key.get(m.casefold(), m)
+            item = QListWidgetItem(f"Mail today: {display_m}")
+            item.setToolTip(f"Mail today: {m}")
             item.setData(Qt.ItemDataRole.UserRole, ("mail_today", idx))
             self.rewards_list.addItem(item)
         for idx, fl in enumerate(self._flags):
@@ -1143,7 +1436,9 @@ class AftermathPanel(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, ("topic", idx))
             self.rewards_list.addItem(item)
         for idx, q in enumerate(self._quests):
-            item = QListWidgetItem(f"Add Quest: {q}")
+            display_q = quest_title_by_key.get(q.casefold(), q)
+            item = QListWidgetItem(f"Add Quest: {display_q}")
+            item.setToolTip(f"Add Quest: {q}")
             item.setData(Qt.ItemDataRole.UserRole, ("quest", idx))
             self.rewards_list.addItem(item)
         label_map = {k: cap for k, cap, _ in _EXTENDED_EFFECT_KINDS}

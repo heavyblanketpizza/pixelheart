@@ -52,6 +52,21 @@ class EventAssetsTests(unittest.TestCase):
         )
         self.assertEqual(ping.expanded_frames(), (20, 21, 22, 21))
 
+    def test_schedule_animation_keys_roundtrip(self):
+        for key in ("", "mira_sleep", "pixelheart.mira_1234567890_mira_beach_drink",
+                    "Author.Mod_2.3_idle", "a." + "b" * 62):
+            with self.subTest(key=key):
+                pack = parse_event_assets({"clips": [{"id": "c1", "schedule_animation_key": key}]})
+                self.assertEqual(pack.clips[0].schedule_animation_key, key)
+                self.assertEqual(parse_event_assets(serialize_event_assets(pack)), pack)
+
+    def test_schedule_animation_key_rejects_invalid_segments_and_total_length(self):
+        for key in (None, False, ".", ".sip", "sip.", "mod..sip", "mod.s ip", "mod.síp",
+                    "mod.sip\n", "mod/sip", r"mod\sip", "mod.{{token}}", "mod-sip", "a." + "b" * 63):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(EventAssetError, "schedule animation key"):
+                    parse_event_assets({"clips": [{"id": "c1", "schedule_animation_key": key}]})
+
     def test_pack_serialize_parse_roundtrip_and_lookups(self):
         pack = EventAssetPack(
             clips=(
@@ -139,6 +154,9 @@ class EventAssetsTests(unittest.TestCase):
     def test_rejects_path_traversal_and_invalid_slugs(self):
         for bad in (
             {"props": [{"id": "p1", "slug": "bad/slug", "name": "Bad"}]},
+            {"props": [{"id": "p1", "slug": "mod.prop"}]},
+            {"cutscene_maps": [{"id": "m1", "slug": "mod.map"}]},
+            {"outfits": [{"id": "o1", "suffix": "mod.outfit"}]},
             {"props": [{"id": "p1", "slug": "ok", "name": "Ok", "texture_ref": "../escape.png"}]},
             {"outfits": [{"id": "o1", "name": "Ok", "suffix": "bad space"}]},
             {"cutscene_maps": [{"id": "m1", "slug": "ok", "name": "Ok", "tmx_ref": "/abs/path.tmx"}]},

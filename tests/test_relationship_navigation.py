@@ -58,3 +58,60 @@ class RelationshipNavigationTests(QtTestCase):
                     self.assertEqual(window.story.dump()["relationships"], preserved)
             self.assertEqual(window.project_snapshot(), before)
             self.assertFalse(window.dirty)
+
+    def test_social_circle_issues_route_to_identity_and_bare_story_anchor_opens_gallery(self):
+        settings = SimpleNamespace(value=lambda *_: "")
+        with patch("meetcute.game_import.game_import_settings", return_value=settings):
+            window = MainWindow(preload_story=False, auto_download_icons=False)
+
+            def _close_window():
+                window.dirty = False
+                window.close()
+                window.deleteLater()
+
+            self.addCleanup(_close_window)
+            document = new_project()
+            document["character"]["name"] = "Maren"
+            document["character"]["relationships"] = [
+                {
+                    "id": "rel-gus",
+                    "name": "Gus",
+                    "relation": "Friend",
+                    "game_relation": "my mentor",
+                    "export_to_game": True,
+                },
+                {
+                    "id": "rel-spaced",
+                    "name": "A spaced label",
+                    "relation": "Friend",
+                    "game_relation": "mentor",
+                    "export_to_game": True,
+                },
+            ]
+            window.load_document(document)
+            self.application.processEvents()
+
+            for field in (
+                "social_circle.0.game_relation",
+                "relationships.0.game_relation",
+                "relationships.0.export_to_game",
+                "relationships.1.game_relation",
+            ):
+                with self.subTest(field=field):
+                    window.open_section("export")
+                    item = QListWidgetItem("Review social circle field")
+                    item.setData(Qt.ItemDataRole.UserRole, {"field": field})
+                    window.export_page.open_issue(item)
+                    self.application.processEvents()
+                    self.assertEqual(window.stack.currentIndex(), SECTION_INDEX["identity"])
+                    self.assertEqual(window.identity.active_subtab(), "social")
+
+            ev = window.story.create_blank_event(2)
+            self.assertIsNotNone(ev)
+            self.assertIs(window.story.main_stack.currentWidget(), window.story.workspace_stack)
+            self.assertTrue(window.open_studio_anchor("story:"))
+            self.application.processEvents()
+            self.assertEqual(window.stack.currentIndex(), SECTION_INDEX["story"])
+            self.assertIs(window.story.main_stack.currentWidget(), window.story.empty_gallery)
+            self.assertTrue(window.story.step_bar.isHidden())
+            self.assertEqual(window.story.workspace_context().view_mode, "gallery")

@@ -10,6 +10,7 @@ from meetcute_core.event_assets import CutsceneMap, EventAssetPack, serialize_ev
 from meetcute_core.interiors import new_interior
 from meetcute_core.locations import VANILLA_LOCATIONS
 from meetcute_core.map_geometry import (
+    FESTIVAL_MAP_REFERENCES,
     MapGeometryError,
     VANILLA_MAP_REFERENCES,
     check_path,
@@ -116,6 +117,39 @@ class PurePythonAndTier4OfflineTests(unittest.TestCase):
 
         with self.assertRaises(MapGeometryError):
             resolve_map_geometry("NonexistentMoonMap")
+
+    def test_all_18_festival_maps_and_aliases_resolve_offline_with_walkable_defaults(self):
+        expected_festivals = (
+            ("Town-EggFestival", (130, 110)),
+            ("Town-EggFestival2", (130, 110)),
+            ("Forest-FlowerFestival", (100, 50)),
+            ("Forest-FlowerFestival2", (100, 50)),
+            ("Beach-Luau", (104, 50)),
+            ("Beach-Luau2", (104, 50)),
+            ("Beach-Jellies", (104, 50)),
+            ("Beach-Jellies2", (104, 50)),
+            ("Town-Fair", (130, 110)),
+            ("Town-Fair2", (130, 110)),
+            ("Town-Halloween", (130, 110)),
+            ("Town-Halloween2", (130, 110)),
+            ("Forest-IceFestival", (120, 120)),
+            ("Forest-IceFestival2", (120, 120)),
+            ("Town-Christmas", (130, 110)),
+            ("Town-Christmas2", (130, 110)),
+            ("Beach-NightMarket", (104, 50)),
+            ("BeachNightMarket", (104, 50)),
+            ("DesertFestival", (50, 72)),
+            ("Desert-Festival", (50, 72)),
+        )
+        self.assertEqual(len(FESTIVAL_MAP_REFERENCES), 18)
+        for map_id, expected_size in expected_festivals:
+            with self.subTest(map_id=map_id):
+                geom = resolve_map_geometry(map_id)
+                self.assertEqual(geom.source_tier, 4)
+                self.assertEqual(geom.location_id, map_id)
+                self.assertEqual((geom.width, geom.height), expected_size)
+                self.assertTrue(geom.is_outdoors)
+                self.assertEqual(geom.tile_status(*geom.default_tile), "walkable")
 
 
 class Tier2TmxAndTier3InteriorTests(unittest.TestCase):
@@ -235,6 +269,62 @@ class Tier2TmxAndTier3InteriorTests(unittest.TestCase):
         self.assertEqual(geom.tile_status(7, 7), "walkable")
         self.assertTrue(geom.landmarks)
 
+    def test_tier3_resolves_prefixed_exported_custom_location_ids_without_hijacking_vanilla(self):
+        from meetcute_core.world import exported_location_id
+
+        doc = new_project()
+        doc["character"].update(id="char-maren-99", name="Maren", internal_name="Maren")
+        interior = new_interior("residence")
+        maren_home = {
+            "id": "loc-maren-home",
+            "internal_name": "MarenHome",
+            "name": "Maren's Home",
+            "interior": interior,
+        }
+        alder_studio = {
+            "id": "loc-alder-studio",
+            "internal_name": "Alder_Studio",
+            "name": "Alder's Studio",
+            "interior": interior,
+        }
+        # Deliberately create a location whose internal_name matches a vanilla suffix ("Pool" in "BathHouse_Pool")
+        custom_pool = {
+            "id": "loc-pool",
+            "internal_name": "Pool",
+            "name": "Private Pool",
+            "interior": interior,
+        }
+        doc["world"] = {"locations": [maren_home, alder_studio, custom_pool]}
+
+        exact_exported = exported_location_id(maren_home, doc["character"])
+        for loc_ref in (
+            exact_exported,
+            "MeetCute_abc123_MarenHome",
+            "Pixelheart_abc123_MarenHome",
+            "Pixelheart_6358ff26b0_MarenHome",
+            "Creator.MyPack_MarenHome",
+            "loc-maren-home",
+            "Pixelheart_6358ff26b0_Alder_Studio",
+        ):
+            with self.subTest(loc_ref=loc_ref):
+                geom = resolve_map_geometry(loc_ref, document=doc)
+                self.assertEqual(geom.source_tier, 3)
+                self.assertEqual(geom.map_kind, "world_location")
+                self.assertEqual(geom.source, "Home interior")
+                self.assertEqual(geom.location_id, loc_ref)
+                self.assertEqual((geom.width, geom.height), (24, 20))
+                self.assertEqual(geom.tile_status(4, 10), "walkable")
+
+        # Explicit map_kind="world_location" also resolves prefixed IDs
+        explicit_geom = resolve_map_geometry("MeetCute_abc123_MarenHome", map_kind="world_location", document=doc)
+        self.assertEqual(explicit_geom.source_tier, 3)
+        self.assertEqual(explicit_geom.map_kind, "world_location")
+
+        # Vanilla BathHouse_Pool MUST NEVER be hijacked by custom location named "Pool"
+        bath_geom = resolve_map_geometry("BathHouse_Pool", document=doc)
+        self.assertEqual(bath_geom.map_kind, "vanilla")
+        self.assertEqual((bath_geom.width, bath_geom.height), (28, 34))
+
 
 @unittest.skipUnless(LIVE_STARDEW.is_dir(), "Local Stardew Valley installation not mounted (CI skip)")
 class Tier1LiveStardewTbinTests(unittest.TestCase):
@@ -268,6 +358,37 @@ class Tier1LiveStardewTbinTests(unittest.TestCase):
             self.assertEqual(geom.tile_status(*geom.default_tile), "walkable", f"{loc.id}: {geom.default_tile}")
             for lm in geom.landmarks:
                 self.assertEqual(geom.tile_status(lm.x, lm.y), "walkable", f"{loc.id} landmark {lm.name} ({lm.x},{lm.y})")
+
+    def test_all_18_festival_maps_and_aliases_resolve_live_at_tier_1(self):
+        festival_ids = (
+            "Town-EggFestival",
+            "Town-EggFestival2",
+            "Forest-FlowerFestival",
+            "Forest-FlowerFestival2",
+            "Beach-Luau",
+            "Beach-Luau2",
+            "Beach-Jellies",
+            "Beach-Jellies2",
+            "Town-Fair",
+            "Town-Fair2",
+            "Town-Halloween",
+            "Town-Halloween2",
+            "Forest-IceFestival",
+            "Forest-IceFestival2",
+            "Town-Christmas",
+            "Town-Christmas2",
+            "Beach-NightMarket",
+            "BeachNightMarket",
+            "DesertFestival",
+            "Desert-Festival",
+        )
+        for map_id in festival_ids:
+            with self.subTest(map_id=map_id):
+                geom = resolve_map_geometry(map_id, game_root=LIVE_STARDEW)
+                self.assertEqual(geom.source_tier, 1, f"{map_id} fell back to tier {geom.source_tier}")
+                self.assertIsNotNone(geom.collision_grid, map_id)
+                self.assertTrue(geom.is_outdoors, map_id)
+                self.assertEqual(geom.tile_status(*geom.default_tile), "walkable", f"{map_id}: {geom.default_tile}")
 
 
 if __name__ == "__main__":

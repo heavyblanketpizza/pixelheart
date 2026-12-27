@@ -92,8 +92,13 @@ class HomeProjectHistoryTests(QtTestCase):
         self.assertEqual((after["home_x"], after["home_y"]), (9, 8))
         self.assertEqual(int(after["schedule"][0]["x"]), 9)
         self.assertEqual(int(after["life"]["routines"][0]["stops"][0]["x"]), 9)
-        self.assertEqual(after["events"][0]["story"]["actors"][0]["x"], 10)
-        self.assertEqual(after["events"][0]["story"]["beats"], [beat])
+        after_scene = after["events"][0]["scenes"][0]
+        self.assertEqual(after_scene["actors"][0]["x"], 10)
+        self.assertEqual(after_scene["actors"][0]["y"], 9)
+        self.assertEqual(after_scene["camera_start"]["x"], 10)
+        self.assertEqual(after_scene["camera_start"]["y"], 9)
+        waypoint = after_scene["beats"][0]["anchor"]["waypoints"][0]
+        self.assertEqual((waypoint["x"], waypoint["y"]), (9, 10))
         self.assertEqual(moved["world"]["characters"][0]["character"]["home_x"], 9)
         self.assertEqual(moved["world"]["locations"][1]["entrance"]["x"], 9)
         self.assertEqual(moved["world"]["locations"][1]["entrance"]["arrival_x"], 10)

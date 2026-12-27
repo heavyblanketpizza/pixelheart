@@ -30,7 +30,7 @@ class ProjectHistoryController(QObject):
 
     TYPING_GROUP_SECONDS = 1.0
 
-    def __init__(self, window):
+    def __init__(self, window, *, defer_hooks=False):
         super().__init__(window)
         self.window = window
         self.history = ProjectHistory({})
@@ -42,12 +42,21 @@ class ProjectHistoryController(QObject):
         self._typing_timer = QTimer(self)
         self._typing_timer.setSingleShot(True)
         self._typing_timer.timeout.connect(self._finish_typing_event)
+        self._attached = False
         self._detached = False
         self._focus_connection = None
+        if not defer_hooks:
+            self.attach()
+
+    def attach(self):
+        """Install application-level undo/typing hooks idempotently."""
+        if self._attached or self._detached:
+            return
         application = QApplication.instance()
         if application is not None:
             application.installEventFilter(self)
             self._focus_connection = application.focusChanged.connect(self._focus_changed)
+            self._attached = True
 
     def detach(self):
         """Remove application-level hooks and stop timers when the owning window closes."""
@@ -60,9 +69,11 @@ class ProjectHistoryController(QObject):
         if self._focus_connection:
             QObject.disconnect(self._focus_connection)
         self._focus_connection = None
-        application = QApplication.instance()
-        if application is not None:
-            application.removeEventFilter(self)
+        if self._attached:
+            application = QApplication.instance()
+            if application is not None:
+                application.removeEventFilter(self)
+            self._attached = False
 
     def install_actions(self, edit_menu):
         for name, standard, callback in (

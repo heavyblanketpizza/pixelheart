@@ -165,6 +165,15 @@ def _draw_section(painter, section, ink, detail, fill, red, green, gold):
             for x, cell in enumerate(row):
                 if cell in palette:
                     rect(3 + x, 4 + y, 1, 1, palette[cell])
+    elif section == "letters":
+        rect(3, 6, 14, 9, fill)
+        outline(2, 5, 16, 11)
+        for step in range(6):
+            rect(3 + step, 6 + step, 1, 1, detail)
+            rect(16 - step, 6 + step, 1, 1, detail)
+        rect(9, 11, 2, 1, detail)
+        rect(9, 10, 2, 2, red)
+        rect(9, 10, 1, 1, gold)
     elif section == "artwork":
         rect(3, 4, 14, 12, fill)
         outline(2, 3, 16, 14)

@@ -3,12 +3,14 @@ import os
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
+from pathlib import Path
+import tempfile
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QEvent, Qt, QUrl
+from PySide6.QtCore import QEvent, QSettings, Qt, QUrl
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QGridLayout, QLabel, QLineEdit
@@ -317,6 +319,18 @@ class PanelTests(QtTestCase):
         apply_theme(cls.application)
 
     def setUp(self):
+        self._lib_tmp = tempfile.TemporaryDirectory(prefix="meetcute-panel-lib-")
+        self.addCleanup(self._lib_tmp.cleanup)
+        settings = QSettings(str(Path(self._lib_tmp.name) / "settings.ini"), QSettings.Format.IniFormat)
+        settings_patch = patch("meetcute.game_import.game_import_settings", return_value=settings)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+        env_patch = patch.dict(os.environ, {
+            "MEETCUTE_LIBRARY": str(Path(self._lib_tmp.name) / "library"),
+            "MEETCUTE_PROJECTS": str(Path(self._lib_tmp.name) / "projects"),
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         save_designer_config({"designer/provider": "off"})
         self.window = MainWindow()
         self.panel = self.window.designer
@@ -643,7 +657,7 @@ class PanelTests(QtTestCase):
         self.assertEqual(self.window.dialogue_tabs.currentIndex(), 2)
         self.panel._anchor_clicked(QUrl("life:routines"))
         self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["schedule"])
-        self.assertEqual(self.window.schedule_tabs.currentIndex(), 1)
+        self.assertEqual(self.window.routine.mode(), "daily")
 
         # Heart event receipt selects the target heart milestone
         self.panel._anchor_clicked(QUrl("story:8"))
@@ -1257,12 +1271,118 @@ class PanelTests(QtTestCase):
         provider = scripted_images()
         self.panel.set_provider(provider)
         self.assertTrue(self.window.story._artwork_enabled)
+        if hasattr(self.window.gifts, "custom_items"):
+            self.assertTrue(self.window.gifts.custom_items.is_artwork_enabled())
         self.panel._image_settings_changed("", "AUTO")
         self.assertFalse(self.window.story._artwork_enabled)
+        if hasattr(self.window.gifts, "custom_items"):
+            self.assertFalse(self.window.gifts.custom_items.is_artwork_enabled())
         self.panel._image_settings_changed("gemini-nano-banana-3", "AUTO")
         self.assertTrue(self.window.story._artwork_enabled)
         self.panel.set_provider(ScriptedProvider([]))
         self.assertFalse(self.window.story._artwork_enabled)
+
+    def test_new_tool_activity_labels_all_section_chips_and_custom_item_receipts(self):
+        import re
+
+        self.panel.set_provider(ScriptedProvider([text_reply("Ok")]))
+        expected_new_tools = {
+            "manage_movies_and_social": "Updating Movies & Social Circle…",
+            "manage_festivals": "Updating Festivals & Special Days…",
+            "manage_mail_and_quests": "Updating Letters & Quests…",
+            "manage_custom_items": "Updating Signature Items…",
+            "audit_character_voice": "Checking character voice…",
+        }
+        for tool_name, expected_label in expected_new_tools.items():
+            self.assertEqual(TOOL_ACTIVITY.get(tool_name), expected_label)
+            self.panel._event("tool_start", tool_name)
+            self.assertEqual(self.panel.status.text(), expected_label)
+
+        # Verify contextual_prompt_chips across all 10 sections & subtabs
+        cases = [
+            WorkspaceContext(section="overview"),
+            WorkspaceContext(section="identity", subtab="profile"),
+            WorkspaceContext(section="identity", subtab="social"),
+            WorkspaceContext(section="dialogue", subtab="everyday"),
+            WorkspaceContext(section="dialogue", subtab="reactions"),
+            WorkspaceContext(section="dialogue", subtab="marriage"),
+            WorkspaceContext(section="dialogue", subtab="gift_reactions"),
+            WorkspaceContext(section="dialogue", subtab="movies"),
+            WorkspaceContext(section="schedule", subtab="daily"),
+            WorkspaceContext(section="schedule", subtab="festivals"),
+            WorkspaceContext(section="schedule", subtab="special"),
+            WorkspaceContext(section="gifts", subtab="tastes"),
+            WorkspaceContext(section="gifts", subtab="custom_items"),
+            WorkspaceContext(section="letters", subtab="mail"),
+            WorkspaceContext(section="letters", subtab="quests"),
+            WorkspaceContext(section="artwork", subtab="winter"),
+            WorkspaceContext(section="home", subtab="home"),
+            WorkspaceContext(section="export", subtab="check"),
+            WorkspaceContext(section="export", subtab="playtest", smapi_error_count=2),
+        ]
+        for ctx in cases:
+            header, chips = contextual_prompt_chips(ctx, "Maren", artwork_on=False)
+            self.assertTrue(header.startswith("Ideas"), f"{ctx.section}/{ctx.subtab}")
+            self.assertGreaterEqual(len(chips), 2, f"{ctx.section}/{ctx.subtab}")
+
+        # Verify button ampersands are escaped across sections inside live DesignerPanel
+        self.window.identity.fields["name"].setText("Maren")
+        for sec in ("overview", "identity", "dialogue", "schedule", "gifts", "letters", "artwork", "home", "export"):
+            self.window.open_section(sec)
+            self.panel.refresh_workspace_context()
+            self.assertTrue(self.panel._chip_buttons, f"No chips rendered on {sec}")
+            for btn in self.panel._chip_buttons:
+                self.assertIsNone(
+                    re.search(r"(?<!&)&(?!&)", btn.text()),
+                    f"Unescaped & in chip on {sec}: {btn.text()!r}",
+                )
+
+        # Custom item placeholder receipt renders Paint 16×16 + Generate with AI (only if artwork_on) + View
+        item_receipt = {
+            "section": "gifts",
+            "title": "Updated Signature items",
+            "detail": "1 signature item",
+            "item_id": "item_tea",
+            "item_slug": "silverleaf_tea",
+            "item_name": "Silverleaf Tea",
+            "placeholder": True,
+            "can_generate_art": True,
+            "anchor": "item:silverleaf_tea",
+        }
+        html_ai = _receipt_html(item_receipt, artwork_on=True)
+        self.assertIn("item:silverleaf_tea:paint", html_ai)
+        self.assertIn("Paint 16×16", html_ai)
+        self.assertIn("item:silverleaf_tea:gen", html_ai)
+        self.assertIn("Generate with AI", html_ai)
+        self.assertIn("item:silverleaf_tea", html_ai)
+
+        html_no_ai = _receipt_html(item_receipt, artwork_on=False)
+        self.assertIn("item:silverleaf_tea:paint", html_no_ai)
+        self.assertNotIn("item:silverleaf_tea:gen", html_no_ai)
+        self.assertNotIn("Generate with AI", html_no_ai)
+
+        # Ready item renders View → only
+        ready_item_html = _receipt_html({**item_receipt, "placeholder": False}, artwork_on=True)
+        self.assertIn("View →", ready_item_html)
+        self.assertNotIn("Paint 16×16", ready_item_html)
+
+        # Clicking canonical 12-scheme anchor URIs dispatches to MainWindow.open_studio_anchor
+        for uri in (
+            "routine:daily",
+            "festival:spring24",
+            "dialogue:marriage",
+            "movie:concessions",
+            "gifts:taste:love",
+            "item:silverleaf_tea",
+            "mail:welcome_note",
+            "quest:delivery_1",
+            "social",
+            "artwork:winter:portrait",
+            "home:spouse",
+        ):
+            with patch.object(self.window, "open_studio_anchor", return_value=True) as spy:
+                self.panel._anchor_clicked(QUrl(uri))
+                spy.assert_called_once_with(uri)
 
 
 class IntegrationTests(QtTestCase):
@@ -1272,6 +1392,18 @@ class IntegrationTests(QtTestCase):
         apply_theme(cls.application)
 
     def setUp(self):
+        self._lib_tmp = tempfile.TemporaryDirectory(prefix="meetcute-panel-int-")
+        self.addCleanup(self._lib_tmp.cleanup)
+        settings = QSettings(str(Path(self._lib_tmp.name) / "settings.ini"), QSettings.Format.IniFormat)
+        settings_patch = patch("meetcute.game_import.game_import_settings", return_value=settings)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+        env_patch = patch.dict(os.environ, {
+            "MEETCUTE_LIBRARY": str(Path(self._lib_tmp.name) / "library"),
+            "MEETCUTE_PROJECTS": str(Path(self._lib_tmp.name) / "projects"),
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         save_designer_config({"designer/provider": "off"})
 
     def tearDown(self):

@@ -1,15 +1,16 @@
 """Authoring pages backed by ordinary character dictionaries."""
 
 from copy import deepcopy
+from pathlib import Path
 import re
 import uuid
 
 from PySide6.QtCore import QEvent, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout, QLineEdit,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLineEdit,
     QPlainTextEdit, QComboBox, QSpinBox, QCheckBox, QListWidget, QSizePolicy,
-    QSplitter, QStackedWidget, QTableWidget, QHeaderView, QAbstractItemView, QDialog,
+    QSplitter, QStackedWidget, QTableWidget, QTabWidget, QHeaderView, QAbstractItemView, QDialog,
 )
 
 from .craft_icons import season_emblem_pixmap
@@ -19,13 +20,16 @@ from .birthday_calendar import BirthdayCalendar
 from .location_picker import MapSelector
 from .route_map import RouteMapPanel
 from .schedule_time import ScheduleTime, game_minutes, game_time, install_wheel_guard
+from .social_circle_page import SocialCirclePage
 from .dialogue_templates import DialogueTemplateDialog
 from .game_connection import game_connection
+from meetcute_core.anchors import parse_studio_anchor
 from meetcute_core.dialogue_templates import MAX_DIALOGUES
 from meetcute_core.dialogue_keys import DAYS, build_trigger, describe_trigger, parse_trigger
 from meetcute_core.gift_reactions import is_gift_dialogue
-from .dialogue_tools import DialogueBoxPreview, EmotionBar, TriggerPicker, portrait_frames
+from .dialogue_tools import CodecDialogueBridge, DialogueBoxPreview, EmotionBar, TriggerPicker, portrait_frames
 from meetcute_core.local_templates import LocalTemplateError, project_dialogue_folder
+from meetcute_core.social_circle import serialize_social_circle
 from meetcute_core.validation import infer_legacy_gender
 
 
@@ -132,10 +136,18 @@ def connect_change(widget, callback):
 
 class IdentityPage(QWidget):
     changed = Signal()
+    contextChanged = Signal()
+    openDesignerRequested = Signal(str)
+
+    _SUBTAB_KEYS = ("profile", "social")
 
     def __init__(self):
         super().__init__()
         self.loading = False
+        self._social_dirty = False
+        self._project_file: Path | None = None
+        self._game_root: Path | None = None
+        self._last_birthday_summary = ""
         self.fields = {
             "name": line("What should the valley call them?", 64),
             "internal_name": line("NewCharacter", 64),
@@ -150,6 +162,8 @@ class IdentityPage(QWidget):
             "home_map": MapSelector(),
             "home_x": number(), "home_y": number(),
         }
+        for widget in self.fields.values():
+            widget.setMinimumWidth(0)
         for caption, gender in (("Woman", "Female"), ("Man", "Male"), ("Unspecified", "Undefined")):
             self.fields["gender"].addItem(caption, gender)
         self.fields["gender"].setCurrentIndex(2)
@@ -158,8 +172,19 @@ class IdentityPage(QWidget):
         self.fields["manners"].setToolTip("How Stardew Valley describes their politeness in social metadata (polite, neutral, or rude).")
         self.fields["social_anxiety"].setToolTip("How shy or outgoing Stardew Valley marks them in town social behavior (shy, neutral, or outgoing).")
         self.fields["optimism"].setToolTip("Their general outlook in Stardew Valley's character data (positive, neutral, or negative).")
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.subtabs = QTabWidget()
+        self.subtabs.setDocumentMode(True)
+        self.subtabs.setAccessibleName("About them tabs")
+        outer.addWidget(self.subtabs, 1)
+
+        self.profile_tab = QWidget()
+        root = QVBoxLayout(self.profile_tab)
+        root.setContentsMargins(0, 10, 0, 0)
         root.setSpacing(20)
         introduction = QHBoxLayout()
         introduction.setSpacing(20)
@@ -245,7 +270,7 @@ class IdentityPage(QWidget):
         introduction.addLayout(right, 1)
         profile, details = card()
         profile.setObjectName("profile")
-        profile.setMinimumWidth(240)
+        profile.setMinimumWidth(210)
         profile.setMaximumWidth(330)
         details.addWidget(label("CHARACTER CARD", "eyebrow"))
         self.portrait = ArtworkPreview("Add a portrait in Portraits & sprites", portrait=True, clickable=True)
@@ -275,6 +300,17 @@ class IdentityPage(QWidget):
         details.addWidget(self.profile_romance)
         right.addWidget(profile)
         right.addStretch()
+
+        self.social_circle = SocialCirclePage()
+        self.social_circle.setMinimumHeight(460)
+        self.social_circle.changed.connect(self._on_social_changed)
+        self.social_circle.contextChanged.connect(self.contextChanged)
+        self.social_circle.openDesignerRequested.connect(self.openDesignerRequested)
+
+        self.subtabs.addTab(self.profile_tab, "Profile")
+        self.subtabs.addTab(self.social_circle, "Social circle")
+        self.subtabs.currentChanged.connect(self._on_subtab_changed)
+
         self._update_season_icon(self.birthday.selected_season)
         accessible_names = {
             "name": "Display name",
@@ -295,6 +331,27 @@ class IdentityPage(QWidget):
             widget.setAccessibleName(accessible_names.get(key, key.replace("_", " ").capitalize()))
             connect_change(widget, self._change)
         self.birthday.date_changed.connect(self._change)
+
+    def active_subtab(self) -> str:
+        idx = self.subtabs.currentIndex()
+        return self._SUBTAB_KEYS[idx] if 0 <= idx < len(self._SUBTAB_KEYS) else "profile"
+
+    def set_active_subtab(self, tab: str) -> None:
+        key = str(tab or "").strip().casefold()
+        target = 1 if key == "social" else 0
+        if self.subtabs.currentIndex() != target:
+            self.subtabs.setCurrentIndex(target)
+
+    def _on_subtab_changed(self, _index: int) -> None:
+        if not self.loading:
+            self.contextChanged.emit()
+
+    def _on_social_changed(self) -> None:
+        if self.loading:
+            return
+        self._social_dirty = True
+        self.changed.emit()
+        self.contextChanged.emit()
 
     def _open_artwork(self):
         window = self.window()
@@ -356,9 +413,13 @@ class IdentityPage(QWidget):
         self.update_preview()
         if not self.loading:
             self.changed.emit()
+            birthday_summary = f"{self.birthday.selected_season.title()} {self.birthday.selected_day}"
+            if birthday_summary != self._last_birthday_summary:
+                self._last_birthday_summary = birthday_summary
+                self.contextChanged.emit()
 
     def update_preview(self):
-        data = self.dump()
+        data = self._dump_profile()
         self._validate_inline(data)
         name = data["name"].strip()
         tagline = data["tagline"].strip()
@@ -370,32 +431,139 @@ class IdentityPage(QWidget):
         self._update_season_icon(data["season"])
         self.profile_romance.setText("Adult · " + ("Open to romance" if data["romanceable"] else "Romance disabled"))
 
+    def _load_profile(self, source):
+        legacy_gender = infer_legacy_gender(source.get("pronouns"))
+        defaults = {**_IDENTITY_DEFAULTS, "gender": legacy_gender}
+        season = source.get("season") or "spring"
+        day = source.get("day") if type(source.get("day")) is int else 1
+        self.birthday.set_date(season, day)
+        for key, widget in self.fields.items():
+            raw = source.get(key, defaults[key])
+            if raw is None:
+                raw = defaults[key]
+            set_value(widget, raw)
+        self._last_birthday_summary = f"{self.birthday.selected_season.title()} {self.birthday.selected_day}"
+
     def load(self, data):
         self.loading = True
         try:
             source = data if isinstance(data, dict) else {}
-            legacy_gender = infer_legacy_gender(source.get("pronouns"))
-            defaults = {**_IDENTITY_DEFAULTS, "gender": legacy_gender}
-            season = source.get("season") or "spring"
-            day = source.get("day") if type(source.get("day")) is int else 1
-            self.birthday.set_date(season, day)
-            for key, widget in self.fields.items():
-                raw = source.get(key, defaults[key])
-                if raw is None:
-                    raw = defaults[key]
-                set_value(widget, raw)
+            self._load_profile(source)
+            self._social_dirty = False
+            self.social_circle.load_document(
+                {"character": deepcopy(source)},
+                project_file=self._project_file,
+                game_root=self._game_root,
+            )
         finally:
             self.loading = False
         self.update_preview()
 
-    def dump(self):
+    def load_document(self, document, *, project_file=None, game_root=None):
+        """Load both Profile and Social circle from a full project document without emitting changed."""
+        self.loading = True
+        try:
+            self._project_file = Path(project_file) if project_file else None
+            self._game_root = Path(game_root) if game_root else None
+            if isinstance(document, dict) and isinstance(document.get("character"), dict):
+                character = document["character"]
+                doc_arg = document
+            else:
+                character = document if isinstance(document, dict) else {}
+                doc_arg = {"character": character}
+            self._load_profile(character)
+            self._social_dirty = False
+            self.social_circle.load_document(
+                doc_arg,
+                project_file=self._project_file,
+                game_root=self._game_root,
+            )
+        finally:
+            self.loading = False
+        self.update_preview()
+
+    def _dump_profile(self):
         return {**{key: value(widget) for key, widget in self.fields.items()},
                 "season": self.birthday.selected_season, "day": self.birthday.selected_day}
+
+    def dump(self):
+        result = self._dump_profile()
+        if self._social_dirty:
+            result["relationships"] = serialize_social_circle(self.social_circle.links())
+        return result
+
+    def apply_to_character(self, character):
+        if isinstance(character, dict):
+            character.update(self._dump_profile())
+            if self._social_dirty:
+                self.social_circle.apply_to_character(character)
+
+    load_character = load
+    read_character = dump
+
+    def workspace_context_fragment(self) -> dict:
+        social_frag = self.social_circle.workspace_context_fragment()
+        return {
+            "subtab": self.active_subtab(),
+            "birthday_summary": f"{self.birthday.selected_season.title()} {self.birthday.selected_day}",
+            "social_circle_count": int(social_frag.get("social_circle_count", 0)),
+            "selected_social_npc": str(social_frag.get("selected_social_npc", "") or ""),
+        }
+
+    def focus_anchor(self, anchor) -> bool:
+        parsed = parse_studio_anchor(anchor) if isinstance(anchor, str) else anchor
+        if parsed is None or parsed.scheme != "social":
+            return False
+        if parsed.action == "profile" or parsed.subtab == "profile":
+            self.set_active_subtab("profile")
+            target = (parsed.target_id or "").strip()
+            if target:
+                if target in self.fields:
+                    self.fields[target].setFocus()
+                elif target in ("birthday", "season", "day"):
+                    self.birthday.setFocus()
+            return True
+        self.set_active_subtab("social")
+        return self.social_circle.focus_anchor(parsed)
+
+    def refresh_from_external_edit(self, document, *, project_file=None, game_root=None, receipt=None) -> None:
+        """Refresh Profile and Social circle after an AI/external edit without resetting tabs."""
+        prev_tab = self.active_subtab()
+        self.loading = True
+        try:
+            if project_file is not None:
+                self._project_file = Path(project_file)
+            if game_root is not None:
+                self._game_root = Path(game_root)
+            if isinstance(document, dict) and isinstance(document.get("character"), dict):
+                character = document["character"]
+                doc_arg = document
+            else:
+                character = document if isinstance(document, dict) else {}
+                doc_arg = {"character": character}
+            self._load_profile(character)
+            self._social_dirty = False
+            self.social_circle.refresh_from_external_edit(
+                doc_arg,
+                project_file=self._project_file,
+                game_root=self._game_root,
+                receipt=None,
+            )
+            self.set_active_subtab(prev_tab)
+            if isinstance(receipt, dict) and receipt.get("anchor"):
+                parsed = parse_studio_anchor(str(receipt["anchor"]))
+                if parsed is not None and parsed.scheme == "social":
+                    self.focus_anchor(parsed)
+        finally:
+            self.loading = False
+        self.update_preview()
+        self.contextChanged.emit()
 
 
 class DialoguePage(QWidget):
     """List/detail editor keeps entry identities stable while reordering or editing."""
     changed = Signal()
+    contextChanged = Signal()
 
     def __init__(self, project_window=None, *, gift_reactions=None):
         super().__init__()
@@ -449,6 +617,14 @@ class DialoguePage(QWidget):
         list_layout.addWidget(self.no_matches)
         self.list = QListWidget()
         self.list.setMinimumWidth(155)
+        self.list.setWordWrap(False)
+        self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setStyleSheet(
+            f"QListWidget::item {{ padding: 7px 14px 7px 10px; border: 1px solid transparent; border-radius: 4px; }}"
+            f"QListWidget::item:hover {{ background: {COLORS['hover']}; }}"
+            f"QListWidget::item:selected {{ background: {COLORS['selected']}; color: {COLORS['text']}; border: 1px solid {COLORS['cedar_button']}; }}"
+        )
         self.list.setAccessibleName("Everyday dialogue")
         list_layout.addWidget(self.list, 1)
         splitter.addWidget(list_panel)
@@ -459,6 +635,9 @@ class DialoguePage(QWidget):
                        "text": QPlainTextEdit()}
         content.addWidget(label("When they say it", "fieldLabel"))
         content.addWidget(self.fields["trigger"])
+        self.resort_notice = label("Also editable in Daily routine -> Special days -> Island Resort.", "hint", True)
+        self.resort_notice.hide()
+        content.addWidget(self.resort_notice)
         self.duplicate_warning = label("", "badge", True)
         self.duplicate_warning.setProperty("tone", "warning")
         self.duplicate_warning.setAccessibleName("Duplicate trigger warning")
@@ -471,13 +650,30 @@ class DialoguePage(QWidget):
         dialogue_tip = label("Put the cursor in a box and choose how they feel. New box continues in the next box.", "hint", True)
         dialogue_heading.addWidget(dialogue_tip, 1)
         content.addLayout(dialogue_heading)
-        self.fields["text"].setPlaceholderText("Hey, @. I was hoping I'd run into you today.")
+        self.fields["text"].setPlaceholderText("Hey, {Farmer}. I was hoping I'd run into you today.")
         self.fields["text"].setFixedHeight(96)
-        self.emotion_bar = EmotionBar(self.fields["text"])
-        content.addWidget(self.emotion_bar)
-        content.addWidget(self.fields["text"])
-        content.addWidget(label("In the game's dialogue box", "muted"))
+        self.fields["text"].setMinimumWidth(0)
+        self.emotion_bar = EmotionBar(self.fields["text"], human_mode=True, allow_next_talk=True)
         self.box = DialogueBoxPreview()
+        self.dialogue_codec = CodecDialogueBridge(
+            self.fields["text"],
+            self.emotion_bar,
+            self.box,
+            allow_next_talk=True,
+            on_canonical_changed=self.edit,
+            parent=self,
+        )
+        self.raw_code_toggle = self.dialogue_codec.raw_toggle
+        content.addWidget(self.emotion_bar)
+        content.addWidget(self.dialogue_codec.raw_banner)
+        content.addWidget(self.fields["text"])
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(6)
+        meta_row.addWidget(self.dialogue_codec.box_mood_summary, 1)
+        meta_row.addWidget(self.raw_code_toggle, 0, Qt.AlignmentFlag.AlignRight)
+        content.addLayout(meta_row)
+        content.addWidget(label("In the game's dialogue box", "muted"))
         content.addWidget(self.box)
         content.addStretch()
 
@@ -640,7 +836,10 @@ class DialoguePage(QWidget):
         self.loading = True
         self.example_prompt.setVisible(len(self.records) <= 1)
         self.list.clear()
-        self.list.addItems([self.title(record) for record in self.records])
+        for record in self.records:
+            caption = self.title(record)
+            self.list.addItem(caption)
+            self.list.item(self.list.count() - 1).setToolTip(caption)
         self.current = -1
         self.loading = False
         self._update_coverage()
@@ -662,35 +861,52 @@ class DialoguePage(QWidget):
         self.editor_stack.setCurrentIndex(1 if not self.records else 0)
         self._update_action_states()
         if enabled:
-            for key, widget in self.fields.items():
-                set_value(widget, self.records[index].get(key, ""))
+            record = self.records[index]
+            trigger = record.get("trigger", "")
+            self.fields["trigger"].set_value(trigger)
+            self.dialogue_codec.load_canonical(record.get("text", ""))
+            self.resort_notice.setVisible(str(trigger).strip().startswith("Resort"))
         else:
             self.fields["trigger"].set_value("")
-            self.fields["text"].clear()
+            self.dialogue_codec.load_canonical("")
+            self.resort_notice.hide()
+        self.dialogue_codec.set_enabled(enabled)
         self.loading = False
         self.emotion_bar.sync_active()
         self._update_duplicate_warning()
         self.update_preview(reset_page=True)
+        self.contextChanged.emit()
 
     def edit(self):
         if self.loading or self.current < 0:
             return
-        self.records[self.current].update({key: value(widget) for key, widget in self.fields.items()})
-        self.list.item(self.current).setText(self.title(self.records[self.current]))
+        trigger = self.fields["trigger"].value()
+        canonical = self.dialogue_codec.sync_from_editor()
+        self.records[self.current]["trigger"] = trigger
+        self.records[self.current]["text"] = canonical
+        self.resort_notice.setVisible(str(trigger).strip().startswith("Resort"))
+        caption = self.title(self.records[self.current])
+        item = self.list.item(self.current)
+        item.setText(caption)
+        item.setToolTip(caption)
         self._update_coverage()
         self._update_duplicate_warning()
         self.update_preview(cursor=self.fields["text"].textCursor().position())
         self.changed.emit()
+        self.contextChanged.emit()
 
     def _cursor_moved(self):
         if self.loading or self.current < 0:
             return
-        self.box.follow_cursor(self.fields["text"].toPlainText(), self.fields["text"].textCursor().position())
+        self.dialogue_codec.follow_cursor()
+
+    def canonical_text(self) -> str:
+        return self.dialogue_codec.canonical_text()
 
     def update_preview(self, *, reset_page=False, cursor=None):
         window = self.project_window
         name = window.document["character"].get("name", "") if window is not None and hasattr(window, "document") else ""
-        self.box.set_dialogue(value(self.fields["text"]), name=name, reset_page=reset_page, cursor=cursor)
+        self.dialogue_codec.update_preview(name=name, reset_page=reset_page, cursor_pos=cursor)
 
     def set_portrait(self, path):
         """Show the character's own expressions on the feeling buttons and in the box."""
@@ -809,6 +1025,94 @@ class DialoguePage(QWidget):
             rows.sort(key=lambda row: self._original_order.get(row.get("id"), len(self._original_order)))
         return rows
 
+    load_dialogues = load
+    read_dialogues = dump
+
+    def workspace_context_fragment(self) -> dict:
+        rec = self.records[self.current] if 0 <= self.current < len(self.records) else None
+        key = str(rec.get("trigger", "") or "") if rec is not None else ""
+        lbl = self.title(rec) if rec is not None else ""
+        return {
+            "selected_dialogue_key": key,
+            "selected_dialogue_label": lbl,
+            "dialogue_coverage": self.coverage_label.text(),
+        }
+
+    def focus_anchor(self, anchor) -> bool:
+        parsed = parse_studio_anchor(anchor) if isinstance(anchor, str) else anchor
+        if parsed is None or parsed.scheme != "dialogue" or parsed.subtab != "everyday":
+            return False
+        target = (parsed.target_id or "").strip()
+        if not target:
+            return True
+        if self.search.text():
+            with QSignalBlocker(self.search):
+                self.search.clear()
+            self.apply_filter()
+        folded = target.casefold()
+        match_idx = -1
+        for idx, rec in enumerate(self.records):
+            if str(rec.get("id", "")).strip().casefold() == folded or str(rec.get("trigger", "")).strip().casefold() == folded:
+                match_idx = idx
+                break
+        if match_idx < 0 and target.isdigit():
+            num = int(target)
+            if 0 <= num < len(self.records):
+                match_idx = num
+        if match_idx < 0:
+            return False
+        self.list.setCurrentRow(match_idx)
+        if self.isVisible():
+            self.fields["text"].setFocus()
+        return True
+
+    def refresh_from_external_edit(self, document, *, project_file=None, game_root=None, receipt=None) -> None:
+        """Refresh everyday dialogues after an external/AI edit preserving selection and scroll."""
+        prev_rec = self.records[self.current] if 0 <= self.current < len(self.records) else None
+        prev_id = str(prev_rec.get("id", "")) if prev_rec is not None else ""
+        prev_trigger = str(prev_rec.get("trigger", "")).strip().casefold() if prev_rec is not None else ""
+        prev_idx = self.current
+        prev_scroll = self.list.verticalScrollBar().value()
+
+        if project_file is not None:
+            self.set_project_file(Path(project_file))
+        character = document.get("character", {}) if isinstance(document, dict) and isinstance(document.get("character"), dict) else (document if isinstance(document, dict) else {})
+        raw_dialogues = character.get("dialogues", []) if isinstance(character, dict) else []
+        if not isinstance(raw_dialogues, list):
+            raw_dialogues = []
+
+        if self.gift_reactions is None:
+            self.records = deepcopy(raw_dialogues)
+        else:
+            self._original_order = {row.get("id"): i for i, row in enumerate(raw_dialogues) if isinstance(row, dict)}
+            self.records = [deepcopy(row) for row in raw_dialogues if isinstance(row, dict) and not is_gift_dialogue(row)]
+            if hasattr(self.gift_reactions, "refresh_from_external_edit"):
+                self.gift_reactions.refresh_from_external_edit(
+                    document,
+                    project_file=project_file,
+                    game_root=game_root,
+                    receipt=receipt,
+                )
+
+        restored = -1
+        if prev_id:
+            restored = next((i for i, r in enumerate(self.records) if str(r.get("id", "")) == prev_id), -1)
+        if restored < 0 and prev_trigger:
+            restored = next(
+                (i for i, r in enumerate(self.records) if str(r.get("trigger", "")).strip().casefold() == prev_trigger),
+                -1,
+            )
+        if restored < 0 and self.records:
+            restored = max(0, min(prev_idx if prev_idx >= 0 else 0, len(self.records) - 1))
+
+        self.refresh(restored if restored >= 0 else 0)
+        self.list.verticalScrollBar().setValue(prev_scroll)
+        if isinstance(receipt, dict) and receipt.get("anchor"):
+            parsed = parse_studio_anchor(str(receipt["anchor"]))
+            if parsed is not None and parsed.scheme == "dialogue" and parsed.subtab == "everyday":
+                self.focus_anchor(parsed)
+        self.contextChanged.emit()
+
 
 class _ScheduleTable(QTableWidget):
     """Schedule grid with borderless cell styling and a calm centered empty state."""
@@ -868,6 +1172,8 @@ class SchedulePage(QWidget):
         self.records = []
         self.loading = False
         self._widget_rows = {}
+        self.defer_map_until_visible = False
+        self._map_sync_deferred = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 8)
         root.setSpacing(6)
@@ -979,7 +1285,17 @@ class SchedulePage(QWidget):
         self._update_row_actions()
         self._sync_map()
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._map_sync_deferred:
+            self._map_sync_deferred = False
+            self._sync_map()
+
     def _sync_map(self):
+        if self.defer_map_until_visible and not self.isVisible():
+            self._map_sync_deferred = True
+            return
+        self._map_sync_deferred = False
         row = self.table.currentRow()
         if 0 <= row < len(self.records) and self._is_bed(self.records[row]):
             self.map_panel.show_bed(

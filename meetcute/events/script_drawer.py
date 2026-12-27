@@ -22,7 +22,6 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
-    QFontDatabase,
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
@@ -56,6 +55,7 @@ from meetcute_core.story import (
 from meetcute_core.story_compiler import compile_event, compile_event_pack
 from ..schedule_time import install_wheel_guard
 from ..skin import COLORS
+from ..theme import fixed_font
 from ..widgets import button, label
 from .icons import event_icon, event_icon_pixmap
 
@@ -96,9 +96,7 @@ _VERIFIED_1615_COMMANDS: tuple[tuple[str, str, str], ...] = (
 
 
 def _monospace_font(size: int = 12) -> QFont:
-    font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-    font.setPixelSize(size)
-    return font
+    return fixed_font(pixel_size=size)
 
 
 class _StardewScriptHighlighter(QSyntaxHighlighter):

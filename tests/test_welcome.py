@@ -30,7 +30,8 @@ class WelcomeTests(QtTestCase):
         self.library = self.folder / "MEETC#TE"
         self.projects = self.folder / "projects"
         self.enterContext(patch.dict(os.environ, {"MEETCUTE_LIBRARY": str(self.library),
-                                                  "MEETCUTE_PROJECTS": str(self.projects)}))
+                                                  "MEETCUTE_PROJECTS": str(self.projects),
+                                                  "MEETCUTE_CARD_CACHE": str(self.folder / "welcome_cards.json")}))
 
     def window(self, **options):
         window = MainWindow(**options)
@@ -52,7 +53,7 @@ class WelcomeTests(QtTestCase):
         window = self.window(show_welcome=True)
         self.assertIs(window.root_stack.currentWidget(), window.welcome)
         self.assertEqual([card.name.text() for card in window.welcome.cards], ["Mira"])
-        self.assertEqual(window.welcome.cards[0].progress.text(), "1 of 8 steps complete")
+        self.assertEqual(window.welcome.cards[0].progress.text(), "1 of 9 steps complete")
         self.assertTrue(window.welcome.empty.isHidden())
 
     def test_characters_in_the_projects_folder_are_listed_before_first_open(self):
@@ -350,6 +351,45 @@ class WelcomeTests(QtTestCase):
         window.resize(1100, 700)
         self.app.processEvents()
         self.assertEqual(window.welcome._columns, 2)
+
+    def test_deferred_welcome_refresh_skips_startup_scan_until_shown(self):
+        from meetcute.welcome_page import WelcomePage
+
+        self.character("Maren")
+        self.character("Alder")
+        host = self.window()
+
+        with patch("meetcute.welcome_page.project_card", side_effect=AssertionError("must not scan while deferred")):
+            deferred = WelcomePage(host, defer_refresh=True)
+            self.addCleanup(deferred.disconnect_signals)
+            self.addCleanup(deferred.deleteLater)
+            self.assertEqual(deferred.cards, [])
+            self.assertTrue(deferred._needs_refresh)
+
+        # Showing the deferred page triggers one refresh and clears _needs_refresh
+        with patch("meetcute.welcome_page.project_card", wraps=__import__("meetcute_core.library", fromlist=["project_card"]).project_card) as spy:
+            deferred.show()
+            self.app.processEvents()
+            self.assertFalse(deferred._needs_refresh)
+            self.assertEqual({card.name.text() for card in deferred.cards}, {"Maren", "Alder"})
+            first_count = spy.call_count
+            self.assertEqual(first_count, 2)
+            # Re-showing does not trigger a duplicate scan
+            deferred.hide()
+            deferred.show()
+            self.app.processEvents()
+            self.assertEqual(spy.call_count, first_count)
+
+        # Calling refresh() directly on a deferred page also clears _needs_refresh before show()
+        deferred2 = WelcomePage(host, defer_refresh=True)
+        self.addCleanup(deferred2.disconnect_signals)
+        self.addCleanup(deferred2.deleteLater)
+        deferred2.refresh()
+        self.assertFalse(deferred2._needs_refresh)
+        self.assertEqual({card.name.text() for card in deferred2.cards}, {"Maren", "Alder"})
+        with patch("meetcute.welcome_page.project_card", side_effect=AssertionError("already refreshed")):
+            deferred2.show()
+            self.app.processEvents()
 
 
 if __name__ == "__main__":

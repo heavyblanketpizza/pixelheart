@@ -7,15 +7,21 @@ from unittest.mock import patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PIL import Image
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QSettings, QUrl
 from PySide6.QtGui import QImage, QTextDocument
 from PySide6.QtWidgets import QApplication, QDialog
 
 from meetcute.app import MainWindow
 from meetcute.artwork_changes import ChangeDialog
-from meetcute.designer_artwork import build_event_artwork_prompt
+from meetcute.designer_artwork import build_custom_item_artwork_prompt, build_event_artwork_prompt
 from meetcute.designer_config import load_designer_config, save_designer_config
 from meetcute.theme import apply_theme
+from meetcute_core.custom_items import (
+    CustomItem,
+    parse_custom_items,
+    resolve_custom_item_path,
+    serialize_custom_items,
+)
 from meetcute_core.event_assets import (
     EventAssetPack,
     EventOutfit,
@@ -47,6 +53,16 @@ class ArtworkChatTests(QtTestCase):
         save_designer_config({"designer/provider": "off"})
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
+        settings = QSettings(str(Path(temporary.name) / "settings.ini"), QSettings.Format.IniFormat)
+        settings_patch = patch("meetcute.game_import.game_import_settings", return_value=settings)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+        env_patch = patch.dict(os.environ, {
+            "MEETCUTE_LIBRARY": str(Path(temporary.name) / "library"),
+            "MEETCUTE_PROJECTS": str(Path(temporary.name) / "projects"),
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.path = Path(temporary.name) / "first" / "character.json"
         self.window = MainWindow()
         self.panel = self.window.designer
@@ -451,3 +467,91 @@ class ArtworkChatTests(QtTestCase):
                 self.assertTrue(ok_uri)
                 focus_mock.assert_called_once_with(f"story:asset-fix:{unsupported}:{aid}:event:ev_1")
             self.assertEqual(self.panel.input.toPlainText(), "")
+
+    def test_custom_item_16x16_artwork_prompt_preview_apply_hash_collision_and_atomic_undo(self):
+        doc = new_project()
+        doc["character"]["name"] = "Maren"
+        doc["character"]["custom_items"] = serialize_custom_items([
+            CustomItem(
+                id="item_tea",
+                slug="silverleaf_tea",
+                display_name="Silverleaf Tea",
+                description="Steeped with crushed silverleaf needles and citrus peel.",
+                placeholder=True,
+                placeholder_description="Warm ceramic teacup with pale mint steam",
+            ),
+        ])
+        self.load(doc)
+
+        prompt = build_custom_item_artwork_prompt(doc, "item_tea")
+        self.assertIn("custom_item", prompt)
+        self.assertIn("Maren", prompt)
+        self.assertIn("Silverleaf Tea", prompt)
+        self.assertIn("silverleaf_tea", prompt)
+        self.assertIn("Warm ceramic teacup", prompt)
+
+        first_img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        first_img.paste((90, 175, 130, 255), (6, 8, 26, 28))
+        second_img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        second_img.paste((215, 135, 65, 255), (6, 8, 26, 28))
+
+        provider = scripted_images(
+            tool_reply(art_call("custom_item", asset_id="silverleaf_tea", prompt="Ceramic teacup", call_id="c1")),
+            text_reply("First icon ready."),
+            tool_reply(art_call("custom_item", asset_id="silverleaf_tea", prompt="Amber ceramic teacup", call_id="c2")),
+            text_reply("Second icon ready."),
+        )
+        provider.generate_image.side_effect = [encode_png(first_img), encode_png(second_img)]
+        self.panel.set_provider(provider)
+        self.panel.send("Generate a 16x16 icon for Silverleaf Tea")
+
+        k1, = self.panel._artwork_previews
+        self.assertIn('Apply to "Silverleaf Tea"', self.panel.transcript.toPlainText())
+        self.assertIn("Review pixel art", self.panel.transcript.toPlainText())
+        preview_img = self.panel.transcript.document().resource(
+            QTextDocument.ResourceType.ImageResource, QUrl(f"preview:{k1}"),
+        )
+        self.assertFalse(preview_img.isNull())
+        self.assertEqual(preview_img.width(), 16 * 8 + 24)
+
+        # Cancelled review writes nothing
+        with patch.object(QDialog, "exec", return_value=QDialog.DialogCode.Rejected) as rejected:
+            self.action(k1, "review")
+            rejected.assert_called_once()
+        self.assertFalse((self.path.parent / "custom_items").exists())
+
+        # Apply saves custom_items/silverleaf_tea.png, clears placeholder, and records 1 Undo step
+        before = self.window.project_history.history.undo_count
+        self.action(k1)
+        self.assertEqual(self.window.project_history.history.undo_count, before + 1)
+        items = parse_custom_items(self.window.document["character"].get("custom_items"))
+        self.assertEqual(items[0].sprite_ref, "custom_items/silverleaf_tea.png")
+        self.assertFalse(items[0].placeholder)
+        first_file = resolve_custom_item_path(self.path.parent, items[0].sprite_ref)
+        self.assertTrue(first_file.is_file())
+        with open_png(first_file.read_bytes()) as img:
+            self.assertEqual(img.size, (16, 16))
+        self.assertIn("item:silverleaf_tea", self.panel.transcript.toHtml())
+
+        # Second distinct apply writes a content-hash filename so Undo history's original PNG stays intact
+        self.panel.send("Try an amber ceramic teacup")
+        k2 = [k for k in self.panel._artwork_previews if k != k1][0]
+        self.action(k2)
+        items2 = parse_custom_items(self.window.document["character"].get("custom_items"))
+        self.assertNotEqual(items2[0].sprite_ref, "custom_items/silverleaf_tea.png")
+        self.assertTrue(str(items2[0].sprite_ref).startswith("custom_items/silverleaf_tea_"))
+        self.assertTrue(first_file.is_file())
+        second_file = resolve_custom_item_path(self.path.parent, items2[0].sprite_ref)
+        self.assertTrue(second_file.is_file())
+        self.assertNotEqual(first_file.read_bytes(), second_file.read_bytes())
+
+        # Undo restores first PNG ref; second Undo restores placeholder=True
+        self.assertTrue(self.window.project_history.undo())
+        self.assertEqual(
+            parse_custom_items(self.window.document["character"].get("custom_items"))[0].sprite_ref,
+            "custom_items/silverleaf_tea.png",
+        )
+        self.assertTrue(self.window.project_history.undo())
+        reverted = parse_custom_items(self.window.document["character"].get("custom_items"))[0]
+        self.assertTrue(reverted.placeholder)
+        self.assertIsNone(reverted.sprite_ref)

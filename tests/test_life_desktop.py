@@ -5,11 +5,10 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from copy import deepcopy
 from pathlib import Path
 import tempfile
-import unittest
 
 from PySide6.QtWidgets import QApplication
 
-from meetcute.app import MainWindow
+from meetcute.app import MainWindow, SECTION_INDEX
 from meetcute_core.life import COLLECTIONS, new_life_record, normalize_life
 from meetcute_core.projects import load_project
 from tests.qt_support import QtTestCase
@@ -40,12 +39,17 @@ class LifeEditorTests(QtTestCase):
             document["character"]["life"][kind] = [record]
         window.load_document(document)
         before = window.life.dump()
-        destinations = {"dialogues": window.dialogue_tabs, "spouse_dialogue": window.dialogue_tabs, "routines": window.schedule_tabs}
-        for kind, tabs in destinations.items():
+        for kind in ("dialogues", "spouse_dialogue", "routines"):
             with self.subTest(kind=kind):
                 editor = window.life.editors[kind]
                 window.life.open_issue(f"life.{kind}.0.name")
-                self.assertIs(tabs.currentWidget(), editor)
+                if kind == "routines":
+                    self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["schedule"])
+                    self.assertIs(window.stack.currentWidget(), window.routine)
+                    self.assertEqual(window.routine.mode(), "daily")
+                else:
+                    self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["dialogue"])
+                    self.assertIs(window.dialogue_tabs.currentWidget(), editor)
                 self.assertEqual(editor.current, 0)
         self.assertEqual(window.life.dump(), before)
         self.assertFalse(window.dirty)

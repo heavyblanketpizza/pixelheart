@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 from meetcute_core.birthdays import SEASONS as BIRTHDAY_SEASONS, birthdays_on, festivals_on
+from meetcute_core.custom_items import parse_custom_items, parse_custom_recipes, recipe_key_for
 from meetcute_core.event_assets import EventAssetError, EventAssetPack, parse_event_assets
 from meetcute_core.gift_reactions import dialogue_lines, reaction_lines
 from meetcute_core.life import COLLECTIONS, MOMENTS, new_conditions, normalize_life
+from meetcute_core.mail_quests import parse_mail_letters, parse_story_quests
+from meetcute_core.movies_festivals import parse_movie_tastes
+from meetcute_core.routine import ACTIVE_FESTIVAL_BY_ID, is_v2_routine, parse_routine, human_rule_summary
+from meetcute_core.social_circle import compile_friends_and_family, parse_social_circle, resolve_social_npc_id
 from meetcute_core.story import (
     ActorFx,
     ActorMotion,
@@ -41,7 +46,21 @@ MAX_STOPS = 40
 MAX_EVENTS = 30
 MAX_RULES = 30
 RULE_CAPTIONS = {"dialogues": "conditional line", "routines": "routine", "spouse_dialogue": "married life"}
-DETAIL_SECTIONS = ("full", "identity", "dialogue", "gifts", "routine", "events", "life")
+DETAIL_SECTIONS = (
+    "full",
+    "identity",
+    "dialogue",
+    "gifts",
+    "routine",
+    "events",
+    "life",
+    "movies",
+    "social",
+    "festivals",
+    "mail",
+    "quests",
+    "custom_items",
+)
 
 
 def _cut(text, limit):
@@ -199,7 +218,6 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
         if len(replies) > 1:
             lines.append(f"  {taste} replies · {_short_replies(replies)}")
 
-    from meetcute_core.routine import is_v2_routine, parse_routine, human_rule_summary
     if is_v2_routine(get("routine")):
         rpack = parse_routine(get("routine"))
         enabled_rules = [r for r in rpack.rules if r.enabled]
@@ -208,11 +226,21 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
         for rule in enabled_rules[:8]:
             anim_cnt = sum(1 for st in rule.stops if st.behavior_kind == "animation")
             anim_note = f", {anim_cnt} anim" if anim_cnt else ""
-            lines.append(f"  [{rule.resolved_schedule_key()}] {rule.name or human_rule_summary(rule)} · {_plural(len(rule.stops), 'stop')}{anim_note}")
+            lines.append(f"  [{rule.resolved_schedule_key() or rule.id}] {rule.name or human_rule_summary(rule)} · {_plural(len(rule.stops), 'stop')}{anim_note}")
         if len(enabled_rules) > 8:
             lines.append(f"  …and {len(enabled_rules) - 8} more schedules")
         if attending:
             lines.append("  Festivals attending: " + ", ".join(attending))
+        sd = rpack.special_days
+        sd_bits = []
+        if sd.passive_festival_dialogues:
+            sd_bits.append(f"{len(sd.passive_festival_dialogues)} passive festival lines")
+        if sd.resort_dialogues:
+            sd_bits.append(f"{len(sd.resort_dialogues)} resort lines")
+        if sd.green_rain_dialogue_y1 or sd.green_rain_dialogue_y2 or sd.green_rain_finished_dialogue:
+            sd_bits.append("Green Rain set")
+        if sd_bits:
+            lines.append("  Special days: " + " · ".join(sd_bits))
     else:
         stops = _rows(get("schedule"))
         lines.append(f"Daily routine ({_plural(len(stops), 'stop')}):")
@@ -256,6 +284,34 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
     if len(rules) > MAX_RULES:
         lines.append(f"  …and {len(rules) - MAX_RULES} more rules")
 
+    social_links = parse_social_circle(get("relationships"))
+    ff = compile_friends_and_family(social_links, self_npc_ids={str(get("internal_name") or "").strip()})
+    if social_links:
+        sample_npcs = ", ".join(list(ff.keys())[:5])
+        suffix = f" ({sample_npcs}{'…' if len(ff) > 5 else ''})" if sample_npcs else ""
+        lines.append(f"Social circle: {_plural(len(ff), 'villager')} in FriendsAndFamily{suffix}")
+
+    movies = parse_movie_tastes(get("movies"))
+    if not movies.is_empty:
+        m_bits = [_plural(len(movies.reactions), "reaction")]
+        if not movies.concessions.is_empty:
+            m_bits.append("concessions set")
+        if movies.invite_dialogue.strip():
+            m_bits.append("invite set")
+        lines.append("Movies: " + " · ".join(m_bits))
+
+    custom_items = parse_custom_items(get("custom_items"))
+    custom_recipes = parse_custom_recipes(get("custom_recipes"))
+    if custom_items or custom_recipes:
+        ph_cnt = sum(1 for item in custom_items if item.placeholder)
+        ph_note = f" ({ph_cnt} placeholder)" if ph_cnt else ""
+        lines.append(f"Signature items: {_plural(len(custom_items), 'item')}{ph_note} · {_plural(len(custom_recipes), 'recipe')}")
+
+    mail_letters = parse_mail_letters(get("mail"))
+    story_quests = parse_story_quests(get("quests"))
+    if mail_letters or story_quests:
+        lines.append(f"Letters & quests: {_plural(len(mail_letters), 'letter')} · {_plural(len(story_quests), 'quest')}")
+
     world_dict = world or {}
     world_locations = _rows(world_dict.get("locations"))
     places = [row for row in world_locations if row.get("internal_name") and not row.get("spouse_room")]
@@ -291,6 +347,9 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
     if len(text) > limit:
         text = text[:max(0, limit - 7)] + "…(more)"
     return text
+
+
+character_summary = summarize
 
 
 def _cue_summary(cue: Cue) -> str:
@@ -491,6 +550,15 @@ def _detail_identity(document: dict, character: dict) -> list[str]:
         lines.append("Places you designed: none")
     if spouse_rooms:
         lines.append("Spouse room: designed")
+    social_links = parse_social_circle(character.get("relationships"))
+    if social_links:
+        ff = compile_friends_and_family(social_links, self_npc_ids={str(get("internal_name") or "").strip()})
+        lines.append(f"Social circle ({len(social_links)} links, {len(ff)} exported to FriendsAndFamily):")
+        for lk in social_links:
+            nid = resolve_social_npc_id(lk) or lk.name
+            rel_txt = f"my {lk.game_relation}" if lk.game_relation else "plain friend"
+            exp_txt = "exported" if lk.export_to_game else "notes only"
+            lines.append(f"  {nid} · {lk.relation} ({rel_txt}) · {exp_txt}")
     artwork = document.get("artwork") if isinstance(document.get("artwork"), dict) else {}
     lines.append(f"Artwork: portrait {'yes' if artwork.get('portrait') else 'no'} · sprite {'yes' if artwork.get('sprite') else 'no'}")
     variants = artwork.get("variants") if isinstance(artwork.get("variants"), dict) else {}
@@ -535,13 +603,14 @@ def _detail_gifts(document: dict, character: dict) -> list[str]:
 
 
 def _detail_routine(character: dict) -> list[str]:
-    from meetcute_core.routine import is_v2_routine, parse_routine, human_rule_summary
     if is_v2_routine(character.get("routine")):
         rpack = parse_routine(character.get("routine"))
         lines = [f"Daily routine v2 ({_plural(len(rpack.rules), 'schedule')}):"]
         for rule in rpack.rules:
             status = "enabled" if rule.enabled else "disabled"
-            lines.append(f"  [{rule.resolved_schedule_key()}] {rule.name or human_rule_summary(rule)} · {status} ({_plural(len(rule.stops), 'stop')}):")
+            rkey = rule.resolved_schedule_key() or rule.id
+            goto_note = f" · GOTO {rule.goto_target}" if rule.goto_target else ""
+            lines.append(f"  [{rkey}] {rule.name or human_rule_summary(rule)} · {status} ({_plural(len(rule.stops), 'stop')}{goto_note}):")
             for st in rule.stops:
                 extra = []
                 if st.behavior_kind == "animation" and (st.animation_key or st.animation_clip_id):
@@ -753,6 +822,206 @@ def _detail_life(character: dict) -> list[str]:
     return lines
 
 
+def _detail_movies(character: dict) -> list[str]:
+    movies = parse_movie_tastes(character.get("movies"))
+    if movies.is_empty:
+        return ["Movies & concessions: (none)"]
+    lines = ["Movies & concessions:"]
+    if movies.invite_dialogue.strip():
+        lines.append(f"  Invite: {movies.invite_dialogue}")
+    if movies.spouse_invite_dialogue.strip():
+        lines.append(f"  Spouse invite: {movies.spouse_invite_dialogue}")
+    if movies.reject_movie_dialogue.strip():
+        lines.append(f"  Reject movie: {movies.reject_movie_dialogue}")
+    c = movies.concessions
+    if not c.is_empty:
+        lines.append(
+            f"  Concessions: loved={', '.join(c.loved) or 'none'} · "
+            f"liked={', '.join(c.liked) or 'none'} · disliked={', '.join(c.disliked) or 'none'}"
+        )
+    lines.append(f"  Reactions ({len(movies.reactions)}):")
+    for r in movies.reactions:
+        wl = f" [with {', '.join(r.whitelist)}]" if r.whitelist else ""
+        lines.append(f"    [{r.tag}] {r.response}{wl}")
+        if r.before_movie and r.before_movie.text:
+            lines.append(f"      before: {r.before_movie.text}")
+        if r.during_movie:
+            d_bits = []
+            if r.during_movie.text:
+                d_bits.append(r.during_movie.text)
+            if r.during_movie.script:
+                d_bits.append(f"script={r.during_movie.script}")
+            if r.during_movie.response_point:
+                d_bits.append(f"cue={r.during_movie.response_point}")
+            if d_bits:
+                lines.append("      during: " + " · ".join(d_bits))
+        if r.after_movie and r.after_movie.text:
+            lines.append(f"      after: {r.after_movie.text}")
+    return lines
+
+
+def _detail_social(character: dict) -> list[str]:
+    links = parse_social_circle(character.get("relationships"))
+    if not links:
+        return ["Social circle (FriendsAndFamily): (none)"]
+    lines = [f"Social circle ({_plural(len(links), 'link')}):"]
+    for lk in links:
+        nid = resolve_social_npc_id(lk) or lk.name
+        rel_txt = f"my {lk.game_relation}" if lk.game_relation else "plain friend"
+        exp_txt = "exported" if lk.export_to_game else "notes only"
+        note = f" — {lk.description}" if lk.description.strip() else ""
+        lines.append(f"  {nid} · {lk.relation} ({rel_txt}) · {exp_txt}{note}")
+    return lines
+
+
+def _detail_festivals(character: dict) -> list[str]:
+    if not is_v2_routine(character.get("routine")):
+        return ["Festivals & special days: (none configured; routine is still v1)"]
+    rpack = parse_routine(character.get("routine"))
+    attending = [(fid, fe) for fid, fe in rpack.festivals.items() if fe.attends]
+    lines = [f"Festivals & special days ({len(attending)}/8 active festivals attended):"]
+    for fid, fe in attending:
+        fdef = ACTIVE_FESTIVAL_BY_ID.get(fid)
+        fname = f"{fdef.name} ({fid})" if fdef else fid
+        lines.append(f"  {fname}{' [Y2 override]' if fe.year2_override else ''}:")
+        year_plans = (("Y1", fe.year1), ("Y2", fe.year2)) if fe.year2_override else (("Y1", fe.year1),)
+        for y_label, plan in year_plans:
+            if plan.setup is not None:
+                lines.append(f"    {y_label} Set-Up: ({plan.setup.x}, {plan.setup.y}) facing {plan.setup.facing} ({len(plan.setup.staging)} staging)")
+            if plan.main_event is not None:
+                lines.append(f"    {y_label} MainEvent: ({plan.main_event.x}, {plan.main_event.y}) facing {plan.main_event.facing}")
+            if plan.dialogue:
+                lines.append(f"    {y_label} dialogue: {plan.dialogue}")
+            if plan.spouse_dialogue:
+                lines.append(f"    {y_label} spouse: {plan.spouse_dialogue}")
+            if plan.roommate_dialogue:
+                lines.append(f"    {y_label} roommate: {plan.roommate_dialogue}")
+            for ek, ev in sorted(plan.extra_dialogue.items()):
+                lines.append(f"    {y_label} {ek}: {ev}")
+    sd = rpack.special_days
+    lines.append(
+        f"  Settings: FlowerDanceCanDance={sd.flower_dance_can_dance if sd.flower_dance_can_dance is not None else 'auto'} · "
+        f"WinterStarParticipant={sd.winter_star_participant} · CanVisitIsland={sd.can_visit_island}"
+    )
+    if sd.winter_star_gifts:
+        lines.append("  Winter Star gifts: " + ", ".join(sd.winter_star_gifts))
+    for lbl, val in (
+        ("FlowerDance_Accept", sd.flower_dance_accept),
+        ("FlowerDance_Accept_Spouse", sd.flower_dance_accept_spouse),
+        ("FlowerDance_Decline", sd.flower_dance_decline),
+        ("WinterStar_GiveGift_Before", sd.winter_star_give_before),
+        ("WinterStar_GiveGift_After", sd.winter_star_give_after),
+        ("WinterStar_ReceiveGift", sd.winter_star_receive_gift),
+        ("GreenRain", sd.green_rain_dialogue_y1),
+        ("GreenRain_2", sd.green_rain_dialogue_y2),
+        ("GreenRainFinished", sd.green_rain_finished_dialogue),
+        ("Patio", sd.patio_dialogue),
+    ):
+        if val:
+            lines.append(f"  {lbl}: {val}")
+    for k, v in sorted(sd.resort_dialogues.items()):
+        lines.append(f"  {k}: {v}")
+    for k, v in sorted(sd.passive_festival_dialogues.items()):
+        lines.append(f"  {k}: {v}")
+    return lines
+
+
+def _detail_mail(character: dict) -> list[str]:
+    letters = parse_mail_letters(character.get("mail"))
+    if not letters:
+        return ["Mailbox letters: (none)"]
+    lines = [f"Mailbox letters ({len(letters)}):"]
+    for lt in letters:
+        att = lt.attachment
+        att_s = att.kind
+        if att.kind == "item":
+            att_s = f"item:{att.item_id}x{att.count}"
+        elif att.kind in ("cooking_recipe", "crafting_recipe"):
+            att_s = f"{att.kind}:{att.recipe_name}"
+        elif att.kind == "money":
+            att_s = f"money:{att.money}" + (f"-{att.money_max}" if att.money_max > att.money else "")
+        elif att.kind == "quest":
+            att_s = f"quest:{att.quest_id}{' (immediate)' if att.immediate_quest else ''}"
+        elif att.kind == "conversation_topic":
+            att_s = f"topic:{att.topic_id} ({att.topic_days}d)"
+        tr = lt.trigger
+        tr_s = tr.kind
+        if tr.kind == "hearts":
+            tr_s = f"{tr.hearts}+ hearts"
+        elif tr.kind == "event":
+            tr_s = f"after event {tr.event_id}"
+        elif tr.kind == "season_day":
+            tr_s = f"{tr.season} {tr.day} (Y{tr.min_year}+)"
+        delivery = "same-day" if tr.send_same_day else "next-morning"
+        lines.append(
+            f"  [{lt.slug}] {lt.title or '(untitled)'} · {'enabled' if lt.enabled else 'disabled'} · "
+            f"bg={lt.background} · color={lt.text_color} · att={att_s} · trigger={tr_s} ({delivery})"
+        )
+        lines.append(f"    body: {lt.body}")
+    return lines
+
+
+def _detail_quests(character: dict) -> list[str]:
+    quests = parse_story_quests(character.get("quests"))
+    if not quests:
+        return ["Story quests: (none)"]
+    lines = [f"Story quests ({len(quests)}):"]
+    for q in quests:
+        lines.append(
+            f"  [{q.slug}] {q.title or '(untitled)'} · {q.quest_type} · {'enabled' if q.enabled else 'disabled'} · "
+            f"start={q.start_mode} · reward={q.money_reward}g"
+        )
+        lines.append(f"    objective: {q.objective}")
+        if q.description:
+            lines.append(f"    description: {q.description}")
+        if q.target_item_id:
+            lines.append(f"    target: npc={q.target_npc} · item={q.target_item_id} x{q.count}")
+        elif q.target_location:
+            lines.append(f"    target: location={q.target_location}")
+        elif q.target_monster:
+            lines.append(f"    target: monster={q.target_monster} x{q.count}")
+        elif q.target_building:
+            lines.append(f"    target: building={q.target_building}")
+        if q.reaction_text:
+            lines.append(f"    reaction: {q.reaction_text}")
+    return lines
+
+
+def _detail_custom_items(character: dict) -> list[str]:
+    items = parse_custom_items(character.get("custom_items"))
+    recipes = parse_custom_recipes(character.get("custom_recipes"))
+    if not items and not recipes:
+        return ["Signature items & recipes: (none)"]
+    lines = [f"Signature items ({len(items)}):"]
+    items_by_id = {it.id: it for it in items}
+    items_by_slug = {it.slug: it for it in items}
+    for it in items:
+        art = f"placeholder ({it.placeholder_description or 'needs 16x16 PNG'})" if it.placeholder else "ready 16x16"
+        taste = f" · gift={it.gift_taste}" if it.gift_taste else ""
+        buff_s = ""
+        if it.buffs:
+            attrs = ", ".join(f"{k}:{v:g}" for b in it.buffs for k, v in b.attributes)
+            if attrs:
+                buff_s = f" · buffs=[{attrs}]"
+        lines.append(
+            f"  [{it.slug}] {it.display_name} (id: {it.id}) · {it.item_type} cat={it.category} · "
+            f"{it.price}g · edibility={it.edibility} · {art}{taste}{buff_s}"
+        )
+        if it.description:
+            lines.append(f"    desc: {it.description}")
+    if recipes:
+        lines.append(f"Custom recipes ({len(recipes)}):")
+        for r in recipes:
+            it = items_by_id.get(r.item_id) or items_by_slug.get(r.item_id)
+            rkey = recipe_key_for(r, it)
+            ings = ", ".join(f"{iid}x{qty}" for iid, qty in r.ingredients)
+            lines.append(
+                f"  [{r.recipe_kind}] {rkey} -> {it.slug if it else r.item_id} x{r.yield_count} · "
+                f"unlock={r.unlock_mode} · ingredients: {ings}"
+            )
+    return lines
+
+
 def summarize_detail(document: dict, *, section: str = "full", limit: int = 40000) -> str:
     """Full, un-truncated character details for one section or the whole character."""
     document = document if isinstance(document, dict) else {}
@@ -764,9 +1033,19 @@ def summarize_detail(document: dict, *, section: str = "full", limit: int = 4000
         "routine": lambda: _detail_routine(character),
         "events": lambda: _detail_events(document, character),
         "life": lambda: _detail_life(character),
+        "movies": lambda: _detail_movies(character),
+        "social": lambda: _detail_social(character),
+        "festivals": lambda: _detail_festivals(character),
+        "mail": lambda: _detail_mail(character),
+        "quests": lambda: _detail_quests(character),
+        "custom_items": lambda: _detail_custom_items(character),
     }
     if section == "full":
-        blocks = ["\n".join(builders[key]()) for key in ("identity", "dialogue", "gifts", "routine", "events", "life")]
+        full_order = (
+            "identity", "dialogue", "gifts", "routine", "events", "life",
+            "movies", "social", "festivals", "mail", "quests", "custom_items",
+        )
+        blocks = ["\n".join(builders[key]()) for key in full_order]
         text = "\n\n".join(blocks)
     elif section in builders:
         text = "\n".join(builders[section]())

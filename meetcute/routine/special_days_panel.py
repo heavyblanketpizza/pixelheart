@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
-    QPlainTextEdit,
+    QListWidget,
+    QListWidgetItem,
     QScrollArea,
     QSizePolicy,
     QSpinBox,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from meetcute_core.dialogue_codec import clean_story_snippet
 from meetcute_core.locations import VANILLA_LOCATIONS
 from meetcute_core.routine import (
     FACINGS,
@@ -33,6 +35,7 @@ from meetcute_core.routine import (
     RoutinePack,
     SpecialDaysPlan,
 )
+from .daily_panel import CodecDialogueEdit
 from ..location_picker import MapSelector
 from ..schedule_time import install_wheel_guard
 from ..skin import COLORS
@@ -47,8 +50,11 @@ _RESORT_KEY_PRESETS: tuple[tuple[str, str], ...] = (
     ("Resort_Chair", "Lounging on a beach chair"),
     ("Resort_Bar", "Visiting Gus's beach bar"),
     ("Resort_Towel", "Lying on a beach towel"),
+    ("Resort_Umbrella", "Under a beach umbrella"),
+    ("Resort_Dance", "Dancing at the resort"),
     ("Resort_Wander", "Strolling around the resort"),
 )
+_RESORT_LABEL_BY_KEY: dict[str, str] = dict(_RESORT_KEY_PRESETS)
 
 _ISLAND_MODES: tuple[tuple[str, str], ...] = (
     ("Auto (Stardew default)", "auto"),
@@ -92,13 +98,7 @@ def _wrap_card_labels(container: QWidget) -> None:
         lbl.setMinimumWidth(0)
 
 
-def _dialogue_box(placeholder: str, height: int = 62) -> QPlainTextEdit:
-    box = QPlainTextEdit()
-    box.setPlaceholderText(placeholder)
-    box.setFixedHeight(height)
-    box.setMinimumWidth(0)
-    box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-    return box
+_SPECIAL_TAB_KEYS: tuple[str, ...] = ("green_rain", "resort", "homes")
 
 
 class SpecialDaysPanel(QWidget):
@@ -120,6 +120,7 @@ class SpecialDaysPanel(QWidget):
         self._character: dict[str, Any] = {}
         self._outfit_frame_counts: dict[str, int] = {}
         self._extra_locations: dict[str, str] = {}
+        self._selected_resort_key: str = "Resort"
 
         self._build_ui()
 
@@ -169,12 +170,37 @@ class SpecialDaysPanel(QWidget):
         return sc
 
     def _select_tab(self, idx: int) -> None:
-        self.tab_stack.setCurrentIndex(idx)
+        clamped = max(0, min(len(self._tab_btns) - 1, int(idx)))
+        self.tab_stack.setCurrentIndex(clamped)
         for i, b in enumerate(self._tab_btns):
             with QSignalBlocker(b):
-                b.setChecked(i == idx)
-        if idx == 1:
+                b.setChecked(i == clamped)
+        if clamped == 1:
             self.mapPreviewRequested.emit("IslandSouth", 17, 25, "summer")
+
+    def current_tab_index(self) -> int:
+        return self.tab_stack.currentIndex()
+
+    def current_tab_key(self) -> str:
+        idx = self.tab_stack.currentIndex()
+        return _SPECIAL_TAB_KEYS[idx] if 0 <= idx < len(_SPECIAL_TAB_KEYS) else "green_rain"
+
+    def select_tab_by_key(self, key: str) -> bool:
+        low = (key or "").strip().lower()
+        if low in _SPECIAL_TAB_KEYS:
+            self._select_tab(_SPECIAL_TAB_KEYS.index(low))
+            return True
+        return False
+
+    def set_portraits(self, frames: list) -> None:
+        for comp in (
+            self.gr_y1_composer,
+            self.gr_y2_composer,
+            self.gr_after_composer,
+            self.resort_dialogue_composer,
+            self.patio_dialogue_composer,
+        ):
+            comp.set_portraits(frames)
 
     def _build_green_rain_tab(self) -> QWidget:
         host = QWidget()
@@ -198,24 +224,74 @@ class SpecialDaysPanel(QWidget):
         self.green_rain_rule_btn.setMinimumWidth(0)
         gr_lay.addWidget(self.green_rain_rule_btn)
 
-        gr_lay.addWidget(label("Year 1 Green Rain line", "fieldLabel", True))
-        self.gr_y1_edit = _dialogue_box("What they say during the mysterious Year 1 Green Rain…")
-        self.gr_y1_edit.textChanged.connect(self._on_special_edited)
-        gr_lay.addWidget(self.gr_y1_edit)
+        gr_seg_row = QHBoxLayout()
+        gr_seg_row.setContentsMargins(0, 2, 0, 0)
+        gr_seg_row.setSpacing(4)
+        self._gr_occ_group = QButtonGroup(self)
+        self._gr_occ_btns: list[QToolButton] = []
+        for idx, caption in enumerate(("Year 1", "Year 2+", "Day after")):
+            tb = QToolButton()
+            tb.setText(caption)
+            tb.setCheckable(True)
+            tb.setChecked(idx == 0)
+            tb.setObjectName("painterToggle")
+            tb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+            tb.setStyleSheet(
+                "QToolButton#painterToggle { min-height: 20px; max-height: 24px; padding: 1px 4px; font-size: 11px; }"
+            )
+            tb.clicked.connect(lambda _=False, i=idx: self._select_green_rain_slot(i))
+            self._gr_occ_group.addButton(tb)
+            self._gr_occ_btns.append(tb)
+            gr_seg_row.addWidget(tb, 1)
+        gr_lay.addLayout(gr_seg_row)
 
-        gr_lay.addWidget(label("Year 2+ Green Rain line", "fieldLabel", True))
-        self.gr_y2_edit = _dialogue_box("What they say during Green Rain in Year 2 and onward…")
-        self.gr_y2_edit.textChanged.connect(self._on_special_edited)
-        gr_lay.addWidget(self.gr_y2_edit)
+        self.gr_dialogue_stack = QStackedWidget()
+        self.gr_dialogue_stack.setMinimumWidth(0)
 
-        gr_lay.addWidget(label("Day after Green Rain line", "fieldLabel", True))
-        self.gr_after_edit = _dialogue_box("What they say the morning after Green Rain clears…")
-        self.gr_after_edit.textChanged.connect(self._on_special_edited)
-        gr_lay.addWidget(self.gr_after_edit)
+        self.gr_y1_composer = CodecDialogueEdit(
+            "What they say during the mysterious Year 1 Green Rain…",
+            height=74,
+            accessible_name="Year 1 Green Rain dialogue",
+        )
+        self.gr_y1_composer.canonicalChanged.connect(self._on_special_edited)
+        self.gr_y1_edit = self.gr_y1_composer.editor
+
+        self.gr_y2_composer = CodecDialogueEdit(
+            "What they say during Green Rain in Year 2 and onward…",
+            height=74,
+            accessible_name="Year 2 Green Rain dialogue",
+        )
+        self.gr_y2_composer.canonicalChanged.connect(self._on_special_edited)
+        self.gr_y2_edit = self.gr_y2_composer.editor
+
+        self.gr_after_composer = CodecDialogueEdit(
+            "What they say the morning after Green Rain clears…",
+            height=74,
+            accessible_name="Day after Green Rain dialogue",
+        )
+        self.gr_after_composer.canonicalChanged.connect(self._on_special_edited)
+        self.gr_after_edit = self.gr_after_composer.editor
+
+        for comp in (self.gr_y1_composer, self.gr_y2_composer, self.gr_after_composer):
+            self.gr_dialogue_stack.addWidget(comp)
+        gr_lay.addWidget(self.gr_dialogue_stack)
 
         root.addWidget(self.green_rain_card)
         root.addStretch(1)
         return host
+
+    def _select_green_rain_slot(self, idx: int) -> None:
+        clamped = max(0, min(2, int(idx)))
+        self.gr_dialogue_stack.setCurrentIndex(clamped)
+        for i, btn in enumerate(self._gr_occ_btns):
+            with QSignalBlocker(btn):
+                btn.setChecked(i == clamped)
+
+    def _sync_green_rain_dots(self) -> None:
+        base_labels = ("Year 1", "Year 2+", "Day after")
+        composers = (self.gr_y1_composer, self.gr_y2_composer, self.gr_after_composer)
+        for btn, base, comp in zip(self._gr_occ_btns, base_labels, composers):
+            btn.setText(f"{base} ·" if comp.canonical_text().strip() else base)
 
     def _build_resort_tab(self) -> QWidget:
         host = QWidget()
@@ -265,42 +341,50 @@ class SpecialDaysPanel(QWidget):
         resort_actions.addWidget(self.beach_sprites_btn, 1)
         res_lay.addLayout(resort_actions)
 
-        res_lay.addWidget(label("Resort dialogue lines", "fieldLabel", True))
+        res_lay.addWidget(label("Resort dialogue occasions", "fieldLabel", True))
+
+        self.resort_list = QListWidget()
+        self.resort_list.setMinimumWidth(0)
+        self.resort_list.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.resort_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.resort_list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.resort_list.setMinimumHeight(132)
+        self.resort_list.setMaximumHeight(176)
+        self.resort_list.setAccessibleName("Ginger Island Resort dialogue occasions")
+        self.resort_list.currentItemChanged.connect(self._on_resort_occasion_selected)
+        res_lay.addWidget(self.resort_list)
+
+        self.resort_selected_lbl = label("General Resort greeting", "fieldLabel", True)
+        res_lay.addWidget(self.resort_selected_lbl)
+
+        self.resort_dialogue_composer = CodecDialogueEdit(
+            "What they say during this Island Resort moment…",
+            height=72,
+            accessible_name="Selected Resort occasion dialogue",
+        )
+        self.resort_dialogue_composer.canonicalChanged.connect(self._on_resort_dialogue_edited)
+        self.resort_dialogue_edit = self.resort_dialogue_composer.editor
+        res_lay.addWidget(self.resort_dialogue_composer)
+
+        custom_row = QHBoxLayout()
+        custom_row.setSpacing(6)
         self.resort_key_combo = _shrinkable_combo(QComboBox())
         self.resort_key_combo.setEditable(True)
         for key, desc in _RESORT_KEY_PRESETS:
-            self.resort_key_combo.addItem(f"{key} — {desc}", key)
+            self.resort_key_combo.addItem(f"{desc} ({key})", key)
         install_wheel_guard(self.resort_key_combo)
-        res_lay.addWidget(self.resort_key_combo)
-
-        rd_btns = QHBoxLayout()
-        rd_btns.setSpacing(6)
+        custom_row.addWidget(self.resort_key_combo, 1)
         self.add_resort_dlg_btn = QToolButton()
         self.add_resort_dlg_btn.setText("+ Add")
         self.add_resort_dlg_btn.setObjectName("painterToggle")
         self.add_resort_dlg_btn.clicked.connect(self._add_resort_dialogue)
-        rd_btns.addWidget(self.add_resort_dlg_btn)
+        custom_row.addWidget(self.add_resort_dlg_btn)
         self.del_resort_dlg_btn = QToolButton()
-        self.del_resort_dlg_btn.setText("Remove")
+        self.del_resort_dlg_btn.setText("Clear")
         self.del_resort_dlg_btn.setObjectName("painterToggle")
         self.del_resort_dlg_btn.clicked.connect(self._remove_resort_dialogue)
-        rd_btns.addWidget(self.del_resort_dlg_btn)
-        rd_btns.addStretch(1)
-        res_lay.addLayout(rd_btns)
-
-        self.resort_table = QTableWidget(0, 2)
-        self.resort_table.setMinimumWidth(0)
-        self.resort_table.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.resort_table.setHorizontalHeaderLabels(["Occasion", "Line"])
-        self.resort_table.horizontalHeader().setMinimumSectionSize(48)
-        self.resort_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        self.resort_table.setColumnWidth(0, 118)
-        self.resort_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.resort_table.verticalHeader().setVisible(False)
-        self.resort_table.setMinimumHeight(130)
-        self.resort_table.setMaximumHeight(240)
-        self.resort_table.itemChanged.connect(self._on_resort_table_changed)
-        res_lay.addWidget(self.resort_table)
+        custom_row.addWidget(self.del_resort_dlg_btn)
+        res_lay.addLayout(custom_row)
 
         root.addWidget(self.resort_card)
         root.addStretch(1)
@@ -440,9 +524,14 @@ class SpecialDaysPanel(QWidget):
         self.open_patio_btn.setMinimumWidth(0)
         home_lay.addWidget(self.open_patio_btn)
 
-        self.patio_dialogue_edit = _dialogue_box("What they say when hanging out on their outdoor spouse patio…")
-        self.patio_dialogue_edit.textChanged.connect(self._on_special_edited)
-        home_lay.addWidget(self.patio_dialogue_edit)
+        self.patio_dialogue_composer = CodecDialogueEdit(
+            "What they say when hanging out on their outdoor spouse patio…",
+            height=68,
+            accessible_name="Spouse patio dialogue",
+        )
+        self.patio_dialogue_composer.canonicalChanged.connect(self._on_special_edited)
+        self.patio_dialogue_edit = self.patio_dialogue_composer.editor
+        home_lay.addWidget(self.patio_dialogue_composer)
 
         root.addWidget(self.home_card)
         root.addStretch(1)
@@ -482,12 +571,10 @@ class SpecialDaysPanel(QWidget):
                 _set_tone(self.green_rain_status, "info")
                 self.green_rain_rule_btn.setText("+ Create Year 1 schedule")
 
-            with QSignalBlocker(self.gr_y1_edit):
-                self.gr_y1_edit.setPlainText(sd.green_rain_dialogue_y1)
-            with QSignalBlocker(self.gr_y2_edit):
-                self.gr_y2_edit.setPlainText(sd.green_rain_dialogue_y2)
-            with QSignalBlocker(self.gr_after_edit):
-                self.gr_after_edit.setPlainText(sd.green_rain_finished_dialogue)
+            self.gr_y1_composer.set_canonical_text(sd.green_rain_dialogue_y1)
+            self.gr_y2_composer.set_canonical_text(sd.green_rain_dialogue_y2)
+            self.gr_after_composer.set_canonical_text(sd.green_rain_finished_dialogue)
+            self._sync_green_rain_dots()
 
             cvi = (sd.can_visit_island or "auto").strip()
             with QSignalBlocker(self.island_mode_combo), QSignalBlocker(self.island_custom_edit):
@@ -505,7 +592,7 @@ class SpecialDaysPanel(QWidget):
                     self.island_custom_edit.setText(cvi)
 
             self._update_beach_badge()
-            self._populate_resort_table(sd.resort_dialogues)
+            self._populate_resort_list(sd.resort_dialogues)
 
             h_map = self._character.get("home_map") or "Town"
             h_x = self._character.get("home_x", 32)
@@ -518,8 +605,7 @@ class SpecialDaysPanel(QWidget):
             self._populate_extra_homes_table(sd.extra_homes)
             self._populate_replacements_table(pack.location_replacements)
 
-            with QSignalBlocker(self.patio_dialogue_edit):
-                self.patio_dialogue_edit.setPlainText(sd.patio_dialogue)
+            self.patio_dialogue_composer.set_canonical_text(sd.patio_dialogue)
         finally:
             self._loading = False
 
@@ -556,14 +642,50 @@ class SpecialDaysPanel(QWidget):
             self.beach_badge.setText(f"Beach sprite sheet ready ({beach_frames} frames)")
             _set_tone(self.beach_badge, "success")
 
-    def _populate_resort_table(self, dialogues: Mapping[str, str]) -> None:
-        with QSignalBlocker(self.resort_table):
-            self.resort_table.setRowCount(0)
-            for key, text in sorted(dialogues.items()):
-                r = self.resort_table.rowCount()
-                self.resort_table.insertRow(r)
-                self.resort_table.setItem(r, 0, QTableWidgetItem(key))
-                self.resort_table.setItem(r, 1, QTableWidgetItem(text))
+    def _resort_row_text(self, key: str, raw_line: str) -> str:
+        friendly = _RESORT_LABEL_BY_KEY.get(key, key)
+        snippet = clean_story_snippet(raw_line, max_len=46)
+        if snippet:
+            return f"{friendly} · {snippet}"
+        return f"{friendly} · (empty)"
+
+    def _populate_resort_list(self, dialogues: Mapping[str, str]) -> None:
+        ordered_keys: list[str] = [key for key, _desc in _RESORT_KEY_PRESETS]
+        for extra_key in sorted(dialogues.keys()):
+            if extra_key not in ordered_keys:
+                ordered_keys.append(extra_key)
+        if self._selected_resort_key not in ordered_keys:
+            self._selected_resort_key = ordered_keys[0] if ordered_keys else "Resort"
+
+        selected_row = 0
+        with QSignalBlocker(self.resort_list):
+            self.resort_list.clear()
+            for idx, key in enumerate(ordered_keys):
+                raw_line = dialogues.get(key, "")
+                item = QListWidgetItem(self._resort_row_text(key, raw_line))
+                item.setData(Qt.ItemDataRole.UserRole, key)
+                item.setToolTip(f"{_RESORT_LABEL_BY_KEY.get(key, key)} ({key})")
+                self.resort_list.addItem(item)
+                if key == self._selected_resort_key:
+                    selected_row = idx
+            if self.resort_list.count() > 0:
+                self.resort_list.setCurrentRow(selected_row)
+        self._load_selected_resort_editor(dialogues)
+
+    def _load_selected_resort_editor(self, dialogues: Mapping[str, str]) -> None:
+        key = self._selected_resort_key or "Resort"
+        friendly = _RESORT_LABEL_BY_KEY.get(key, key)
+        self.resort_selected_lbl.setText(f"{friendly} ({key})")
+        self.resort_dialogue_composer.set_canonical_text(dialogues.get(key, ""))
+
+    def _on_resort_occasion_selected(self, current: QListWidgetItem | None, _prev: QListWidgetItem | None) -> None:
+        if self._loading or current is None:
+            return
+        key = str(current.data(Qt.ItemDataRole.UserRole) or "").strip()
+        if not key:
+            return
+        self._selected_resort_key = key
+        self._load_selected_resort_editor(self._pack.special_days.resort_dialogues)
 
     def _make_location_combo(self, current: str) -> QComboBox:
         combo = _shrinkable_combo(QComboBox(), 4)
@@ -706,54 +828,64 @@ class SpecialDaysPanel(QWidget):
             return
         mode = self.island_mode_combo.currentData()
         cvi = (self.island_custom_edit.text().strip() or "auto") if mode == "__custom__" else str(mode or "auto")
+        self._sync_green_rain_dots()
         new_sd = replace(
             self._pack.special_days,
-            green_rain_dialogue_y1=self.gr_y1_edit.toPlainText(),
-            green_rain_dialogue_y2=self.gr_y2_edit.toPlainText(),
-            green_rain_finished_dialogue=self.gr_after_edit.toPlainText(),
+            green_rain_dialogue_y1=self.gr_y1_composer.canonical_text(),
+            green_rain_dialogue_y2=self.gr_y2_composer.canonical_text(),
+            green_rain_finished_dialogue=self.gr_after_composer.canonical_text(),
             can_visit_island=cvi,
-            patio_dialogue=self.patio_dialogue_edit.toPlainText(),
+            patio_dialogue=self.patio_dialogue_composer.canonical_text(),
         )
         self._commit_special_days(new_sd)
 
+    def _on_resort_dialogue_edited(self, canonical: str = "") -> None:
+        if self._loading:
+            return
+        key = (self._selected_resort_key or "Resort").strip()
+        if not key:
+            return
+        dlgs = dict(self._pack.special_days.resort_dialogues)
+        if canonical.strip():
+            dlgs[key] = canonical
+        else:
+            dlgs.pop(key, None)
+        item = self.resort_list.currentItem()
+        if item is not None and item.data(Qt.ItemDataRole.UserRole) == key:
+            item.setText(self._resort_row_text(key, canonical))
+        self._commit_special_days(replace(self._pack.special_days, resort_dialogues=dlgs))
+
     def _add_resort_dialogue(self) -> None:
         raw_data = self.resort_key_combo.currentData()
-        key = str(raw_data or self.resort_key_combo.currentText()).split(" — ", 1)[0].strip() or "Resort"
+        idx = self.resort_key_combo.currentIndex()
+        typed = self.resort_key_combo.currentText().strip()
+        if idx >= 0 and self.resort_key_combo.itemText(idx) == typed and raw_data:
+            key = str(raw_data).strip()
+        else:
+            key = typed.split(" (", 1)[0].strip() or "Resort"
+        self._selected_resort_key = key
         dlgs = dict(self._pack.special_days.resort_dialogues)
         dlgs.setdefault(key, "")
         self._commit_special_days(replace(self._pack.special_days, resort_dialogues=dlgs))
         self._loading = True
         try:
-            self._populate_resort_table(dlgs)
+            self._populate_resort_list(dlgs)
         finally:
             self._loading = False
+        self.resort_dialogue_edit.setFocus()
 
     def _remove_resort_dialogue(self) -> None:
-        row = self.resort_table.currentRow()
-        if row < 0:
+        key = (self._selected_resort_key or "").strip()
+        if not key:
             return
-        item = self.resort_table.item(row, 0)
-        key = item.text().strip() if item else ""
         dlgs = dict(self._pack.special_days.resort_dialogues)
         dlgs.pop(key, None)
         self._commit_special_days(replace(self._pack.special_days, resort_dialogues=dlgs))
         self._loading = True
         try:
-            self._populate_resort_table(dlgs)
+            self._populate_resort_list(dlgs)
         finally:
             self._loading = False
-
-    def _on_resort_table_changed(self, _item: QTableWidgetItem) -> None:
-        if self._loading:
-            return
-        dlgs: dict[str, str] = {}
-        for r in range(self.resort_table.rowCount()):
-            k_it = self.resort_table.item(r, 0)
-            v_it = self.resort_table.item(r, 1)
-            k = k_it.text().strip() if k_it else ""
-            if k:
-                dlgs[k] = v_it.text() if v_it else ""
-        self._commit_special_days(replace(self._pack.special_days, resort_dialogues=dlgs))
 
     def _add_extra_home(self) -> None:
         default_loc = next(iter(self._extra_locations.keys()), "Town")

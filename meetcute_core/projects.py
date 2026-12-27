@@ -40,6 +40,11 @@ from .event_assets import (
     resolve_event_asset_path,
     serialize_event_assets,
 )
+from .custom_items import (
+    CustomItemError,
+    MAX_CUSTOM_ITEM_BYTES,
+    resolve_custom_item_path,
+)
 
 
 PROJECT_FORMAT = "meetcute-project"
@@ -60,7 +65,7 @@ _NESTED_KEYS = {
     "dialogues": {"id", "trigger", "text", "source", "source_history", "alternatives"},
     "schedule": {"id", "time", "location", "x", "y", "facing", "activity"},
     "events": {"id", "name", "hearts", "location", "description", "story"},
-    "relationships": {"id", "name", "relation", "description", "story"},
+    "relationships": {"id", "name", "relation", "game_relation", "export_to_game", "description", "story"},
 }
 
 
@@ -403,25 +408,127 @@ def _document(value) -> dict:
     return document
 
 
+def _custom_item_sprite_refs(character: dict) -> list[str]:
+    """Return every relative sprite path referenced by ``character['custom_items']``."""
+    raw_items = character.get("custom_items") if isinstance(character, dict) else None
+    if not isinstance(raw_items, list):
+        return []
+    refs: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        sprite_ref = item.get("sprite_ref")
+        if isinstance(sprite_ref, str) and sprite_ref.strip():
+            refs.append(sprite_ref)
+        elif isinstance(sprite_ref, dict):
+            for version in ARTWORK_VERSIONS:
+                val = sprite_ref.get(version)
+                if isinstance(val, str) and val.strip():
+                    refs.append(val)
+    return refs
+
+
+def _copy_custom_item_assets(character: dict, source_root: Path, destination_root: Path) -> None:
+    """Safely and atomically copy referenced custom item PNGs during Save As / backup."""
+    for reference in _custom_item_sprite_refs(character):
+        try:
+            source = resolve_custom_item_path(source_root, reference)
+            destination = resolve_custom_item_path(destination_root, reference)
+        except CustomItemError as exc:
+            raise ProjectError(str(exc)) from exc
+        if source is None or destination is None or not source.exists():
+            continue
+        if source.is_symlink():
+            try:
+                if not source.resolve().is_relative_to(source_root.resolve()):
+                    raise ProjectError("Custom item sprite paths cannot escape the project folder via symlinks.")
+            except (OSError, RuntimeError) as exc:
+                raise ProjectError(f"Cannot resolve custom item sprite path: {exc}") from exc
+        try:
+            if source.stat().st_size > MAX_CUSTOM_ITEM_BYTES:
+                raise ProjectError(f"Custom item sprite {source.name} exceeds the {MAX_CUSTOM_ITEM_BYTES}-byte size limit.")
+            payload = source.read_bytes()
+        except OSError as exc:
+            raise ProjectError(f"Could not read custom item sprite '{source.name}': {exc}") from exc
+        if destination.is_symlink():
+            raise ProjectError("Refusing to copy a custom item sprite through a symlink.")
+        if destination.exists():
+            try:
+                if destination.read_bytes() != payload:
+                    raise ProjectError(f"Destination custom item sprite '{destination.name}' has conflicting contents.")
+            except OSError as exc:
+                raise ProjectError(f"Could not inspect destination custom item sprite '{destination.name}': {exc}") from exc
+            continue
+        temporary = None
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="wb", dir=destination.parent, prefix=".meetcute-", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+        except OSError as exc:
+            raise ProjectError(f"Could not copy custom item sprite '{source.name}': {exc}") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
 def _check_asset_locations(document: dict, file: Path):
+    seen_artwork: set[str] = set()
     for appearance in _artwork_sets(document["artwork"]):
         for kind in ARTWORK_KINDS:
             record = appearance.get(kind)
             references = [record] if isinstance(record, str) else [record.get(key) for key in ARTWORK_VERSIONS] if record else []
             for reference in references:
-                if reference is not None:
-                    _asset_path(reference, file.parent)
+                if reference is None:
+                    continue
+                if isinstance(reference, str):
+                    if reference in seen_artwork:
+                        continue
+                    seen_artwork.add(reference)
+                _asset_path(reference, file.parent)
     if "world" in document:
         try:
-            for reference in world_asset_references(document["world"]):
+            seen_world: set[str] = set()
+            for reference in world_asset_references(document["world"], normalized=True):
+                if isinstance(reference, str):
+                    if reference in seen_world:
+                        continue
+                    seen_world.add(reference)
                 world_asset_path(reference, file.parent)
         except WorldError as exc:
             raise ProjectError(str(exc)) from exc
     if "event_assets" in document:
         try:
+            seen_events: set[str] = set()
             for reference in event_asset_file_references(document["event_assets"]):
+                if isinstance(reference, str):
+                    if reference in seen_events:
+                        continue
+                    seen_events.add(reference)
                 resolve_event_asset_path(reference, file.parent)
         except EventAssetError as exc:
+            raise ProjectError(str(exc)) from exc
+    character = document.get("character")
+    if isinstance(character, dict) and isinstance(character.get("custom_items"), list):
+        try:
+            seen_custom: set[str] = set()
+            for item in character["custom_items"]:
+                if isinstance(item, dict) and item.get("sprite_ref") is not None:
+                    sprite_ref = item["sprite_ref"]
+                    if isinstance(sprite_ref, str):
+                        if sprite_ref in seen_custom:
+                            continue
+                        seen_custom.add(sprite_ref)
+                    resolve_custom_item_path(file.parent, sprite_ref)
+            for reference in _custom_item_sprite_refs(character):
+                if reference in seen_custom:
+                    continue
+                seen_custom.add(reference)
+                resolve_custom_item_path(file.parent, reference)
+        except CustomItemError as exc:
             raise ProjectError(str(exc)) from exc
 
 
@@ -591,6 +698,7 @@ def copy_project(document: dict, source_project_file: str | os.PathLike, destina
             copy_event_assets(copied["event_assets"], source_file.parent, destination_file.parent)
         except EventAssetError as exc:
             raise ProjectError(str(exc)) from exc
+    _copy_custom_item_assets(copied["character"], source_file.parent, destination_file.parent)
     try:
         copy_layer_files(source_file.parent, destination_file.parent)
     except LayerFileError as exc:
