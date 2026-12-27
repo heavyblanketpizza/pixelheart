@@ -459,6 +459,18 @@ def _character_references(character):
     for index, event in enumerate(character.get("events", []) if isinstance(character.get("events", []), list) else []):
         if not isinstance(event, dict):
             continue
+        if event.get("schema_version") == 2:
+            yield f"events.{index}.trigger_location", "map", event.get("trigger_location")
+            for s_idx, cut in enumerate(event.get("scenes", []) if isinstance(event.get("scenes"), list) else []):
+                if not isinstance(cut, dict):
+                    continue
+                mr = cut.get("map_ref", {})
+                if isinstance(mr, dict) and mr.get("kind") != "cutscene_map":
+                    yield f"events.{index}.scenes.{s_idx}.map_ref.target_id", "map", mr.get("target_id")
+                for a_idx, actor in enumerate(cut.get("actors", []) if isinstance(cut.get("actors"), list) else []):
+                    if isinstance(actor, dict):
+                        yield f"events.{index}.scenes.{s_idx}.actors.{a_idx}.actor_id", "actor", actor.get("actor_id")
+            continue
         yield f"events.{index}.location", "map", event.get("location")
         story = event.get("story", {})
         if not isinstance(story, dict):
@@ -523,8 +535,66 @@ def world_character(character, world, primary=None):
     for stop in result.get("schedule", []):
         if isinstance(stop, dict):
             stop["location"] = maps.get(stop.get("location"), stop.get("location"))
+    def _remap_v2_beat(beat):
+        if not isinstance(beat, dict):
+            return
+        for cue in beat.get("cues", []) if isinstance(beat.get("cues"), list) else []:
+            if isinstance(cue, dict) and isinstance(cue.get("actor"), str):
+                cue["actor"] = actors.get(cue["actor"], cue["actor"])
+        anchor = beat.get("anchor")
+        if isinstance(anchor, dict):
+            if isinstance(anchor.get("actor"), str):
+                anchor["actor"] = actors.get(anchor["actor"], anchor["actor"])
+            if anchor.get("kind") == "choice":
+                for opt in anchor.get("quick_options", []) if isinstance(anchor.get("quick_options"), list) else []:
+                    if isinstance(opt, dict):
+                        for sub in opt.get("beats", []) if isinstance(opt.get("beats"), list) else []:
+                            _remap_v2_beat(sub)
+
+    def _remap_v2_cut(cut):
+        if not isinstance(cut, dict):
+            return
+        mr = cut.get("map_ref")
+        if isinstance(mr, dict) and mr.get("kind") != "cutscene_map" and isinstance(mr.get("target_id"), str):
+            mr["target_id"] = maps.get(mr["target_id"], mr["target_id"])
+        cs = cut.get("camera_start")
+        if isinstance(cs, dict) and isinstance(cs.get("actor"), str):
+            cs["actor"] = actors.get(cs["actor"], cs["actor"])
+        for actor in cut.get("actors", []) if isinstance(cut.get("actors"), list) else []:
+            if isinstance(actor, dict) and isinstance(actor.get("actor_id"), str):
+                actor["actor_id"] = actors.get(actor["actor_id"], actor["actor_id"])
+        for beat in cut.get("beats", []) if isinstance(cut.get("beats"), list) else []:
+            _remap_v2_beat(beat)
+
     for event in result.get("events", []):
         if not isinstance(event, dict):
+            continue
+        if event.get("schema_version") == 2:
+            if isinstance(event.get("trigger_location"), str):
+                event["trigger_location"] = maps.get(event["trigger_location"], event["trigger_location"])
+            for cut in event.get("scenes", []) if isinstance(event.get("scenes"), list) else []:
+                _remap_v2_cut(cut)
+            for branch in (event.get("branches") or {}).values() if isinstance(event.get("branches"), dict) else []:
+                if not isinstance(branch, dict):
+                    continue
+                for seg in branch.get("segments", []) if isinstance(branch.get("segments"), list) else []:
+                    if isinstance(seg, dict):
+                        if seg.get("segment_kind") == "scene_cut" or "map_ref" in seg:
+                            _remap_v2_cut(seg)
+                        else:
+                            _remap_v2_beat(seg)
+                eb = branch.get("end_behavior")
+                if isinstance(eb, dict):
+                    if isinstance(eb.get("actor"), str):
+                        eb["actor"] = actors.get(eb["actor"], eb["actor"])
+                    if isinstance(eb.get("return_location"), str):
+                        eb["return_location"] = maps.get(eb["return_location"], eb["return_location"])
+            eb = event.get("end_behavior")
+            if isinstance(eb, dict):
+                if isinstance(eb.get("actor"), str):
+                    eb["actor"] = actors.get(eb["actor"], eb["actor"])
+                if isinstance(eb.get("return_location"), str):
+                    eb["return_location"] = maps.get(eb["return_location"], eb["return_location"])
             continue
         event["location"] = maps.get(event.get("location"), event.get("location"))
         story = event.get("story", {})
@@ -773,7 +843,7 @@ def compile_world(world, character, project_root):
     issues = world_issues(world, character, project_root)
     if any(issue["level"] == "error" for issue in issues):
         raise WorldError("; ".join(issue["message"] for issue in issues if issue["level"] == "error"))
-    patches, files, npc_fields, repeat_events, story_guides = [], {}, {}, [], []
+    patches, location_patches, files, npc_fields, repeat_events, story_guides = [], [], {}, {}, [], []
     for index, entry in enumerate(world["characters"]):
         companion = world_character(entry["character"], world, character)
         age = companion.get("age", "adult")
@@ -849,10 +919,10 @@ def compile_world(world, character, project_root):
         if location["id"] in prepared_interiors:
             compiled = prepared_interiors[location["id"]]
             files.update(compiled["files"])
-            patches.extend(compiled["patches"])
+            location_patches.extend(compiled["patches"])
             default_file = next(p["FromFile"] for p in compiled["patches"] if p["Target"] == compiled["map_asset"] and p["Action"] == "Load")
-            patches.append({"Action": "Load", "Target": "Maps/" + identity, "FromFile": default_file})
-            patches.extend({**patch, "Target": "Maps/" + identity}
+            location_patches.append({"Action": "Load", "Target": "Maps/" + identity, "FromFile": default_file})
+            location_patches.extend({**patch, "Target": "Maps/" + identity}
                            for patch in copy.deepcopy(compiled["patches"])
                            if patch["Target"] == compiled["map_asset"] and patch["Action"] == "EditMap")
             backup_world["locations"][index]["map"] = None
@@ -865,19 +935,23 @@ def compile_world(world, character, project_root):
             bundle = map_bundle(source)
             backup_world["locations"][index]["map"] = prefix + bundle["entry"]
             files.update({prefix + name: payload for name, payload in bundle["files"].items()})
-            patches.append({"Action": "Load", "Target": "Maps/" + identity, "FromFile": prefix + bundle["entry"]})
+            location_patches.append({"Action": "Load", "Target": "Maps/" + identity, "FromFile": prefix + bundle["entry"]})
         if location["spouse_room"]:
             npc_fields["SpouseRoom"] = {"MapAsset": identity, "MapSourceRect": {
                 "X": location["room_x"], "Y": location["room_y"], "Width": 6, "Height": 9}}
         else:
-            patches.append({"Action": "EditData", "Target": "Data/Locations", "Entries": {
+            location_patches.append({"Action": "EditData", "Target": "Data/Locations", "Entries": {
                 identity: {"DisplayName": location["name"], "DefaultArrivalTile": {"X": location["entry_x"], "Y": location["entry_y"]},
                            "CreateOnLoad": {"MapPath": "Maps/" + identity,
                                             **({"Type": "StardewValley.Locations.DecoratableLocation"} if "interior" in location else {})}}}})
+            # MF-13: Initialize Data/Events/<CustomLoc> before any story EditData patches run!
+            events_json_path = f"assets/events/{identity}.json"
+            files[events_json_path] = {}
+            location_patches.append({"Action": "Load", "Target": f"Data/Events/{identity}", "FromFile": events_json_path})
             entrance = location["entrance"]
             source_name = next((exported_location_id(other, character) for other in world["locations"]
                                 if other["internal_name"] == entrance["map"]), entrance["map"])
-            patches.extend([
+            location_patches.extend([
                 {"Action": "EditMap", "Target": ", ".join(map_targets.get(entrance["map"], ["Maps/" + source_name])), "AddWarps": [f"{entrance['x']} {entrance['y']} {identity} {location['entry_x']} {location['entry_y']}"]},
                 {"Action": "EditMap", "Target": ", ".join(map_targets[location["internal_name"]]), "AddWarps": [f"{location['exit_x']} {location['exit_y']} {source_name} {entrance['arrival_x']} {entrance['arrival_y']}"]},
             ])
@@ -938,8 +1012,17 @@ def compile_world(world, character, project_root):
             "If placement was deferred, resolve the reported obstruction or missing item and run meetcute_interiors_retry "
             "(pixelheart_interiors_retry in older companion builds). "
             "Structural room changes are not enabled in multiplayer. Preview animations do not add custom game item behavior.\n").encode("utf-8")
-    return {"patches": patches, "files": files, "npc_fields": npc_fields,
-            "dependencies": dependencies, "repeat_events": repeat_events, "story_guides": story_guides, "world": backup_world}
+    return {
+        "patches": [*location_patches, *patches],
+        "location_patches": location_patches,
+        "other_patches": patches,
+        "files": files,
+        "npc_fields": npc_fields,
+        "dependencies": dependencies,
+        "repeat_events": repeat_events,
+        "story_guides": story_guides,
+        "world": backup_world,
+    }
 
 
 def _move_directory(source, target):

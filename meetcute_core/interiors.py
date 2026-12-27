@@ -1269,20 +1269,21 @@ def compile_interior(data, identity, npc_id, root, prefix):
 
 
 def _exported_furniture(data, npc_id, root):
-    """Placements with painted pieces renamed to the pack's own items, and those items.
+    """Placements with painted and generated pieces renamed to the pack's own items.
 
     Returns the runtime placements and ``{Data/Furniture key: piece}`` where a
     piece holds its native record, texture asset name and PNG bytes.
     """
     from .painted_furniture import (
-        exported_furniture_id, is_painted, native_record, painted_front_png, painted_texture_png, texture_asset,
+        exported_furniture_id, is_generated, is_painted, native_record, painted_front_png,
+        painted_texture_png, texture_asset,
     )
     definitions = {definition["id"]: definition for definition in data["catalog"]}
     painted = {}
 
     def exported(item_id):
         definition = definitions.get(item_id)
-        if definition is None or not is_painted(definition):
+        if definition is None or not (is_painted(definition) or is_generated(definition)):
             return item_id
         key, record = native_record(definition, npc_id)
         if key not in painted:

@@ -9,8 +9,10 @@ from unittest.mock import patch
 from PIL import Image
 
 from meetcute_core.game_scene_assets import (
+    COLLISION_PASSABLE, COLLISION_SOLID, COLLISION_WATER, CURATED_FARMER_POSES,
     asset_path, clear_game_cache, compose_farmer, content_root, discover_game_root,
-    load_farmer, load_game_map, load_texture, parse_tbin,
+    extract_tbin_collision_grid, load_farmer, load_game_map, load_texture, parse_tbin,
+    render_farmer_pose_preview,
 )
 from meetcute_core.projects import new_project
 from meetcute_core.scene_preview import clear_preview_cache, resolve_scene_preview
@@ -311,6 +313,72 @@ class InstalledSceneTests(unittest.TestCase):
             self.assertEqual(compose.call_count, 2)
             self.assertNotEqual(key2, key3)
             self.assertNotEqual(image.tobytes(), changed.tobytes())
+
+    def test_content_root_accepts_contents_folder_directly(self):
+        self.assertEqual(content_root(self.game / 'Contents'), self.content)
+
+    def test_tbin_collision_grid_extracts_passable_solid_water_and_bridges(self):
+        def prop_str(name, value):
+            return string(name, True) + b'\x03' + string(value, True)
+
+        sheet_props = i32(3) + prop_str('@TileIndex@1@Water', 'T') + prop_str('@TileIndex@2@Passable', 'T') + prop_str('@TileIndex@3@Passable', 'F')
+        payload = b'tBIN10' + string('ColTest', True) + string('', True) + i32(0)
+        payload += i32(1) + string('s', True) + string('', True) + string('spring_tiles', True)
+        payload += struct.pack('<8i', 4, 1, 16, 16, 0, 0, 0, 0) + sheet_props
+        payload += i32(2)
+        # Back (4x1): 0=grass, 1=water, 1=water, 3=cliff(Passable=F)
+        payload += string('Back', True) + b'\x01' + string('', True) + struct.pack('<4i', 4, 1, 16, 16) + i32(0)
+        payload += b'T' + string('s', True)
+        for idx in (0, 1, 1, 3):
+            payload += b'S' + i32(idx) + b'\x00' + i32(0)
+        # Buildings (4x1): empty, wall(0), bridge(2, Passable=T), empty
+        payload += string('Buildings', True) + b'\x01' + string('', True) + struct.pack('<4i', 4, 1, 16, 16) + i32(0)
+        payload += b'T' + string('s', True) + b'N' + i32(1)
+        payload += b'S' + i32(0) + b'\x00' + i32(0)
+        payload += b'S' + i32(2) + b'\x00' + i32(0)
+        payload += b'N' + i32(1)
+
+        parsed = parse_tbin(payload)
+        self.assertEqual(
+            extract_tbin_collision_grid(parsed),
+            bytes([COLLISION_PASSABLE, COLLISION_SOLID, COLLISION_PASSABLE, COLLISION_SOLID]),
+        )
+
+        # Verify load_game_map exposes collision_grid both uncached and cached
+        self.write('Maps/spring_tiles.xnb', texture((64, 16)))
+        self.write('Maps/Bridge.xnb', container('xTile.Pipeline.TideReader', i32(len(payload)) + payload, 'lzx'))
+        first = load_game_map(self.game, 'Bridge')
+        second = load_game_map(self.game, 'Bridge')
+        self.assertEqual(first['collision_grid'], bytes([0, 1, 0, 1]))
+        self.assertEqual(second['collision_grid'], bytes([0, 1, 0, 1]))
+
+    def test_render_farmer_pose_preview_covers_curated_and_fallback_frames(self):
+        self.farmer()
+        # Works with synthetic short game_root layers, composed 64x128 sheet, and offline fallback
+        composed, _, _ = load_farmer(self.game, 'female')
+        required = (0, 15, 35, 58, 59, 60, 61, 80, 81, 90, 94, 96, 98, 99, 100, 101, 102, 103, 104, 105, 111, 112, 117)
+        for frame in required:
+            self.assertIn(frame, CURATED_FARMER_POSES)
+            from_game = render_farmer_pose_preview(frame, 'female', game_root=self.game)
+            from_sheet = render_farmer_pose_preview(frame, 'female', farmer_sheet=composed)
+            offline = render_farmer_pose_preview(frame, 'male')
+            for img in (from_game, from_sheet, offline):
+                self.assertEqual(img.size, (16, 32))
+                self.assertIsNotNone(img.getbbox())
+
+        # Distinct silhouettes offline & flip works
+        idle = render_farmer_pose_preview(0, 'female')
+        kiss = render_farmer_pose_preview(101, 'female')
+        kiss_flip = render_farmer_pose_preview(101, 'female', flip=True)
+        sleep = render_farmer_pose_preview(117, 'female')
+        self.assertNotEqual(idle.tobytes(), kiss.tobytes())
+        self.assertNotEqual(kiss.tobytes(), kiss_flip.tobytes())
+        self.assertNotEqual(idle.tobytes(), sleep.tobytes())
+        # Any 0..125 fallback succeeds; out-of-range fails cleanly
+        self.assertEqual(render_farmer_pose_preview(125, 'female').size, (16, 32))
+        for bad in (-1, 126, True):
+            with self.subTest(bad=bad), self.assertRaises(XnbError):
+                render_farmer_pose_preview(bad, 'female')
 
 
 if __name__ == '__main__':

@@ -23,6 +23,7 @@ from .dialogue_templates import DialogueTemplateDialog
 from .game_connection import game_connection
 from meetcute_core.dialogue_templates import MAX_DIALOGUES
 from meetcute_core.dialogue_keys import DAYS, build_trigger, describe_trigger, parse_trigger
+from meetcute_core.gift_reactions import is_gift_dialogue
 from .dialogue_tools import DialogueBoxPreview, EmotionBar, TriggerPicker, portrait_frames
 from meetcute_core.local_templates import LocalTemplateError, project_dialogue_folder
 from meetcute_core.validation import infer_legacy_gender
@@ -363,6 +364,7 @@ class IdentityPage(QWidget):
         tagline = data["tagline"].strip()
         occupation = data["occupation"].strip()
         self.profile_name.setText(name or "Your character")
+        self.birthday.set_character_name(name)
         self.profile_tagline.setText(tagline or occupation or "A story waiting to be told.")
         self.profile_birthday.setText(f"Birthday · {data['season'].title()} {data['day']}")
         self._update_season_icon(data["season"])
@@ -395,9 +397,11 @@ class DialoguePage(QWidget):
     """List/detail editor keeps entry identities stable while reordering or editing."""
     changed = Signal()
 
-    def __init__(self, project_window=None):
+    def __init__(self, project_window=None, *, gift_reactions=None):
         super().__init__()
         self.project_window = project_window
+        self.gift_reactions = gift_reactions
+        self._original_order = {}
         self.project_file = None
         self.records = []
         self.loading = False
@@ -451,7 +455,8 @@ class DialoguePage(QWidget):
         self.editor, content = card()
         content.setContentsMargins(14, 10, 14, 10)
         content.setSpacing(5)
-        self.fields = {"trigger": TriggerPicker(items=self.gift_items), "text": QPlainTextEdit()}
+        self.fields = {"trigger": TriggerPicker(items=self.gift_items, include_gifts=gift_reactions is None),
+                       "text": QPlainTextEdit()}
         content.addWidget(label("When they say it", "fieldLabel"))
         content.addWidget(self.fields["trigger"])
         self.duplicate_warning = label("", "badge", True)
@@ -505,6 +510,8 @@ class DialoguePage(QWidget):
             widget.setAccessibleName(key.replace("_", " ").capitalize())
             connect_change(widget, self.edit)
         self._update_coverage()
+        if gift_reactions is not None:
+            gift_reactions.changed.connect(self._update_action_states)
 
     def _refresh_gift_cache(self):
         gifts = getattr(self.project_window, "gifts", None)
@@ -575,7 +582,7 @@ class DialoguePage(QWidget):
             self.duplicate_warning.hide()
 
     def _update_action_states(self):
-        at_limit = len(self.records) >= MAX_DIALOGUES
+        at_limit = self._at_limit()
         enabled = 0 <= self.current < len(self.records)
         self.add_button.setEnabled(not at_limit)
         self.add_button.setToolTip(
@@ -612,8 +619,21 @@ class DialoguePage(QWidget):
             if first >= 0:
                 self.list.setCurrentRow(first)
 
-    def load(self, records):
-        self.records = deepcopy(records)
+    def _at_limit(self):
+        count = len(self.records)
+        if self.gift_reactions is not None:
+            count += self.gift_reactions.dialogue_count
+        return count >= MAX_DIALOGUES
+
+    def load(self, records, *, gifts=None):
+        if self.gift_reactions is None:
+            self.records = deepcopy(records)
+        else:
+            self._original_order = {row.get("id"): i for i, row in enumerate(records)}
+            self.records = [deepcopy(row) for row in records if not is_gift_dialogue(row)]
+            if gifts is None:
+                gifts = {"reactions": self.gift_reactions.dump_reactions()}
+            self.gift_reactions.load(gifts, records)
         self.refresh(0)
 
     def refresh(self, selected):
@@ -704,25 +724,33 @@ class DialoguePage(QWidget):
             if game_connection().state() != "connected" and not self.project_window.ensure_saved():
                 return
             self.set_project_file(self.project_window.project_file)
-        dialog = DialogueTemplateDialog(self.records, self, project_file=self.project_file)
+        # The template's conflict checks must see every key, including the
+        # item and birthday lines shown on the other tab.
+        current = self.dump()
+        dialog = DialogueTemplateDialog(current, self, project_file=self.project_file)
         try:
             if dialog.exec() != QDialog.DialogCode.Accepted or dialog.imported_records is None:
                 return
             records = dialog.imported_records
-            if records == self.records:
+            if records == current:
                 return
-            original = {row["id"]: row for row in self.records}
-            selected = next((i for i, row in enumerate(records) if original.get(row["id"]) != row), 0)
-            self.records = deepcopy(records)
+            original = {row["id"]: row for row in current}
             with QSignalBlocker(self.search):
                 self.search.clear()
-            self.refresh(selected)
+            self.load(records)
+            selected = next((i for i, row in enumerate(self.records) if original.get(row["id"]) != row), None)
+            if selected is not None:
+                self.list.setCurrentRow(selected)
+            elif self.gift_reactions is not None:
+                changed = next((row for row in records if original.get(row["id"]) != row), None)
+                if changed is not None:
+                    self.project_window.open_gift_reactions(record_id=changed["id"])
             self.changed.emit()
         finally:
             dialog.deleteLater()
 
     def add(self):
-        if len(self.records) >= MAX_DIALOGUES:
+        if self._at_limit():
             return
         record = {"id": str(uuid.uuid4())}
         used = {record.get("trigger") for record in self.records}
@@ -736,7 +764,7 @@ class DialoguePage(QWidget):
         self.changed.emit()
 
     def duplicate(self):
-        if self.current < 0 or len(self.records) >= MAX_DIALOGUES:
+        if self.current < 0 or self._at_limit():
             return
         record = deepcopy(self.records[self.current])
         record["id"] = str(uuid.uuid4())
@@ -773,7 +801,13 @@ class DialoguePage(QWidget):
             self.changed.emit()
 
     def dump(self):
-        return deepcopy(self.records)
+        rows = deepcopy(self.records)
+        if self.gift_reactions is not None:
+            rows.extend(self.gift_reactions.dump_dialogues())
+            # Preserve the original interleaving, including imported keys and
+            # their provenance. New entries follow the existing rows.
+            rows.sort(key=lambda row: self._original_order.get(row.get("id"), len(self._original_order)))
+        return rows
 
 
 class _ScheduleTable(QTableWidget):

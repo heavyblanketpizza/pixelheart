@@ -9,10 +9,50 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 import re
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 from .local_templates import _safe_path, _read_bounded
 from .xnb_preview import Reader, XnbError, texture_image, map_payload, MAX_PACKED
+
+COLLISION_PASSABLE = 0
+COLLISION_SOLID = 1
+COLLISION_WATER = 2
+FARMER_MAX_FRAME = 125
+
+# Curated Stardew Valley 1.6.15 FarmerSprite cutscene frames (canonical_gap_analysis.md #8).
+# Each entry maps frame_index -> (label, facing, head_dx, head_dy).
+# Facing: 0=up, 1=right, 2=down, 3=left.
+CURATED_FARMER_POSES = {
+    0: ("Idle (Down)", 2, 0, 0),
+    6: ("Idle (Side)", 1, 0, 0),
+    7: ("Side Step", 1, 0, 0),
+    12: ("Idle (Up)", 0, 0, 0),
+    15: ("Knocking / Punching", 0, 0, 0),
+    35: ("Kneel / Inspect", 1, 0, 0),
+    57: ("Arms Raised", 2, 0, 0),
+    58: ("Reaching Low", 1, 0, 1),
+    59: ("Reaching Up", 0, 0, 0),
+    60: ("Lifting High", 1, 0, -2),
+    61: ("Picking / Holding Up", 1, 0, -1),
+    80: ("Working / Painting 1", 1, 0, -1),
+    81: ("Working / Painting 2", 1, 0, -1),
+    89: ("Side Lean", 1, 0, 0),
+    90: ("Drinking", 2, 0, 0),
+    94: ("Shocked (Arms Up)", 2, 0, -1),
+    95: ("Crouching", 2, 0, 3),
+    96: ("Nervous", 2, 0, 0),
+    98: ("Sitting / Mini-Harp Ready", 2, 0, -1),
+    99: ("Sitting / Mini-Harp Play 1", 2, 0, 0),
+    100: ("Sitting / Mini-Harp Play 2", 2, 0, -1),
+    101: ("Kiss / Lean-In", 1, 3, -1),
+    102: ("Wave / Cheer", 2, 0, 0),
+    103: ("Laugh", 2, 0, -1),
+    104: ("Tasting / Eating 1", 2, 0, 0),
+    105: ("Tasting / Eating 2", 2, 0, 1),
+    111: ("Straining 1", 1, 0, 0),
+    112: ("Straining 2", 1, 0, -1),
+    117: ("Sleeping / Lying Down", 1, 1, -4),
+}
 
 _CACHE = OrderedDict()
 _MAX_CACHE_PIXELS = 24_000_000
@@ -40,7 +80,8 @@ def content_root(folder):
     root = Path(folder).expanduser().resolve(strict=True)
     if not root.is_dir():
         raise XnbError('Choose the Stardew Valley game folder.')
-    candidates = ('', 'Content', 'Contents/Resources/Content', 'Contents/MacOS/Content',
+    candidates = ('', 'Content', 'Resources/Content', 'MacOS/Content',
+                  'Contents/Resources/Content', 'Contents/MacOS/Content',
                   'Stardew Valley.app/Contents/Resources/Content', 'Stardew Valley.app/Contents/MacOS/Content')
     for relative in candidates:
         candidate = root if not relative else _safe_path(root, relative, directory=True)
@@ -197,6 +238,89 @@ def parse_tbin(payload):
     return dict(name=name, properties=props, sheets=sheets, layers=layers)
 
 
+def _prop_truthy(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ('t', 'true', '1', 'yes')
+
+
+def _prop_falsy(value):
+    if isinstance(value, bool):
+        return not value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ('f', 'false', '0', 'no')
+
+
+def extract_tbin_collision_grid(data):
+    """Extract a collision grid (0=passable, 1=solid, 2=water) from parsed tBIN10 data.
+
+    Matches ``tmx_preview.py``'s exact byte layout: length ``width * height``
+    in row-major order. ``Back*`` layers mark water and impassable properties;
+    ``Buildings*`` layers mark solid unless ``Passable`` is truthy (e.g. piers
+    and bridges over water become passable 0).
+    """
+    layers = data['layers']
+    width = max(layer['size'][0] for layer in layers)
+    height = max(layer['size'][1] for layer in layers)
+    sheet_tile_props = {}
+    for sheet_id, sheet in data['sheets'].items():
+        by_index = {}
+        for raw_key, value in sheet.get('properties', {}).items():
+            if raw_key.startswith('@TileIndex@'):
+                parts = raw_key.split('@')
+                if len(parts) >= 4:
+                    try:
+                        tile_index = int(parts[2])
+                    except ValueError:
+                        continue
+                    by_index.setdefault(tile_index, {})[parts[3].strip().lower()] = value
+        sheet_tile_props[sheet_id] = by_index
+
+    grid = bytearray(width * height)
+    back_layers = [layer for layer in layers if layer['name'].lower().startswith('back')]
+    building_layers = [layer for layer in layers if layer['name'].lower().startswith('buildings')]
+
+    for layer in back_layers:
+        for x, y, (sheet_id, index, _blend, tile_props) in layer['tiles']:
+            if not (0 <= x < width and 0 <= y < height):
+                continue
+            merged = dict(sheet_tile_props.get(sheet_id, {}).get(index, {}))
+            for key, value in tile_props.items():
+                merged[key.strip().lower()] = value
+            cell = y * width + x
+            if 'water' in merged and _prop_truthy(merged['water']):
+                grid[cell] = COLLISION_WATER
+            elif (
+                ('passable' in merged and _prop_falsy(merged['passable']))
+                or ('impassable' in merged and _prop_truthy(merged['impassable']))
+                or ('npcbarrier' in merged and _prop_truthy(merged['npcbarrier']))
+                or ('nopath' in merged and _prop_truthy(merged['nopath']))
+            ):
+                grid[cell] = COLLISION_SOLID
+
+    for layer in building_layers:
+        for x, y, (sheet_id, index, _blend, tile_props) in layer['tiles']:
+            if not (0 <= x < width and 0 <= y < height):
+                continue
+            merged = dict(sheet_tile_props.get(sheet_id, {}).get(index, {}))
+            for key, value in tile_props.items():
+                merged[key.strip().lower()] = value
+            cell = y * width + x
+            if 'water' in merged and _prop_truthy(merged['water']):
+                grid[cell] = COLLISION_WATER
+            elif 'passable' in merged and _prop_truthy(merged['passable']):
+                grid[cell] = COLLISION_PASSABLE
+            elif str(merged.get('action') or '').strip().lower().startswith('door'):
+                grid[cell] = COLLISION_PASSABLE
+            else:
+                grid[cell] = COLLISION_SOLID
+
+    return bytes(grid)
+
+
 def load_game_map(folder, location, *, season='spring', maximum=2048):
     """Render actual map Back/Buildings and Front/AlwaysFront into two images."""
     if not isinstance(location, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,191}', location):
@@ -210,10 +334,12 @@ def load_game_map(folder, location, *, season='spring', maximum=2048):
     if old is not None and all(_dependency_key(root, Path(key[0])) == key for key in old['dependencies']):
         _CACHE.move_to_end(identity)
         back, front = old['images']
-        return dict(image=back.copy(), foreground=front.copy(), map_size=old['size'], path=path,
+        return dict(image=back.copy(), foreground=front.copy(), map_size=old['size'],
+                    collision_grid=old['collision_grid'], path=path,
                     cache_key=(identity, old['dependencies']), source='Stardew Valley game map')
     map_key = stat_key(root, path)
     data = parse_tbin(map_payload(_read_bounded(root, path, MAX_PACKED, None)))
+    collision_grid = extract_tbin_collision_grid(data)
     dependencies, textures, unique_textures = [map_key], {}, {}
     texture_pixels = 0
     for sheet_id, sheet in data['sheets'].items():
@@ -248,7 +374,7 @@ def load_game_map(folder, location, *, season='spring', maximum=2048):
     front = Image.new('RGBA', back.size)
     tiles = OrderedDict()
     for layer in data['layers']:
-        if not layer['visible'] or layer['name'].lower() in ('paths', 'paths2'):
+        if not layer['visible'] or layer['name'].lower() in ('paths', 'paths2', 'set-up', 'mainevent', 'main-event'):
             continue
         target = front if layer['name'].lower().startswith(('front', 'alwaysfront')) else back
         for x, y, (sheet_id, index, blend, properties) in layer['tiles']:
@@ -277,8 +403,10 @@ def load_game_map(folder, location, *, season='spring', maximum=2048):
     dependencies = tuple(dependencies)
     if any(_dependency_key(root, Path(key[0])) != key for key in dependencies):
         raise XnbError('The game map changed while loading; please retry.')
-    _remember(identity, {'images': (back, front), 'dependencies': dependencies, 'size': (width, height)})
-    return dict(image=back.copy(), foreground=front.copy(), map_size=(width, height), path=path,
+    _remember(identity, {'images': (back, front), 'dependencies': dependencies,
+                         'size': (width, height), 'collision_grid': collision_grid})
+    return dict(image=back.copy(), foreground=front.copy(), map_size=(width, height),
+                collision_grid=collision_grid, path=path,
                 cache_key=(identity, dependencies), source='Stardew Valley game map')
 
 
@@ -353,6 +481,295 @@ def compose_farmer(layers, gender='female'):
                 target.alpha_composite(arms)
             result.alpha_composite(target, (column * 16, row * 32))
     return result
+
+
+def _farmer_palette(body, skin, shoes, shirts):
+    palette = {body.getpixel((260 + i, 0)): skin.getpixel((i, 0)) for i in range(3)}
+    palette.update({body.getpixel((268 + i, 0)): shoes.getpixel((i, 2)) for i in range(4)})
+    for i in range(3):
+        shade = shirts.getpixel((128, 4 - i))
+        if shade[3] != 255:
+            shade = shirts.getpixel((0, 4 - i))
+        palette[body.getpixel((256 + i, 0))] = shade
+    palette[body.getpixel((276, 0))] = (70, 105, 145, 255)
+    palette[body.getpixel((277, 0))] = (40, 65, 105, 255)
+    return palette
+
+
+def _remap_body_crop(crop, palette):
+    remapped = crop.copy()
+    remapped.putdata([palette.get(pixel, pixel) if pixel[3] else pixel for pixel in remapped.get_flattened_data()])
+    return remapped
+
+
+def _pose_meta(frame_index, body=None, col=0, row=0):
+    if frame_index in CURATED_FARMER_POSES:
+        _, facing, dx, dy = CURATED_FARMER_POSES[frame_index]
+        return facing, dx, dy
+    if row == 0:
+        return 2, 0, 0
+    if row == 1:
+        return 1, 0, 0
+    if row == 2:
+        return 0, 0, 0
+    if body is not None and (row + 1) * 32 <= body.height:
+        eye1, eye2 = body.getpixel((276, 0)), body.getpixel((277, 0))
+        cell = body.crop((col * 16, row * 32, (col + 1) * 16, (row + 1) * 32))
+        eye_xs = {x for y in range(20) for x in range(16) if cell.getpixel((x, y)) in (eye1, eye2)}
+        if len(eye_xs) == 1:
+            return 1, 0, 0
+        if len(eye_xs) >= 2:
+            return 2, 0, 0
+    return 2, 0, 0
+
+
+def _apply_pose_adjustment(base_frame, frame_index, *, flip=False):
+    """Apply recognizable posture cues onto a 16×32 walk frame when full 126-frame body art is unavailable."""
+    out = Image.new('RGBA', (16, 32))
+    frame = base_frame.convert('RGBA')
+    if frame_index == 117:
+        # Sleeping / lying horizontally across the lower tile
+        reclined = frame.rotate(90, expand=True)
+        reclined.thumbnail((16, 16), Image.Resampling.NEAREST)
+        out.alpha_composite(reclined, (0, 14))
+    elif frame_index == 101:
+        # Kiss lean-in: shift upper body slightly forward + warm heart accent
+        out.alpha_composite(frame.crop((0, 0, 16, 20)), (2, 0))
+        out.alpha_composite(frame.crop((0, 20, 16, 32)), (1, 20))
+    elif frame_index in (35, 95):
+        # Kneel / crouch: lower posture by 3px
+        out.alpha_composite(frame.crop((0, 0, 16, 29)), (0, 3))
+    elif frame_index in (94, 57, 60, 61, 102, 103):
+        # Arms raised / cheering / shocked: subtle lift
+        out.alpha_composite(frame.crop((0, 2, 16, 32)), (0, 0))
+    elif frame_index in (98, 99, 100):
+        # Sitting / harp play: compact seated posture
+        out.alpha_composite(frame.crop((0, 0, 16, 28)), (0, 2))
+    else:
+        out.alpha_composite(frame)
+    if flip:
+        out = out.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    return out
+
+
+def _stylized_farmer_pose(frame_index, gender='female', *, flip=False):
+    """Render a recognizable 16×32 stylized farmer pose preview when game files are unavailable."""
+    female = gender == 'female'
+    img = Image.new('RGBA', (16, 32), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    facing, dx, dy = _pose_meta(frame_index)
+
+    skin = (242, 198, 160, 255)
+    hair = (138, 86, 46, 255) if female else (104, 68, 38, 255)
+    shirt = (196, 86, 98, 255) if female else (78, 128, 184, 255)
+    pants = (62, 92, 148, 255)
+    boots = (88, 56, 34, 255)
+    eye = (45, 62, 92, 255)
+
+    if frame_index == 117:
+        # Lying down / sleeping
+        draw.rectangle((1, 18, 5, 24), fill=hair)
+        draw.rectangle((2, 19, 6, 24), fill=skin)
+        draw.rectangle((6, 19, 11, 24), fill=shirt)
+        draw.rectangle((11, 19, 14, 24), fill=pants)
+        draw.rectangle((14, 19, 15, 24), fill=boots)
+        return img.transpose(Image.Transpose.FLIP_LEFT_RIGHT) if flip else img
+
+    hx = max(0, min(5, 4 + dx))
+    hy = max(1, min(10, 5 + dy))
+    if frame_index in (35, 95):
+        hy += 3
+    elif frame_index in (98, 99, 100):
+        hy += 2
+
+    # Head & hair
+    draw.rectangle((hx, hy, hx + 7, hy + 8), fill=skin)
+    draw.rectangle((hx, hy, hx + 7, hy + 3), fill=hair)
+    if female:
+        draw.rectangle((hx, hy + 2, hx + 1, hy + 9), fill=hair)
+        if facing != 1:
+            draw.rectangle((hx + 6, hy + 2, hx + 7, hy + 9), fill=hair)
+    if facing == 0:
+        draw.rectangle((hx, hy, hx + 7, hy + 7), fill=hair)
+    elif facing == 1:
+        if frame_index not in (101, 111, 112):
+            draw.point((hx + 5, hy + 5), fill=eye)
+            draw.point((hx + 5, hy + 6), fill=eye)
+    else:
+        if frame_index not in (98, 99, 100, 102, 103, 104, 105):
+            draw.rectangle((hx + 2, hy + 5, hx + 2, hy + 6), fill=eye)
+            draw.rectangle((hx + 5, hy + 5, hx + 5, hy + 6), fill=eye)
+
+    # Torso
+    ty = hy + 9
+    draw.rectangle((hx + 1, ty, hx + 6, min(25, ty + 7)), fill=shirt)
+
+    # Pose-distinctive arms
+    if frame_index in (94, 57, 60, 61, 102, 103):
+        # Arms raised high
+        draw.rectangle((max(0, hx - 1), max(0, ty - 5), hx, ty + 1), fill=skin)
+        draw.rectangle((min(15, hx + 7), max(0, ty - 5), min(15, hx + 8), ty + 1), fill=skin)
+    elif frame_index in (80, 81, 58, 59, 89, 111, 112):
+        # Extended forward working/reaching arm
+        draw.rectangle((min(15, hx + 6), ty + 1, min(15, hx + 10), ty + 3), fill=skin)
+    elif frame_index == 15:
+        # Knocking / punching upward
+        draw.rectangle((min(15, hx + 6), max(0, ty - 4), min(15, hx + 8), ty + 2), fill=skin)
+    elif frame_index in (90, 104, 105):
+        # Hand near mouth (drinking / tasting)
+        draw.rectangle((hx + 2, ty - 1, hx + 5, ty + 2), fill=skin)
+    elif frame_index == 96:
+        # Nervous sweat drop beside head
+        draw.rectangle((max(0, hx - 1), ty + 1, hx, ty + 6), fill=skin)
+        draw.rectangle((min(15, hx + 7), ty + 1, min(15, hx + 8), ty + 6), fill=skin)
+        draw.rectangle((min(15, hx + 8), hy + 2, min(15, hx + 9), hy + 4), fill=(110, 190, 245, 255))
+    elif frame_index in (98, 99, 100):
+        # Hands forward on lap / harp
+        draw.rectangle((hx + 1, ty + 2, hx + 6, ty + 4), fill=skin)
+    else:
+        draw.rectangle((max(0, hx - 1), ty + 1, hx, min(25, ty + 6)), fill=skin)
+        draw.rectangle((min(15, hx + 7), ty + 1, min(15, hx + 8), min(25, ty + 6)), fill=skin)
+
+    # Legs / boots
+    ly = min(26, ty + 8)
+    if frame_index in (35, 95, 98, 99, 100):
+        draw.rectangle((hx + 1, ly, hx + 6, min(29, ly + 3)), fill=pants)
+        draw.rectangle((hx + 1, min(30, ly + 3), hx + 6, 31), fill=boots)
+    else:
+        draw.rectangle((hx + 1, ly, hx + 3, min(29, ly + 4)), fill=pants)
+        draw.rectangle((hx + 4, ly, hx + 6, min(29, ly + 4)), fill=pants)
+        draw.rectangle((hx + 1, 29, hx + 3, 31), fill=boots)
+        draw.rectangle((hx + 4, 29, hx + 6, 31), fill=boots)
+
+    if flip:
+        img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    return img
+
+
+def compose_farmer_frame(layers, frame_index, gender='female', *, flip=False):
+    """Compose one 16×32 farmer cutscene frame (0..125) from real farmer layers.
+
+    Uses Stardew's 6-column × 21-row FarmerSprite layout when the full 288×672
+    body/pants textures are present, and falls back gracefully when given short
+    3-row synthetic sheets.
+    """
+    if type(frame_index) is not int or not 0 <= frame_index <= FARMER_MAX_FRAME:
+        raise XnbError(f'Farmer frame index must be between 0 and {FARMER_MAX_FRAME}.')
+    gender = str(gender).lower()
+    if gender not in ('female', 'male'):
+        raise XnbError('Choose Woman or Man for the farmer preview.')
+
+    female = gender == 'female'
+    body, pants, shirts, hair = (layers[n] for n in ('body', 'pants', 'shirts', 'hair'))
+    skin, shoes = layers['skin'], layers['shoes']
+    minimums = ((body, (278, 96)), (pants, (192, 96)), (shirts, (256, 32)),
+                (hair, (128, 288 if female else 96)), (skin, (3, 1)), (shoes, (4, 3)))
+    if any(im.width < size[0] or im.height < size[1] for im, size in minimums):
+        raise XnbError('The local farmer layers have unsupported dimensions.')
+
+    row, col = divmod(frame_index, 6)
+    facing, dx, dy = _pose_meta(frame_index, body=body, col=col, row=row)
+
+    # Short synthetic sheets (e.g. 288×96 in unit tests) only contain rows 0..2.
+    if (row + 1) * 32 > body.height or (row + 1) * 32 > pants.height:
+        sheet = compose_farmer(layers, gender)
+        walk_row = {2: 0, 1: 1, 0: 2, 3: 3}[facing]
+        base = sheet.crop((0, walk_row * 32, 16, (walk_row + 1) * 32))
+        return _apply_pose_adjustment(base, frame_index, flip=flip)
+
+    palette = _farmer_palette(body, skin, shoes, shirts)
+    x, y = col * 16, row * 32
+    torso = _remap_body_crop(body.crop((x, y, x + 16, y + 32)), palette)
+    arms = _remap_body_crop(body.crop((96 + x, y, 112 + x, y + 32)), palette)
+    px = (96 if female else 0) + x
+    trousers = _tint(pants.crop((px, y, px + 16, y + 32)), (60, 90, 150))
+
+    target = Image.new('RGBA', (16, 32))
+    if facing == 0:
+        target.alpha_composite(arms)
+    target.alpha_composite(torso)
+    target.alpha_composite(trousers)
+
+    if frame_index != 117:
+        sy = {2: 0, 1: 8, 3: 16, 0: 24}[facing]
+        shirt = shirts.crop((0, sy, 8, sy + 8))
+        shirt.alpha_composite(shirts.crop((128, sy, 136, sy + 8)))
+        shirt_x = max(0, min(8, 4 + dx))
+        shirt_y = max(0, min(24, 15 + dy))
+        target.alpha_composite(shirt, (shirt_x, shirt_y))
+
+    hair_index = 16 if female else 0
+    hx = hair_index * 16 % hair.width
+    hy = hair_index * 16 // hair.width * 96
+    hair_row = {2: 0, 1: 1, 3: 1, 0: 2}[facing]
+    hairstyle = _tint(hair.crop((hx, hy + hair_row * 32, hx + 16, hy + hair_row * 32 + 32)), (120, 80, 45))
+    hair_x = max(-4, min(4, dx))
+    hair_y = max(-4, min(6, (1 if facing == 0 else 1) + dy))
+    # Composite hairstyle clipped cleanly inside the 16×32 frame
+    hair_canvas = Image.new('RGBA', (16, 32))
+    hair_canvas.paste(hairstyle, (hair_x, hair_y))
+    target.alpha_composite(hair_canvas)
+
+    if facing != 0:
+        target.alpha_composite(arms)
+
+    if flip:
+        target = target.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    return target
+
+
+def render_farmer_pose_preview(frame_index, gender='female', *, game_root=None, layers=None, farmer_sheet=None, flip=False):
+    """Render a recognizable 16×32 visual preview for any FarmerSprite frame (0..125).
+
+    Uses real installed Stardew farmer layers when ``layers`` or ``game_root``
+    is supplied, derives an adjusted preview from a composed 64×128
+    ``farmer_sheet`` if provided, or renders a stylized recognizable fallback
+    pose so Stage previews never fail or lock to walk frames 0..15.
+    """
+    if type(frame_index) is not int or not 0 <= frame_index <= FARMER_MAX_FRAME:
+        raise XnbError(f'Farmer frame index must be between 0 and {FARMER_MAX_FRAME}.')
+    gender = str(gender).lower()
+    if gender not in ('female', 'male'):
+        raise XnbError('Choose Woman or Man for the farmer preview.')
+    flip = bool(flip)
+
+    if layers is not None:
+        return compose_farmer_frame(layers, frame_index, gender, flip=flip)
+
+    if game_root:
+        try:
+            root = content_root(game_root)
+            names = {'body': 'farmer_girl_base' if gender == 'female' else 'farmer_base',
+                     'pants': 'pants', 'shirts': 'shirts', 'hair': 'hairstyles',
+                     'skin': 'skinColors', 'shoes': 'shoeColors'}
+            paths = {kind: asset_path(root, 'Characters/Farmer/' + name) for kind, name in names.items()}
+            dependencies = tuple(stat_key(root, path) for path in paths.values())
+            cache_key = ('farmer_pose', gender, frame_index, flip, dependencies)
+            cached = _CACHE.get(cache_key)
+            if cached is not None:
+                _CACHE.move_to_end(cache_key)
+                return cached['images'][0].copy()
+            loaded_layers = {kind: load_texture(root, 'Characters/Farmer/' + name)[0] for kind, name in names.items()}
+            if dependencies != tuple(stat_key(root, path) for path in paths.values()):
+                raise XnbError('The farmer artwork changed while loading; please retry.')
+            rendered = compose_farmer_frame(loaded_layers, frame_index, gender, flip=flip)
+            _remember(cache_key, {'images': (rendered,)})
+            return rendered.copy()
+        except (XnbError, OSError, ValueError):
+            pass
+
+    if isinstance(farmer_sheet, Image.Image) and farmer_sheet.width >= 64 and farmer_sheet.height >= 128:
+        fw = farmer_sheet.width // 4
+        fh = fw * 2
+        if farmer_sheet.height >= 4 * fh:
+            facing, _, _ = _pose_meta(frame_index)
+            walk_row = {2: 0, 1: 1, 0: 2, 3: 3}[facing]
+            base = farmer_sheet.crop((0, walk_row * fh, fw, (walk_row + 1) * fh))
+            if (fw, fh) != (16, 32):
+                base = base.resize((16, 32), Image.Resampling.NEAREST)
+            return _apply_pose_adjustment(base, frame_index, flip=flip)
+
+    return _stylized_farmer_pose(frame_index, gender, flip=flip)
 
 
 def load_farmer(folder, gender='female'):

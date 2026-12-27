@@ -70,7 +70,7 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(library_projects(self.root), [path])
         self.assertEqual(library_projects(self.root / "missing"), [])
         card = project_card(path)
-        self.assertEqual((card["name"], card["hearts"], card["total"], card["error"]), ("Mira", 1, 8, None))
+        self.assertEqual((card["name"], card["completed_steps"], card["total"], card["error"]), ("Mira", 1, 8, None))
         (self.root / "Broken").mkdir()
         (self.root / "Broken/character.json").write_text("{nope")
         self.assertIsNotNone(project_card(self.root / "Broken/character.json")["error"])

@@ -75,7 +75,7 @@ class StoryExtensionTests(unittest.TestCase):
         self.assertIn("Then let us face tomorrow.$h", entries[branch_key])
         self.assertIn("friendship Example.Sol 50", entries[branch_key])
         self.assertTrue(entries[branch_key].startswith("setSkipActions AddFriendshipPoints Example.Sol 50/"))
-        self.assertTrue(entries[branch_key].endswith("/setSkipActions/endSimultaneousCommand/end"))
+        self.assertTrue(entries[branch_key].endswith("/setSkipActions Null/endSimultaneousCommand/end"))
 
     def test_choice_effects_are_not_granted_by_skipping_before_decision(self):
         self.choice()

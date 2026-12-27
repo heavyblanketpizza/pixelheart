@@ -1,25 +1,30 @@
 """An offline item catalog with explicit gift assignments and local-game import."""
 
+from collections import Counter, deque
 from copy import deepcopy
+from html import escape
 import json
 from pathlib import Path
+import re
 import sys
 
-from PySide6.QtCore import Qt, Signal, QMimeData, QSize, QPoint, QRect, QRectF, QTimer, QEvent
+from PySide6.QtCore import Qt, Signal, QMimeData, QSize, QPoint, QRect, QRectF, QTimer, QEvent, QSignalBlocker
 from PySide6.QtGui import QDrag, QIcon, QPainter, QColor, QPen
 from PySide6.QtWidgets import (
-    QApplication, QWidget, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QFormLayout,
+    QApplication, QWidget, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QStackedLayout,
     QLineEdit, QComboBox, QListWidget, QListWidgetItem, QAbstractItemView,
-    QFileDialog, QDialogButtonBox, QCheckBox, QSizePolicy, QPlainTextEdit,
-    QStyle, QStyledItemDelegate, QMenu, QToolButton,
+    QFileDialog, QDialogButtonBox, QScrollArea, QSizePolicy, QPlainTextEdit,
+    QStyle, QStyledItemDelegate, QMenu, QToolButton, QWidgetAction,
 )
 
 from meetcute_core.catalog import load_catalog, validate_catalog, CatalogValidationError
-from meetcute_core.exporting import ALL_GIFT_TASTES, DEFAULT_GIFT_REACTIONS, GIFT_IDS
-from meetcute_core.gift_defaults import vanilla_gift_tastes
+from meetcute_core.exporting import ALL_GIFT_TASTES, GIFT_IDS, _gift_id
+from meetcute_core.gift_defaults import SPECIAL_GIFT_IDS, vanilla_gift_tastes
 from meetcute_core.gift_presets import GIFT_PRESETS, RECOMMENDED_GIFT_PRESET_ID, get_gift_preset
+from meetcute_core.item_descriptions import describe_item, game_item_strings
 from meetcute_core.validation import MAX_GIFTS_PER_TASTE
-from .craft_icons import taste_pixmap
+from .craft_icons import sparkle_icon, taste_icon, taste_pixmap
+from .game_connection import game_connection
 from .widgets import label, button, card
 from .item_icons import ItemIconStore, texture_commands
 from .schedule_time import install_wheel_guard
@@ -28,6 +33,14 @@ from .wiki_gift_loader import WikiGiftDownload
 
 
 TASTES = ("love", "like", "dislike", "hate")
+TASTE_KEYS = {"love": "1", "like": "2", "neutral": "0", "dislike": "3", "hate": "4"}
+PERSONAL_ROLE = Qt.ItemDataRole.UserRole + 1
+_DISPLAY_NAMES = {
+    "685": "Bait", "SpecificBait": "Targeted Bait",
+    "DriedFruit": "Dried Fruit", "DriedMushrooms": "Dried Mushrooms",
+    "176": "Egg (white)", "180": "Egg (brown)",
+    "174": "Large Egg (white)", "182": "Large Egg (brown)",
+}
 GIFT_MIME = "application/x-meetcute-gift-items"
 EXPORT_COMMAND = "patch export Data/Objects"
 VANILLA_FILE = Path(__file__).resolve().parent.parent / "meetcute_core" / "data" / "vanilla_items.json"
@@ -35,6 +48,31 @@ VANILLA_FILE = Path(__file__).resolve().parent.parent / "meetcute_core" / "data"
 
 def vanilla_catalog():
     return validate_catalog(json.loads(VANILLA_FILE.read_text(encoding="utf-8")))
+
+
+def _tooltip_text(text):
+    """Keep imported names, IDs and descriptions inert, including HTML and URLs."""
+    # Give the tooltip a wrap opportunity inside very long IDs and mod strings.
+    if len(text) > 35:
+        text = re.sub(r"(\S{30})(?=\S)", r"\1" + "\u200b", text)
+    return escape(text, quote=False).replace("\n", "<br>")
+
+
+def _gift_tip(name, category, description, note):
+    # Constrain long custom text on small screens. The full description remains
+    # available to assistive technology and in the item snapshot.
+    lines = description.splitlines()
+    excerpt = "\n".join(lines[:8])
+    if len(excerpt) > 560 or len(lines) > 8:
+        excerpt = excerpt[:560].rstrip() + "…"
+    heading = f"<b>{_tooltip_text(name)}</b>"
+    if category:
+        heading += " · " + _tooltip_text(category)
+    rows = [heading, _tooltip_text(excerpt)]
+    if note:
+        rows.append(f"<small>{_tooltip_text(note)}</small>")
+    body = "".join(f"<tr><td>{row}</td></tr>" for row in rows)
+    return f'<table width="266" cellspacing="0" cellpadding="3">{body}</table>'
 
 
 def _wrap_tile_lines(text, metrics, max_width, max_lines):
@@ -116,11 +154,7 @@ class GiftTileDelegate(QStyledItemDelegate):
         top_pad = 4
         icon = index.data(Qt.ItemDataRole.DecorationRole)
         if isinstance(icon, QIcon) and not icon.isNull():
-            mode = (
-                QIcon.Mode.Disabled if not enabled
-                else QIcon.Mode.Selected if selected
-                else QIcon.Mode.Normal
-            )
+            mode = QIcon.Mode.Normal if enabled else QIcon.Mode.Disabled
             dpr = max(1.0, float(view.devicePixelRatioF()))
             pixmap = icon.pixmap(icon_size, dpr, mode)
             if not pixmap.isNull():
@@ -132,16 +166,22 @@ class GiftTileDelegate(QStyledItemDelegate):
                 painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
                 painter.drawPixmap(QRect(ix, iy, pw, ph), pixmap)
 
+        if index.data(PERSONAL_ROLE):
+            sparkle_icon(16).paint(painter, rect.left() + 3, rect.top() + 3, 16, 16)
+        if selected:
+            painter.setPen(QPen(QColor(COLORS["primary"]), 2))
+            x, y = rect.right() - 14, rect.top() + 9
+            painter.drawLine(x, y, x + 3, y + 3)
+            painter.drawLine(x + 3, y + 3, x + 9, y - 4)
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
         if text:
             painter.setFont(option.font)
             metrics = painter.fontMetrics()
-            max_lines = 3 if getattr(view, "taste", None) else 2
             text_x = rect.left() + 3
             text_w = max(8, rect.width() - 6)
             text_y = rect.top() + top_pad + icon_size.height() + 3
             line_h = metrics.lineSpacing()
-            lines = _wrap_tile_lines(text, metrics, text_w, max_lines)
+            lines = _wrap_tile_lines(text, metrics, text_w, 2)
             if not enabled:
                 color = QColor(COLORS["disabled"])
             elif selected:
@@ -160,11 +200,12 @@ class GiftTileDelegate(QStyledItemDelegate):
 
 class GiftList(QListWidget):
     """Only accept item drags originating from this character's gift editor."""
-    def __init__(self, page, taste=None):
+    def __init__(self, page, taste):
         super().__init__()
         self.page, self.taste = page, taste
         self.drop_area = None
-        self.setAccessibleName((taste.title() + " gifts") if taste else "Available gift items")
+        self.setAccessibleName(taste.title() + " gifts")
+        self.empty_text = "Drop gifts here"
         self.setObjectName("giftTiles")
         self.setViewMode(QListWidget.ViewMode.IconMode)
         self.setMovement(QListWidget.Movement.Static)
@@ -226,12 +267,10 @@ class GiftList(QListWidget):
         width = max(1, self.viewport().width() - margins.left() - margins.right() - 2)
         compact = width < 240 or self.viewport().height() < 180
         icon_size = 24 if compact else 32
-        target_col = 92 if width >= 260 else 86
-        columns = max(2, width // target_col) if width >= 156 else max(1, width // 78)
+        columns = max(2, width // 82) if width >= 148 else 1
         cell_width = min(108, width // columns)
 
-        lines = 3 if self.taste else 2
-        cell_height = icon_size + lines * self.fontMetrics().lineSpacing() + 14
+        cell_height = icon_size + 2 * self.fontMetrics().lineSpacing() + 14
         grid = QSize(cell_width, cell_height)
         if self.iconSize().width() != icon_size:
             self.setIconSize(QSize(icon_size, icon_size))
@@ -244,7 +283,7 @@ class GiftList(QListWidget):
             painter = QPainter(self.viewport())
             painter.setPen(QColor(COLORS["muted"]))
             painter.drawText(self.viewport().rect().adjusted(12, 12, -12, -12), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
-                             "Drop gifts here" if self.taste else "No matching items")
+                             self.empty_text)
             painter.end()
 
     def drop_feedback(self, active):
@@ -261,7 +300,7 @@ class GiftList(QListWidget):
 
     def startDrag(self, actions):
         values = self.selected_values()
-        if not values:
+        if not values or any(self.page.key(value) in SPECIAL_GIFT_IDS for value in values):
             return
         mime = QMimeData()
         mime.setData(GIFT_MIME, json.dumps(values).encode("utf-8"))
@@ -274,7 +313,7 @@ class GiftList(QListWidget):
         try:
             drag.exec(Qt.DropAction.CopyAction | Qt.DropAction.MoveAction, Qt.DropAction.MoveAction)
         finally:
-            for target in [self.page.library, *self.page.lists.values()]:
+            for target in self.page.groups.values():
                 target.drop_feedback(False)
 
     def accepts(self, event):
@@ -319,14 +358,9 @@ class GiftList(QListWidget):
         if event.modifiers() == Qt.KeyboardModifier.NoModifier:
             values = self.selected_values()
             if values:
-                shortcut = {
-                    Qt.Key.Key_1: "love",
-                    Qt.Key.Key_2: "like",
-                    Qt.Key.Key_3: "dislike",
-                    Qt.Key.Key_4: "hate",
-                }.get(event.key())
+                shortcut = next((taste for taste, key in TASTE_KEYS.items() if event.key() == ord(key)), None)
                 if shortcut is not None:
-                    self.page.assign_items(values, shortcut)
+                    self.page.assign_selected(shortcut)
                     event.accept()
                     return
                 if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
@@ -367,7 +401,7 @@ class GameImportDialog(QDialog):
         command_row.addWidget(copy)
         content.addLayout(command_row)
         content.addWidget(label("3. Choose the exported JSON", "sectionTitle"))
-        content.addWidget(label("Select Data_Objects.json in your game's “patch export” folder. You can also select the game folder to find that file.", "muted", True))
+        content.addWidget(label("Select Data_Objects.json in your game's “patch export” folder. For translated mod descriptions, also run patch export Strings/Objects and leave both files together.", "muted", True))
         choices = QHBoxLayout()
         choose = button("Choose exported JSON…", self.choose_export, "primary")
         find = button("Find in game folder…", self.choose_game_folder)
@@ -378,7 +412,7 @@ class GameImportDialog(QDialog):
         root.addWidget(instructions)
         self.status = label("", "muted", True)
         root.addWidget(self.status)
-        root.addWidget(label("This reads an exported snapshot; it does not install mods or edit your game. Export again after changing mods or when save-dependent items change. Item names and IDs stay with this project.", "hint", True))
+        root.addWidget(label("The project keeps imported item names, IDs and descriptions. Export again after changing mods or save-dependent items. Your game files stay unchanged.", "hint", True))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
@@ -478,6 +512,7 @@ class ItemIconsDialog(QDialog):
 class GiftsPage(QWidget):
     changed = Signal()
     download_stopped = Signal()
+    catalog_changed = Signal()
 
     def __init__(self, *, auto_download=False):
         super().__init__()
@@ -495,268 +530,279 @@ class GiftsPage(QWidget):
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(80)
-        self._search_timer.timeout.connect(self.render_library)
+        self._search_timer.timeout.connect(lambda: self._filter_changed())
         self._search_debouncing = False
         self.original = {}
-        self._preset_undo = None
         self._indexed = False
         self._rendered = False
-        self._loading_reactions = False
         self.icon_store = ItemIconStore()
-        self.assignments = {taste: [] for taste in TASTES}
+        self.assignments = {taste: [] for taste in ALL_GIFT_TASTES}
         self.base_catalog = vanilla_catalog()
         self.game_defaults = vanilla_gift_tastes()
+        self._strings = game_item_strings(game_connection().content_root())
+        game_connection().changed.connect(self._refresh_descriptions)
         self.catalog = self.base_catalog
         self.custom_catalog = None
         self.active_list = None
+        self.expanded = None
+        self.narrow = False
         self.items = {}
         self.names = {}
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 10)
-        root.setSpacing(5)
-        starter, starter_layout = card()
-        starter_layout.setContentsMargins(12, 6, 12, 6)
-        starter_layout.setSpacing(3)
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(6)
-        preset_row.addWidget(label("Starter preset", "muted"))
-        self.preset_picker = QComboBox()
-        self.preset_picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.preset_picker.setMinimumContentsLength(14)
-        self.preset_picker.setAccessibleName("Gift preset")
-        install_wheel_guard(self.preset_picker)
-        for preset in GIFT_PRESETS:
-            caption = preset.name + (" (recommended)" if preset.id == RECOMMENDED_GIFT_PRESET_ID else "")
-            self.preset_picker.addItem(caption, preset.id)
-        self.preset_picker.setCurrentIndex(self.preset_picker.findData(RECOMMENDED_GIFT_PRESET_ID))
-        preset_row.addWidget(self.preset_picker, 1)
-        self.apply_preset_button = button("Apply preset", self.apply_preset, "primary")
-        self.apply_preset_button.setAccessibleName("Apply the selected gift preset")
-        preset_row.addWidget(self.apply_preset_button)
-        self.undo_preset_button = button("Undo preset", self.undo_preset, "quiet")
-        self.undo_preset_button.setToolTip("Undo the last preset before making another gift edit.")
-        self.undo_preset_button.setEnabled(False)
-        preset_row.addWidget(self.undo_preset_button)
-        self.preset_preview_button = button("Preview gifts ▸", self.toggle_preset_preview, "quiet")
-        self.preset_preview_button.setCheckable(True)
-        self.preset_preview_button.setAccessibleName("Show or hide the gift preset preview")
-        preset_row.addWidget(self.preset_preview_button)
-        starter_layout.addLayout(preset_row)
-        meta_row = QHBoxLayout()
-        meta_row.setSpacing(10)
-        self.preset_description = label("", "muted", True)
-        meta_row.addWidget(self.preset_description, 1)
-        self.preset_plan_label = label("", "hint", True)
-        self.preset_plan_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        meta_row.addWidget(self.preset_plan_label, 1)
-        starter_layout.addLayout(meta_row)
-        self.preset_preview = QWidget()
-        preview_grid = QGridLayout(self.preset_preview)
-        preview_grid.setContentsMargins(0, 4, 0, 2)
-        preview_grid.setHorizontalSpacing(14)
-        preview_grid.setVerticalSpacing(4)
-        self.preset_preview_labels = {}
-        for column, taste in enumerate(TASTES):
-            preview_grid.addWidget(label(taste.title(), "muted"), 0, column)
-            names = label("", "hint", True)
-            names.setAlignment(Qt.AlignmentFlag.AlignTop)
-            preview_grid.addWidget(names, 1, column)
-            preview_grid.setColumnStretch(column, 1)
-            self.preset_preview_labels[taste] = names
-        starter_layout.addWidget(self.preset_preview)
-        self.preset_preview.hide()
-        self.preset_status = label("", "muted", True)
-        self.preset_status.hide()
-        starter_layout.addWidget(self.preset_status)
-        root.addWidget(starter)
+        self._undo_action = None
+        self._undo_stack = deque(maxlen=60)
 
-        source_row = QHBoxLayout()
-        source_row.setSpacing(6)
-        self.source_label = label("", "badge")
-        source_row.addWidget(self.source_label)
-        self.show_game_defaults = QCheckBox("Show gifts everyone shares")
-        self.show_game_defaults.setChecked(True)
-        self.show_game_defaults.setAccessibleName("Show gift tastes most villagers share")
-        self.show_game_defaults.setToolTip(
-            "Villagers share some tastes: nearly everyone loves a Prismatic Shard. "
-            "Shared tastes count for them too unless you choose otherwise."
-        )
-        source_row.addWidget(self.show_game_defaults)
-        source_row.addStretch()
-        self.wiki_button = button("Download icons", self.download_wiki_icons, "quiet")
-        source_row.addWidget(self.wiki_button)
+        self.pages = QStackedLayout(self)
+        self.pages.setContentsMargins(0, 0, 0, 10)
+        self.board = QWidget()
+        self.pages.addWidget(self.board)
+        root = QVBoxLayout(self.board)
+        root.setContentsMargins(0, 0, 0, 5)
+        root.setSpacing(8)
+        self._build_toolbar(root)
+        self._build_groups(root)
+        self._build_actions(root)
+        self._build_presets()
+        self._refresh_taste_icons()
+        self._index_catalog()
+
+    def _build_toolbar(self, root):
+        self.toolbar = QHBoxLayout()
+        self.toolbar.setSpacing(6)
+        fields = QHBoxLayout()
+        fields.setSpacing(6)
+        self.toolbar.addLayout(fields, 1)
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+        self.toolbar.addLayout(tools)
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setAccessibleName("Search all gifts")
+        self.search.textEdited.connect(self._on_search_edited)
+        self.search.textChanged.connect(self._on_search_changed)
+        self.search.returnPressed.connect(self._focus_results)
+        fields.addWidget(self.search, 1)
+        self.filter = QComboBox()
+        self.filter.setAccessibleName("Filter all gifts by item type")
+        self.filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.filter.setMinimumContentsLength(13)
+        install_wheel_guard(self.filter)
+        self.filter.currentIndexChanged.connect(self._filter_changed)
+        fields.addWidget(self.filter)
+        self.preset_preview_button = button("Presets", self.show_presets)
+        self.preset_preview_button.setToolTip("Preview a starter preset before applying it")
+        tools.addWidget(self.preset_preview_button)
+        self.undo_button = button("Undo", self.undo)
+        self.undo_button.setEnabled(False)
+        tools.addWidget(self.undo_button)
         self.item_list_button = QToolButton()
         self.item_list_button.setText("Item list")
         self.item_list_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.item_list_button.setAccessibleName("Item list options")
+        self.item_list_button.setAccessibleName("Item list and artwork options")
         item_menu = QMenu(self.item_list_button)
+        self.item_list_button.setMenu(item_menu)
+        tools.addWidget(self.item_list_button)
+        root.addLayout(self.toolbar)
+
+        def menu_widget(widget):
+            entry = QWidgetAction(item_menu)
+            entry.setDefaultWidget(widget)
+            item_menu.addAction(entry)
+            return entry
+
+        self.source_label = label("", "muted")
+        self.source_label.setMargin(8)
+        menu_widget(self.source_label)
         self.import_button = item_menu.addAction("Load items from my game…", self.import_game)
         self.reset_catalog_button = item_menu.addAction("Use the game's usual items", self.reset_catalog)
+        item_menu.addSeparator()
         item_menu.addAction("Use item pictures from my game…", self.import_icons)
-        self.item_list_button.setMenu(item_menu)
-        source_row.addWidget(self.item_list_button)
-        root.addLayout(source_row)
-        self.catalog_notice = label("", "hint", True)
-        self.catalog_notice.hide()
-        root.addWidget(self.catalog_notice)
-        columns = QHBoxLayout()
-        columns.setSpacing(8)
-        library, content = card()
-        library.setMinimumWidth(218)
-        content.setContentsMargins(8, 6, 8, 6)
-        content.setSpacing(4)
-        library_header = QHBoxLayout()
-        library_header.setContentsMargins(0, 0, 0, 0)
-        library_header.setSpacing(6)
-        library_header.addWidget(label("All gifts", "sectionTitle"))
-        library_header.addStretch()
-        self.results = label("", "hint")
-        library_header.addWidget(self.results)
-        content.addLayout(library_header)
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Search gifts…")
-        self.search.setClearButtonEnabled(True)
-        self.search.setAccessibleName("Search gift items")
-        content.addWidget(self.search)
-        self.filter = QComboBox()
-        self.filter.setAccessibleName("Filter gift items by type")
-        install_wheel_guard(self.filter)
-        content.addWidget(self.filter)
-        self.unassigned_only = QCheckBox("Only gifts not chosen yet")
-        content.addWidget(self.unassigned_only)
-        self.library = GiftList(self)
-        self.library.set_drop_area(library)
-        self.library.setToolTip("Pick gifts, then press 1–4 or choose Love, Like, Dislike, Hate, or Clear (Del). You can also drag them into a panel.")
-        self.library.setMinimumHeight(96)
-        content.addWidget(self.library, 1)
-
-        assign_grid = QGridLayout()
-        assign_grid.setContentsMargins(0, 2, 0, 0)
-        assign_grid.setHorizontalSpacing(4)
-        assign_grid.setVerticalSpacing(3)
-        assign_grid.setColumnStretch(0, 1)
-        assign_grid.setColumnStretch(1, 1)
-        self.taste_buttons = {}
-        shortcuts = {"love": "1", "like": "2", "dislike": "3", "hate": "4", "clear": "Del"}
-        for idx, taste in enumerate((*TASTES, None)):
-            key = taste or "clear"
-            widget = QToolButton()
-            widget.setObjectName("painterToggle")
-            widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-            widget.setText(taste.title() if taste else "Clear")
-            widget.setMinimumHeight(24)
-            widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            widget.clicked.connect(lambda checked=False, choice=taste: self.assign_selected(choice))
-            hint = f"{taste.title()} the picked gifts ({shortcuts[key]})" if taste else f"Return the picked gifts to the shared taste ({shortcuts[key]})"
-            widget.setToolTip(hint)
-            widget.setAccessibleName(taste.title() if taste else "Clear gift taste")
-            widget.setEnabled(False)
-            if idx < 4:
-                assign_grid.addWidget(widget, idx // 2, idx % 2)
-            else:
-                assign_grid.addWidget(widget, 2, 0, 1, 2)
-            self.taste_buttons[key] = widget
-        content.addLayout(assign_grid)
+        self.wiki_button = button("Download icons", self.download_wiki_icons, "quiet")
+        self.wiki_entry = menu_widget(self.wiki_button)
         self.icon_status = label("", "hint", True)
-        content.addWidget(self.icon_status)
-        columns.addWidget(library, 1)
-        grid = QGridLayout()
-        grid.setSpacing(6)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-        grid.setRowStretch(0, 1)
-        grid.setRowStretch(1, 1)
-        self.lists, self.counts, self.clear_buttons, self.taste_icons = {}, {}, {}, {}
-        for index, taste in enumerate(TASTES):
+        self.icon_status.setFixedWidth(300)
+        self.icon_status.setMargin(8)
+        menu_widget(self.icon_status)
+        self.catalog_notice = label("", "hint", True)
+        self.special_notice = label("", "muted", True)
+        self.feedback = label("", "muted", True)
+        for notice in (self.catalog_notice, self.special_notice, self.feedback):
+            notice.hide()
+            root.addWidget(notice)
+
+    def _build_groups(self, root):
+        self.grid = QGridLayout()
+        self.grid.setSpacing(8)
+        self.groups, self.counts, self.headings, self.taste_icons = {}, {}, {}, {}
+        for taste in ("neutral", *TASTES):
             frame, content = card()
             frame.setProperty("taste", taste)
-            content.setContentsMargins(8, 6, 8, 6)
-            content.setSpacing(3)
-            title_row = QHBoxLayout()
-            title_row.setContentsMargins(0, 0, 0, 0)
-            title_row.setSpacing(6)
-            icon_label = label("")
-            icon_label.setFixedSize(14, 14)
-            icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.taste_icons[taste] = icon_label
-            title_row.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignVCenter)
-            title_row.addWidget(label(taste.title(), "sectionTitle"), 0, Qt.AlignmentFlag.AlignVCenter)
-            title_row.addStretch()
-            clear_btn = button("Clear", lambda checked=False, key=taste: self.assign_items(self.lists[key].selected_values(), None), "quiet")
-            clear_btn.setToolTip(f"Clear selected {taste} gifts back to shared taste (Del)")
-            clear_btn.setAccessibleName(f"Clear selected {taste} gifts")
-            clear_btn.setEnabled(False)
-            title_row.addWidget(clear_btn)
-            self.clear_buttons[taste] = clear_btn
-            content.addLayout(title_row)
-            self.counts[taste] = label("0 items", "hint")
-            content.addWidget(self.counts[taste])
+            content.setContentsMargins(6, 2, 6, 6)
+            content.setSpacing(2)
+            heading = button("", lambda _checked=False, t=taste: self.expand_group(t), "quiet")
+            heading.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            heading.setCursor(Qt.CursorShape.PointingHandCursor)
+            title = QHBoxLayout(heading)
+            title.setContentsMargins(5, 0, 5, 0)
+            title.setSpacing(6)
+            self.taste_icons[taste] = label("")
+            title.addWidget(self.taste_icons[taste])
+            title.addWidget(label(taste.title(), "sectionTitle"))
+            self.counts[taste] = label("", "hint")
+            title.addStretch()
+            title.addWidget(self.counts[taste])
+            self.headings[taste] = heading
+            content.addWidget(heading)
             target = GiftList(self, taste)
             target.set_drop_area(frame)
-            target.setToolTip(f"Drop gifts anywhere in this panel to set {taste.title()}. Keys 1–4 move selection; Del clears.")
-            self.lists[taste] = target
+            target.setToolTip("Drag gifts here or choose a taste below.")
+            self.groups[taste] = target
             content.addWidget(target, 1)
-            grid.addWidget(frame, index // 2, index % 2)
-        self._refresh_taste_icons()
-        columns.addLayout(grid, 2)
-        root.addLayout(columns, 1)
+        self.library = self.groups["neutral"]
+        self.lists = {taste: self.groups[taste] for taste in TASTES}
+        self._arrange_groups()
+        root.addLayout(self.grid, 1)
 
-        reactions_header = QHBoxLayout()
-        reactions_header.setSpacing(8)
-        self.reactions_toggle = button("What they say when gifted ▸", lambda: None, "quiet")
-        self.reactions_toggle.setCheckable(True)
-        self.reactions_toggle.toggled.connect(self.toggle_reactions)
-        self.reactions_toggle.setAccessibleName("Show or hide custom gift reaction lines")
-        reactions_header.addWidget(self.reactions_toggle)
-        self.reactions_summary = label("Using default lines", "hint")
-        reactions_header.addWidget(self.reactions_summary)
-        reactions_header.addStretch()
-        root.addLayout(reactions_header)
-        self.reactions_panel, reactions_layout = card()
-        reactions_layout.setContentsMargins(12, 8, 12, 8)
-        reactions_layout.setSpacing(6)
-        reactions_form = QFormLayout()
-        reactions_form.setHorizontalSpacing(12)
-        reactions_form.setVerticalSpacing(6)
-        self.reaction_fields = {}
-        for taste in ALL_GIFT_TASTES:
-            field = QLineEdit()
-            field.setMaxLength(2000)
-            field.setClearButtonEnabled(True)
-            field.setPlaceholderText(f'Default: "{DEFAULT_GIFT_REACTIONS[taste]}" — leave blank to use default')
-            field.setAccessibleName(f"{taste.title()} gift reaction")
-            field.textChanged.connect(self._reaction_edited)
-            reactions_form.addRow(label(taste.title(), "muted"), field)
-            self.reaction_fields[taste] = field
-        reactions_layout.addLayout(reactions_form)
-        self.reactions_error = label("", "badge", True)
-        self.reactions_error.setProperty("tone", "error")
-        self.reactions_error.hide()
-        reactions_layout.addWidget(self.reactions_error)
-        self.reactions_panel.hide()
-        root.addWidget(self.reactions_panel)
+    def _arrange_groups(self):
+        rows, cols = (3, 2) if self.narrow else (2, 3)
+        for index in range(3):
+            self.grid.setColumnStretch(index, int(index < cols))
+            self.grid.setRowStretch(index, int(index < rows))
+        for taste, target in self.groups.items():
+            frame = target.drop_area
+            self.grid.removeWidget(frame)
+            frame.setVisible(not self.expanded or taste == self.expanded)
+            target.setMinimumHeight(68 if self.narrow else 100)
+            self.headings[taste].setMaximumHeight(26 if self.narrow else 42)
+            margins = (5, 0, 5, 3) if self.narrow else (6, 2, 6, 6)
+            frame.layout().setContentsMargins(*margins)
+            if taste == self.expanded:
+                self.grid.addWidget(frame, 0, 0, rows, cols)
+            elif not self.expanded:
+                if taste == "neutral":
+                    height, width = (1, 2) if self.narrow else (2, 1)
+                    self.grid.addWidget(frame, 0, 0, height, width)
+                else:
+                    row, column = divmod(TASTES.index(taste), 2)
+                    self.grid.addWidget(frame, row + rows - 2, column + cols - 2)
+            action = "Back to all tastes" if taste == self.expanded else f"Expand {taste.title()} gifts"
+            self.headings[taste].setAccessibleName(action)
+            self.headings[taste].setToolTip(action)
+            self._update_count(taste)
 
-        self.feedback = label("", "muted", True)
-        self.feedback.hide()
-        root.addWidget(self.feedback)
-        multi_key = "Cmd-click" if sys.platform == "darwin" else "Ctrl-click"
-        self.keyboard_hint = label(
-            f"Pick gifts and press 1–4 (Love/Like/Dislike/Hate), Del to clear, or drag between panels. {multi_key} picks several.",
-            "hint", True,
-        )
-        root.addWidget(self.keyboard_hint)
-        self.search.textEdited.connect(self._on_search_edited)
-        self.search.textChanged.connect(self._on_search_changed)
-        self.filter.currentIndexChanged.connect(self.render_library)
-        self.unassigned_only.toggled.connect(self.render_library)
-        self.show_game_defaults.toggled.connect(self.render)
-        self.preset_picker.currentIndexChanged.connect(self.refresh_preset)
-        self._index_catalog()
+    def _update_count(self, taste):
+        listing = self.groups[taste]
+        total = getattr(listing, "total", 0)
+        count = f"{listing.count()} / {total}" if listing.count() != total else str(total)
+        suffix = "  ·  Back to all" if taste == self.expanded else "  ↗"
+        self.counts[taste].setText(count + suffix)
+
+    def expand_group(self, taste):
+        self.expanded = None if taste == self.expanded else taste
+        if self.expanded and self.active_list and self.active_list.taste != self.expanded:
+            self.active_list.clearSelection()
+        self._arrange_groups()
+        if taste:
+            self.headings[taste].setFocus()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            if self.pages.currentWidget() == self.preset_preview:
+                self.show_board()
+            elif self.expanded:
+                self.expand_group(self.expanded)
+            elif self.search.text():
+                self.search.clear()
+            else:
+                return super().keyPressEvent(event)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _build_actions(self, root):
+        bar, layout = card()
+        self.action_bar = bar
+        layout.setContentsMargins(10, 7, 10, 7)
+        self.action_layout = QHBoxLayout()
+        self.action_layout.setSpacing(6)
+        details = QVBoxLayout()
+        details.setSpacing(1)
+        self.selected_name = label("", "sidebarName")
+        self.selected_taste = label("", "hint")
+        for field in (self.selected_name, self.selected_taste):
+            field.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            details.addWidget(field)
+        self.selection_details = QHBoxLayout()
+        self.selection_details.addLayout(details, 1)
+        self.action_layout.addLayout(self.selection_details, 1)
+        self.buttons = QHBoxLayout()
+        self.buttons.setSpacing(5)
+        self.taste_buttons = {}
+        for taste, key in TASTE_KEYS.items():
+            choice = QToolButton()
+            choice.setObjectName("painterToggle")
+            choice.setIconSize(QSize(14, 14))
+            choice.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            choice.setText(taste.title())
+            choice.setToolTip(f"Set to {taste.title()} ({key})")
+            choice.setAccessibleName("Set taste to " + taste.title())
+            choice.setCheckable(True)
+            choice.clicked.connect(lambda _checked=False, t=taste: self.assign_selected(t))
+            self.taste_buttons[taste] = choice
+            self.buttons.addWidget(choice)
+        self.reset_button = button("Reset to defaults", lambda: self.assign_selected(None), "quiet")
+        self.reset_button.setToolTip("Remove the selected personal choices and restore the game defaults (Del)")
+        self.buttons.addWidget(self.reset_button)
+        self.action_layout.addLayout(self.buttons)
+        layout.addLayout(self.action_layout)
+        root.addWidget(bar)
+
+        footer = QHBoxLayout()
+        self.legend = label("")
+        footer.addWidget(self.legend)
+        footer.addWidget(label("Your choice", "hint"))
+        footer.addStretch()
+        self.multi_key = "Cmd-click" if sys.platform == "darwin" else "Ctrl-click"
+        self.keyboard_hint = label(f"{self.multi_key} selects several.", "hint")
+        self.keyboard_hint.setToolTip("1 Love   2 Like   3 Dislike   4 Hate   0 Neutral   Del Reset")
+        self.results = label("", "hint")
+        footer.addWidget(self.keyboard_hint)
+        footer.addWidget(self.results)
+        root.addLayout(footer)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        narrow = self.width() < 590
+        if narrow != self.narrow:
+            self.narrow = narrow
+            self.toolbar.setDirection(QHBoxLayout.Direction.TopToBottom if narrow else QHBoxLayout.Direction.LeftToRight)
+            self.action_layout.setSpacing(2 if narrow else 6)
+            pad = 3 if narrow else 7
+            self.action_bar.layout().setContentsMargins(10, pad, 10, pad)
+            self.board.layout().setSpacing(4 if narrow else 8)
+            self.grid.setSpacing(5 if narrow else 8)
+            self._arrange_groups()
+            if self.pages.currentWidget() == self.preset_preview:
+                self.refresh_preset()
+        prefix = "" if self.width() < 640 else "Drag between groups or choose a taste. "
+        self.keyboard_hint.setText(prefix + f"{self.multi_key} selects several.")
+        self.filter.setMinimumContentsLength(9 if self.width() < 700 else 13)
+        compact = self.width() < 790
+        self.action_layout.setDirection(QHBoxLayout.Direction.TopToBottom if compact else QHBoxLayout.Direction.LeftToRight)
+        reset_layout = self.selection_details if compact else self.buttons
+        if reset_layout.indexOf(self.reset_button) < 0:
+            reset_layout.addWidget(self.reset_button)
+        for choice in self.taste_buttons.values():
+            choice.setSizePolicy(QSizePolicy.Policy.Expanding if compact else QSizePolicy.Policy.Fixed,
+                                 QSizePolicy.Policy.Fixed)
+            choice.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly if self.width() < 690
+                                      else Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
 
     def _refresh_taste_icons(self):
         dpr = max(1.0, float(self.devicePixelRatioF()))
         for taste, icon_label in self.taste_icons.items():
-            icon_label.setPixmap(taste_pixmap(taste, 14, dpr))
+            icon_label.setPixmap(taste_pixmap(taste, 16, dpr))
+            self.taste_buttons[taste].setIcon(taste_icon(taste, 14))
+        self.legend.setPixmap(sparkle_icon().pixmap(QSize(16, 16), dpr))
 
     def changeEvent(self, event):
         super().changeEvent(event)
@@ -767,13 +813,9 @@ class GiftsPage(QWidget):
             QEvent.Type.ApplicationFontChange,
         ):
             self._refresh_taste_icons()
-            for listing in (self.library, *self.lists.values()):
+            for listing in self.groups.values():
                 listing.fit_tiles()
                 listing.viewport().update()
-
-    def toggle_reactions(self, checked):
-        self.reactions_panel.setVisible(checked)
-        self.reactions_toggle.setText("What they say when gifted ▾" if checked else "What they say when gifted ▸")
 
     def _on_search_edited(self, _text):
         self._search_debouncing = True
@@ -783,176 +825,228 @@ class GiftsPage(QWidget):
         if self._search_debouncing:
             self._search_debouncing = False
             return
+        self._filter_changed()
+
+    def _filter_changed(self):
         self._search_timer.stop()
-        self.render_library()
+        if self.expanded:
+            self.expand_group(None)
+        self.render(filtering=True)
 
-    def _update_reactions_state(self):
-        custom_count = 0
-        has_slash = False
-        has_token = False
-        for field in self.reaction_fields.values():
-            text = field.text()
-            if text.strip():
-                custom_count += 1
-            bad_slash = "/" in text
-            bad_token = "{{" in text
-            if bad_slash:
-                has_slash = True
-            if bad_token:
-                has_token = True
-            bad = bad_slash or bad_token
-            if field.property("error") != bad:
-                field.setProperty("error", bad)
-                field.style().unpolish(field)
-                field.style().polish(field)
-        self.reactions_summary.setText(
-            f"{custom_count} custom {'line' if custom_count == 1 else 'lines'}" if custom_count else "Using default lines"
-        )
-        messages = []
-        if has_slash:
-            messages.append("Gift reactions cannot contain '/' because Stardew uses '/' to separate fields.")
-        if has_token:
-            messages.append("Content Patcher {{tokens}} are not supported in gift reactions; use game dialogue commands instead.")
-        if messages:
-            self.reactions_error.setText(" ".join(messages))
-            self.reactions_error.show()
-        else:
-            self.reactions_error.hide()
+    def _focus_results(self):
+        if self._search_timer.isActive():
+            self._filter_changed()
+        target = self.active_list or next((group for group in self.groups.values() if group.count()), None)
+        if target:
+            target.setFocus()
+            if not target.selectedItems():
+                target.setCurrentRow(0)
 
-    def _reaction_edited(self, *_):
-        self._update_reactions_state()
-        if not self._loading_reactions:
+    def set_undo_action(self, action):
+        """Use the workspace's chronological history when hosted in the main window."""
+        self._undo_action = action
+        self._undo_stack.clear()
+        self.undo_button.setToolTip("Undo the last project edit")
+        self.undo_button.setEnabled(action.isEnabled())
+        action.enabledChanged.connect(self.undo_button.setEnabled)
+
+    def _remember(self):
+        if self._undo_action is None:
+            self._undo_stack.append(deepcopy(self.assignments))
+            self.undo_button.setEnabled(True)
+
+    def _reset_undo(self):
+        self._undo_stack.clear()
+        if self._undo_action is None:
+            self.undo_button.setEnabled(False)
+
+    def undo(self):
+        if self._undo_action is not None:
+            self._undo_action.trigger()
+        elif self._undo_stack:
+            self.assignments = self._undo_stack.pop()
+            self.undo_button.setEnabled(bool(self._undo_stack))
+            self.render()
             self.changed.emit()
 
-    def _load_reactions(self, reactions):
-        self._loading_reactions = True
-        try:
-            source = reactions if isinstance(reactions, dict) else {}
-            for taste, field in self.reaction_fields.items():
-                text = source.get(taste, "")
-                value = text if isinstance(text, str) else ""
-                if field.text() != value:
-                    field.setText(value)
-        finally:
-            self._loading_reactions = False
-        self._update_reactions_state()
+    def _build_presets(self):
+        self.preset_preview = QWidget()
+        self.pages.addWidget(self.preset_preview)
+        root = QVBoxLayout(self.preset_preview)
+        root.setContentsMargins(0, 0, 0, 0)
+        header = QHBoxLayout()
+        self.back_button = button("← Back to gifts", self.show_board, "quiet")
+        header.addWidget(self.back_button)
+        header.addStretch()
+        header.addWidget(label("Preview preset", "sectionTitle"))
+        root.addLayout(header)
+        frame, content = card()
+        content.setContentsMargins(14, 12, 14, 12)
+        content.setSpacing(8)
+        row = QHBoxLayout()
+        row.addWidget(label("Starter preset", "muted"))
+        self.preset_picker = QComboBox()
+        install_wheel_guard(self.preset_picker)
+        self.preset_picker.setAccessibleName("Gift preset")
+        for preset in GIFT_PRESETS:
+            self.preset_picker.addItem(preset.name, preset.id)
+        self.preset_picker.setCurrentIndex(self.preset_picker.findData(RECOMMENDED_GIFT_PRESET_ID))
+        self.preset_picker.currentIndexChanged.connect(self.refresh_preset)
+        row.addWidget(self.preset_picker, 1)
+        content.addLayout(row)
+        self.preset_description = label("", "muted", True)
+        content.addWidget(self.preset_description)
+        plan = QHBoxLayout()
+        self.preset_plan_label = label("", None, True)
+        plan.addWidget(self.preset_plan_label, 1)
+        self.apply_preset_button = button("Apply changes", self.apply_preset, "primary")
+        plan.addWidget(self.apply_preset_button)
+        content.addLayout(plan)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        sheet = QWidget()
+        self.preview_grid = QGridLayout(sheet)
+        self.preview_grid.setContentsMargins(0, 0, 0, 0)
+        self.preview_grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.preview_grid.setHorizontalSpacing(22)
+        self.preview_grid.setColumnStretch(0, 1)
+        scroll.setWidget(sheet)
+        content.addWidget(scroll, 1)
+        self.preset_notes = label("", "muted", True)
+        content.addWidget(self.preset_notes)
+        root.addWidget(frame, 1)
 
-    def toggle_preset_preview(self, checked):
-        self.preset_preview.setVisible(checked)
-        self.preset_preview_button.setText("Hide preview ▾" if checked else "Preview gifts ▸")
+    def show_board(self):
+        self.pages.setCurrentWidget(self.board)
+        self.preset_preview_button.setFocus()
+
+    def reset_view(self):
+        """Start a new project on the full board, without carrying over browsing state."""
+        self._reset_undo()
+        self._search_timer.stop()
+        self._search_debouncing = False
+        self.pages.setCurrentWidget(self.board)
+        if self.expanded:
+            self.expand_group(None)
+        filtered = self.search.text() or self.filter.currentIndex() != 0
+        with QSignalBlocker(self.search), QSignalBlocker(self.filter), QSignalBlocker(self.preset_picker):
+            self.search.clear()
+            self.filter.setCurrentIndex(0)
+            self.preset_picker.setCurrentIndex(self.preset_picker.findData(RECOMMENDED_GIFT_PRESET_ID))
+        if filtered:
+            self.render(selected=[])
+        for group in self.groups.values():
+            group.setCurrentRow(-1)
+            group.clearSelection()
+            group.scrollToTop()
+
+    def show_presets(self):
+        self.refresh_preset()
+        self.pages.setCurrentWidget(self.preset_preview)
+        self.preset_picker.setFocus()
 
     def _preset_plan(self):
         preset = get_gift_preset(self.preset_picker.currentData())
         assigned = self.memberships()
-        additions = {taste: [] for taste in TASTES}
-        kept, missing = 0, 0
+        changes, matches, kept, missing = [], [], [], []
         for taste, item_ids in preset.gifts.items():
             for item_id in item_ids:
                 if item_id in assigned:
-                    kept += 1
+                    kept.append(item_id)
                 elif item_id not in self.items:
-                    missing += 1
+                    missing.append(item_id)
+                elif self.game_defaults.get(item_id) == taste:
+                    matches.append(item_id)
                 else:
-                    additions[taste].append("(O)" + item_id)
-        return preset, additions, kept, missing
+                    changes.append((item_id, taste))
+        return preset, changes, matches, kept, missing
 
     def refresh_preset(self):
-        preset, additions, kept, missing = self._preset_plan()
+        preset, changes, matches, kept, missing = self._preset_plan()
         self.preset_description.setText(preset.description)
-        total = sum(map(len, additions.values()))
-        full = [taste.title() for taste in TASTES
-                if len(self.assignments[taste]) + len(additions[taste]) > MAX_GIFTS_PER_TASTE]
-        if full:
-            detail = f"{', '.join(full)} would exceed {MAX_GIFTS_PER_TASTE} gifts. Remove some items first."
-        else:
-            detail = f"{total} new gifts · Keeps your existing choices." if total else "No new gifts to add."
-            if kept:
-                detail += f" {kept} already assigned."
-            if missing:
-                detail += f" {missing} unavailable in this catalog."
-        self.preset_plan_label.setText(detail)
-        self.apply_preset_button.setEnabled(total > 0 and not full)
-        base_items = {item["id"]: item for item in self.base_catalog["items"]}
-        assigned = self.memberships()
-        for taste, item_ids in preset.gifts.items():
-            names, details = [], []
-            for item_id in item_ids:
-                record = self.items.get(item_id) or base_items.get(item_id)
-                name = record["name"] if record else f"Object {item_id}"
-                names.append(name)
-                note = f"kept in {assigned[item_id].title()}" if item_id in assigned else "not in this catalog" if item_id not in self.items else f"add to {taste.title()}"
-                details.append(f"{name}: {note}")
-            self.preset_preview_labels[taste].setText(" · ".join(names))
-            self.preset_preview_labels[taste].setToolTip("\n".join(details))
-
-    def _clear_preset_undo(self):
-        self._preset_undo = None
-        self.undo_preset_button.setEnabled(False)
-        self.preset_status.clear()
-        self.preset_status.hide()
-
-    def _prune_original_neutral(self, reassigned_keys):
-        neutral = self.original.get("neutral")
-        if not isinstance(neutral, list) or not reassigned_keys:
-            return False
-        kept = [entry for entry in neutral if not isinstance(entry, str) or self.key(entry) not in reassigned_keys]
-        if len(kept) == len(neutral):
-            return False
+        totals = Counter(taste for _, taste in changes)
+        full = [taste.title() for taste, count in totals.items()
+                if len(self.assignments[taste]) + count > MAX_GIFTS_PER_TASTE]
+        change_label = f"{len(changes)} change" + ("" if len(changes) == 1 else "s")
+        summary = [change_label, f"{len(matches)} already match"]
         if kept:
-            self.original["neutral"] = kept
-        else:
-            self.original.pop("neutral", None)
-        return True
+            summary.append(f"{len(kept)} kept")
+        if missing:
+            summary.append(f"{len(missing)} unavailable")
+        detail = " · ".join(summary)
+        if full:
+            detail += f"\n{', '.join(full)} would exceed {MAX_GIFTS_PER_TASTE} personal choices."
+        self.preset_plan_label.setText(detail)
+        self.apply_preset_button.setText(f"Apply {change_label}")
+        self.apply_preset_button.setEnabled(bool(changes) and not full)
+        while self.preview_grid.count():
+            previous = self.preview_grid.takeAt(0).widget()
+            previous.hide()
+            previous.deleteLater()
+        columns = 1 if self.narrow else 2
+        self.preview_grid.setColumnStretch(1, columns - 1)
+        for index, (item_id, taste) in enumerate(changes):
+            widget = QWidget()
+            row = QHBoxLayout(widget)
+            widget.setToolTip(self.item_tooltip(item_id))
+            row.setContentsMargins(0, 4, 0, 4)
+            art = label("")
+            art.setPixmap(self.item_icon("(O)" + item_id).pixmap(QSize(30, 30), self.devicePixelRatioF()))
+            row.addWidget(art)
+            row.addWidget(label(self.title("(O)" + item_id), None, True), 1)
+            row.addWidget(label(self.game_defaults.get(item_id, "unknown").title() + " →", "hint"))
+            emblem = label("")
+            emblem.setPixmap(taste_pixmap(taste, 14, self.devicePixelRatioF()))
+            row.addWidget(emblem)
+            row.addWidget(label(taste.title(), "muted"))
+            self.preview_grid.addWidget(widget, index // columns, index % columns)
+        base_names = {item["id"]: item["name"] for item in self.base_catalog["items"]}
+        notes = []
+        for group, ids in (("Already match", matches), ("Your choices kept", kept), ("Unavailable", missing)):
+            if ids:
+                names = [self._item_names.get(key, base_names.get(key, key)) for key in ids]
+                notes.append(group + " · " + ", ".join(names))
+        if not kept:
+            notes.append("Your existing choices will be kept.")
+        self.preset_notes.setText("\n".join(notes))
 
     def apply_preset(self):
-        preset, additions, kept, missing = self._preset_plan()
-        total = sum(map(len, additions.values()))
-        updated = {taste: [*self.assignments[taste], *additions[taste]] for taste in TASTES}
-        if any(len(values) > MAX_GIFTS_PER_TASTE for values in updated.values()):
-            self.preset_status.setText(f"This preset would exceed {MAX_GIFTS_PER_TASTE} gifts in one taste. Your gifts were not changed.")
-            self.preset_status.show()
+        _, changes, _, _, _ = self._preset_plan()
+        updated = deepcopy(self.assignments)
+        for item_id, taste in changes:
+            updated[taste].append("(O)" + item_id)
+        if not changes or any(len(values) > MAX_GIFTS_PER_TASTE for values in updated.values()):
+            self.refresh_preset()
             return False
-        if not total:
-            self.preset_status.setText("No gifts were changed. " + self.preset_plan_label.text())
-            self.preset_status.show()
-            return False
-        self._preset_undo = (deepcopy(self.assignments), deepcopy(updated), deepcopy(self.original))
-        added_keys = {self.key(val) for vals in additions.values() for val in vals}
-        self._prune_original_neutral(added_keys)
+        self._remember()
         self.assignments = updated
-        self.render()
-        self.undo_preset_button.setEnabled(True)
-        message = f"Added {total} gifts from {preset.name}. You can customize any item below."
-        if kept:
-            message += f" Kept {kept} existing choices."
-        if missing:
-            message += f" Skipped {missing} items not in this catalog."
-        self.preset_status.setText(message)
-        self.preset_status.show()
-        self.changed.emit()
-        return True
-
-    def undo_preset(self):
-        if self._preset_undo is None:
-            return False
-        before, after, before_original = self._preset_undo
-        if self.assignments != after:
-            self._clear_preset_undo()
-            return False
-        self.assignments = deepcopy(before)
-        self.original = deepcopy(before_original)
-        self._clear_preset_undo()
-        self.render()
-        self.preset_status.setText("Preset undone. Your previous gift choices have been restored.")
-        self.preset_status.show()
+        with QSignalBlocker(self.search), QSignalBlocker(self.filter):
+            self.search.clear()
+            self.filter.setCurrentIndex(0)
+        self.show_board()
+        if self.expanded:
+            self.expand_group(None)
+        self.render(selected=[changes[0][0]])
         self.changed.emit()
         return True
 
     def _index_catalog(self):
+        self._item_info = {}
         self.items = {item["id"]: item for item in self.catalog["items"]}
         self.names = {}
         for item in self.catalog["items"]:
             self.names.setdefault(item["name"].casefold(), []).append(item["id"])
+        self._item_names = {}
+        self._search_text = {}
+        for key, record in self.items.items():
+            name = record["name"]
+            caption = name
+            if len(self.names[name.casefold()]) > 1:
+                caption = _DISPLAY_NAMES.get(key, f"{name} · {key}")
+            self._item_names[key] = caption
+            self._search_text[key] = f"{name} {caption} (O){key}".casefold()
+        self.search.setPlaceholderText(f"Search all {len(self.items)} gifts…")
         previous = self.filter.currentData()
         self.filter.blockSignals(True)
         self.filter.clear()
@@ -985,6 +1079,8 @@ class GiftsPage(QWidget):
         self._indexed = True
         self.update_icon_status()
         self.render()
+        if self.pages.currentWidget() == self.preset_preview:
+            self.refresh_preset()
         if self.auto_download and self.isVisible():
             QTimer.singleShot(0, lambda: self.download_wiki_icons(automatic=True))
 
@@ -1006,7 +1102,7 @@ class GiftsPage(QWidget):
             self.icon_status.setToolTip("")
         self.icon_status.setText(f"Game sprites: {ready} of {len(self.items)} · {detail}")
         missing = self.icon_store.missing_wiki_ids(self.catalog["items"])
-        self.wiki_button.setVisible(bool(missing) or self.wiki_worker is not None)
+        self.wiki_entry.setVisible(bool(missing) or self.wiki_worker is not None)
         self.wiki_button.setEnabled(self.wiki_worker is None and bool(missing))
         self.wiki_button.setText("Downloading…" if self.wiki_worker is not None else "Retry icons" if self._wiki_message else "Download icons")
 
@@ -1109,10 +1205,13 @@ class GiftsPage(QWidget):
             dialog.deleteLater()
 
     def key(self, value):
+        value = value.strip()
         if value.startswith("(O)"):
             return value[3:]
         if value.startswith("id:"):
             return value[3:]
+        if value.startswith("tag:"):
+            return value
         if value in self.items:
             return value
         if value.casefold() in GIFT_IDS:
@@ -1120,188 +1219,233 @@ class GiftsPage(QWidget):
         matches = self.names.get(value.casefold(), [])
         return matches[0] if len(matches) == 1 else value
 
+    def item_names(self):
+        """Return ID-keyed display names, including disambiguated catalog entries."""
+        return self._item_names.copy()
+
+    def _refresh_descriptions(self):
+        strings = game_item_strings(game_connection().content_root())
+        if strings == self._strings:
+            return
+        self._strings = strings
+        self._item_info.clear()
+        self.render()
+        if self.pages.currentWidget() == self.preset_preview:
+            self.refresh_preset()
+        self.catalog_changed.emit()
+
+    def item_tooltip(self, key, warning=""):
+        """One hover card for this object, independent of which group it is in."""
+        if key not in self._item_info:
+            self._item_info[key] = describe_item(key, self.items.get(key, {}), self._strings)
+        origin, description = self._item_info[key]
+        category = self.items.get(key, {}).get("category_name", "")
+        note = " · ".join(filter(None, (origin, warning)))
+        return _gift_tip(self._item_names.get(key, key), category, description, note)
+
     def title(self, value):
-        item = self.items.get(self.key(value))
-        return item["name"] if item else value
+        return self._item_names.get(self.key(value), value)
 
     def memberships(self):
-        return {self.key(value): taste for taste in TASTES for value in self.assignments[taste]}
+        """Return only the character's choices, including explicit Neutral."""
+        return {self.key(value): taste for taste in ALL_GIFT_TASTES for value in self.assignments[taste]}
 
-    def visible_memberships(self):
-        """Add inherited display rows without creating saved personal tastes."""
-        visible = {
-            item_id: taste for item_id, taste in self.game_defaults.items()
-            if item_id in self.items and taste in TASTES
-        } if self.show_game_defaults.isChecked() else {}
-        visible.update(self.memberships())
-        return visible
+    def effective_memberships(self):
+        """Resolve choices ahead of game defaults without inferring modded tastes."""
+        resolved = {key: self.game_defaults[key] for key in self.items if key in self.game_defaults}
+        resolved.update(self.memberships())
+        for key in SPECIAL_GIFT_IDS:
+            resolved.pop(key, None)
+        return resolved
 
-    def render_library(self):
-        self._search_timer.stop()
-        selected = {self.key(value) for value in self.library.selected_values()}
-        self.library.setUpdatesEnabled(False)
-        self.library.blockSignals(True)
-        try:
-            self.library.clear()
-            query = self.search.text().strip().casefold().split()
-            category = self.filter.currentData()
-            assigned = self.memberships()
-            for record in self.catalog["items"]:
-                item_id = record["id"]
-                if category is not None and record["category_name"] != category:
-                    continue
-                if self.unassigned_only.isChecked() and item_id in assigned:
-                    continue
-                if not all(word in (record["name"] + " " + item_id).casefold() for word in query):
-                    continue
-                taste = assigned.get(item_id)
-                item = QListWidgetItem(record["name"] + ("  ·  " + taste.title() if taste else ""))
-                item.setIcon(self.item_icon("(O)" + item_id))
-                item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-                item.setData(Qt.ItemDataRole.UserRole, "(O)" + item_id)
-                if taste:
-                    detail = "Chosen: " + taste.title()
-                elif item_id in self.game_defaults:
-                    detail = "Shared by most villagers: " + self.game_defaults[item_id].title()
-                    if self.custom_catalog:
-                        detail += "\nThis item import does not include modified gift rules."
-                elif item_id == "StardropTea":
-                    detail = "Special gift behavior · Stardrop Tea uses its own friendship rules."
-                else:
-                    detail = "No vanilla gift default is available for this item."
-                item.setToolTip(f"{record['name']}\n{record['category_name']} · (O){item_id}\n" + detail)
-                self.library.addItem(item)
-                item.setSelected(item_id in selected)
-            self.results.setText(f"{self.library.count()} of {len(self.items)} items")
-        finally:
-            self.library.blockSignals(False)
-            self.library.setUpdatesEnabled(True)
-        self._update_selection_buttons()
+    def _tile(self, key, value, taste, chosen):
+        known = key in self.items
+        name = self.title(value)
+        if key.startswith("tag:"):
+            caption = name
+            detail = "Context tag · This choice applies to all gifts matching the tag."
+        elif not known:
+            caption = name + " · not in catalog"
+            detail = "Kept from an earlier item list. Load the matching list or reset this choice."
+        elif key in SPECIAL_GIFT_IDS:
+            caption = name + " · special"
+            detail = "The game ignores this saved choice. Reset it to remove it from the project."
+        elif not chosen and key not in self.game_defaults:
+            caption = name + "\nUnknown"
+            detail = ""
+        else:
+            caption = name
+            detail = "Your choice" if chosen else ""
+        item = QListWidgetItem(caption)
+        item.setIcon(self.item_icon(value))
+        item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        item.setData(Qt.ItemDataRole.UserRole, value)
+        item.setData(PERSONAL_ROLE, chosen)
+        spoken_taste = taste.title() if chosen or key in self.game_defaults else "Default taste unknown"
+        item.setData(Qt.ItemDataRole.AccessibleTextRole, ", ".join(filter(None, (name, spoken_taste, detail))))
+        if key.startswith("tag:"):
+            item.setToolTip(f"<b>{_tooltip_text(name)}</b><br>{_tooltip_text(detail)}")
+        else:
+            warning = detail if not known or key in SPECIAL_GIFT_IDS else ""
+            item.setToolTip(self.item_tooltip(key, warning))
+            origin, description = self._item_info[key]
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, ". ".join(filter(None, (origin, description))))
+        return item
 
-    def render(self):
+    def render(self, *, selected=None, filtering=False):
+        """Partition once by canonical ID. Search changes visibility, never ownership."""
         self._rendered = True
-        missing = set()
-        personal = self.memberships()
-        visible = self.visible_memberships()
-        show_defaults = self.show_game_defaults.isChecked()
-        for taste, target in self.lists.items():
-            selected = {self.key(value) for value in target.selected_values()}
+        self._search_timer.stop()
+        if selected is None:
+            selected = [self.key(v) for v in self.active_list.selected_values()] if self.active_list else []
+        query = self.search.text().strip().casefold().split()
+        category = self.filter.currentData()
+        filtered = bool(query or category)
+        choices = self.memberships()
+        resolved = self.effective_memberships()
+        # Put personal choices first and keep missing IDs editable. Unknown imported
+        # items share the left column but have no assumed Neutral preference.
+        values = {self.key(v): v for group in self.assignments.values() for v in group}
+        missing = {key for key in values if key not in self.items and not key.startswith("tag:")}
+        totals = Counter()
+        matches = {}
+        special = []
+        for key in dict.fromkeys((*values, *self.items)):
+            record = self.items.get(key)
+            taste = choices.get(key, resolved.get(key, "neutral"))
+            is_special = key in SPECIAL_GIFT_IDS and key not in choices
+            if not is_special:
+                totals[taste] += 1
+            if category and (not record or record["category_name"] != category):
+                continue
+            if query and not all(word in self._search_text.get(key, key.casefold()) for word in query):
+                continue
+            if is_special:
+                if filtered:
+                    special.append(key)
+                continue
+            matches[key] = taste
+
+        if filtering and len(matches) == 1:
+            selected = list(matches)
+        selected = [key for key in selected if key in matches]
+        # A bulk reset can send selected gifts to several groups. Never leave
+        # an invisible selection active in another group.
+        if len({matches[key] for key in selected}) > 1:
+            selected = []
+        active = self.groups[matches[selected[0]]] if selected else None
+        had_focus = self.active_list and self.active_list.hasFocus()
+        self.active_list = active
+        selected_keys = set(selected)
+        rows = {taste: [] for taste in self.groups}
+        for key, taste in matches.items():
+            rows[taste].append(key)
+        for taste, target in self.groups.items():
+            scroll = target.verticalScrollBar().value()
             target.setUpdatesEnabled(False)
-            target.blockSignals(True)
             try:
-                target.clear()
-                for value in self.assignments[taste]:
-                    key = self.key(value)
-                    known = key in self.items
-                    item = QListWidgetItem(self.title(value) + ("" if known else " · not in catalog"))
-                    item.setIcon(self.item_icon(value))
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-                    item.setData(Qt.ItemDataRole.UserRole, value)
-                    detail = f"Chosen: {taste.title()} · {value}" if known else "Kept from an earlier item list. Load the matching items, or clear it to use the shared taste."
-                    item.setToolTip(self.title(value) + "\n" + detail)
-                    target.addItem(item)
-                    item.setSelected(key in selected)
-                    if not known:
-                        missing.add(key)
-                default_count = 0
-                for record in self.catalog["items"]:
-                    item_id = record["id"]
-                    if item_id in personal or visible.get(item_id) != taste:
-                        continue
-                    value = "(O)" + item_id
-                    item = QListWidgetItem(record["name"] + "\nEveryone")
-                    item.setIcon(self.item_icon(value))
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-                    item.setForeground(QColor(COLORS["muted"]))
-                    item.setData(Qt.ItemDataRole.UserRole, value)
-                    detail = f"Most villagers {taste} this · {value}\nPick it and choose a taste to decide for them."
-                    if self.custom_catalog:
-                        detail += "\nThis item import does not include modified gift rules."
-                    item.setToolTip(record["name"] + "\n" + detail)
-                    target.addItem(item)
-                    item.setSelected(item_id in selected)
-                    default_count += 1
-                count = f"{len(self.assignments[taste])} chosen"
-                if show_defaults:
-                    count += f" · {default_count} shared"
-                self.counts[taste].setText(count)
+                with QSignalBlocker(target):
+                    target.clear()
+                    # Qt's auto policy can reserve a second scrollbar width in
+                    # icon mode, pushing the last tile column to another row.
+                    target.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn
+                                                      if len(rows[taste]) > 1 else Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+                    target.total = totals[taste]
+                    target.empty_text = "No matches" if filtered else "Drop gifts here"
+                    for key in rows[taste]:
+                        item = self._tile(key, values.get(key, "(O)" + key), taste, key in choices)
+                        target.addItem(item)
+                        if key in selected_keys:
+                            if key == selected[0]:
+                                target.setCurrentItem(item, target.selectionModel().SelectionFlag.NoUpdate)
+                            item.setSelected(True)
+                    self._update_count(taste)
+                    if target == active:
+                        target.scrollToItem(target.currentItem())
+                    elif not filtering:
+                        target.verticalScrollBar().setValue(scroll)
             finally:
-                target.blockSignals(False)
                 target.setUpdatesEnabled(True)
-        self.feedback.setText(f"{len(missing)} saved assignment(s) are outside this catalog. They are preserved; review them before export." if missing else "")
+        if active and had_focus:
+            active.setFocus()
+        self.feedback.setText(f"{len(missing)} saved assignment(s) are outside this catalog. Review them before export." if missing else "")
         self.feedback.setVisible(bool(missing))
-        self.render_library()
-        self.refresh_preset()
+        self.special_notice.setText(", ".join(self._item_names[key] for key in special)
+                                    + " · Special gift with no editable taste" if special else "")
+        self.special_notice.setToolTip(self.item_tooltip(special[0]) if special else "")
+        self.special_notice.setVisible(bool(special))
+        self.results.setText(f"{len(matches)} matching gift" + ("" if len(matches) == 1 else "s"))
+        self.results.setVisible(filtered)
+        self.keyboard_hint.setVisible(not filtered)
         self._update_selection_buttons()
 
     def _update_selection_buttons(self):
-        has_selection = bool(self.active_list is not None and self.active_list.selectedItems())
-        if not has_selection:
-            for listing in (self.library, *self.lists.values()):
-                if listing.selectedItems():
-                    self.active_list = listing
-                    has_selection = True
-                    break
+        active = self.active_list
+        values = active.selected_values() if active else []
+        keys = [self.key(value) for value in values]
         personal = self.memberships()
-        active_values = self.active_list.selected_values() if has_selection and self.active_list is not None else []
-        active_has_personal = any(self.key(val) in personal for val in active_values)
-        for key, widget in self.taste_buttons.items():
-            if key == "clear":
-                widget.setEnabled(active_has_personal)
-                if has_selection and not active_has_personal:
-                    widget.setToolTip("Shared villager defaults can't be cleared — choose a taste to override them.")
-                else:
-                    widget.setToolTip("Return the picked gifts to the shared taste (Del)")
+        chosen = sum(key in personal for key in keys)
+        locked = any(key in SPECIAL_GIFT_IDS for key in keys)
+        if len(values) == 1:
+            name = self.title(values[0])
+            if locked:
+                detail = "Special gift · Fixed by game"
+            elif not chosen and keys[0] not in self.game_defaults:
+                detail = "Default unknown"
             else:
-                widget.setEnabled(has_selection)
-        for taste, clear_btn in self.clear_buttons.items():
-            selected_values = self.lists[taste].selected_values()
-            has_personal = any(self.key(val) in personal for val in selected_values)
-            clear_btn.setEnabled(has_personal)
-            if selected_values and not has_personal:
-                clear_btn.setToolTip("Shared villager defaults can't be cleared — assign a taste to override them.")
-            else:
-                clear_btn.setToolTip(f"Clear selected {taste} gifts back to shared taste (Del)")
+                detail = active.taste.title() + (" · Your choice" if chosen else "")
+        elif values:
+            name = f"{len(values)} gifts selected"
+            detail = f"{chosen} personal choice" + ("" if chosen == 1 else "s")
+        else:
+            name = "Select a gift"
+            detail = "Choose a taste"
+        self.selected_name.setText(name)
+        self.selected_name.setToolTip(active.selectedItems()[0].toolTip() if len(keys) == 1 else _tooltip_text(name))
+        self.selected_taste.setText(detail)
+        for taste, widget in self.taste_buttons.items():
+            current = bool(keys) and all(personal.get(key, self.game_defaults.get(key)) == taste for key in keys)
+            widget.setChecked(current)
+            widget.setEnabled(bool(keys) and not current and not locked)
+        self.reset_button.setVisible(bool(chosen))
+        if len(keys) == 1 and keys[0] in self.game_defaults and keys[0] in self.items:
+            self.reset_button.setText("Reset to " + self.game_defaults[keys[0]].title())
+        elif len(keys) == 1:
+            self.reset_button.setText("Remove choice")
+        else:
+            self.reset_button.setText("Reset to defaults")
 
     def select_list(self, target):
         if not target.selectedItems():
             if self.active_list is target:
                 self.active_list = None
-            self._update_selection_buttons()
-            return
-        self.active_list = target
-        for other in [self.library, *self.lists.values()]:
-            if other is not target:
-                other.blockSignals(True)
-                other.clearSelection()
-                other.blockSignals(False)
+        else:
+            self.active_list = target
+            for other in self.groups.values():
+                if other is not target:
+                    with QSignalBlocker(other):
+                        other.clearSelection()
         self._update_selection_buttons()
 
     def assign_selected(self, taste):
-        """Give the gifts picked in the last list a taste (None returns them to the shared taste)."""
-        if self.active_list is not None:
-            self.assign_items(self.active_list.selected_values(), taste)
+        if self.active_list is None:
+            return False
+        if taste and not self.taste_buttons[taste].isEnabled():
+            return False
+        return self.assign_items(self.active_list.selected_values(), taste)
 
     def assign_items(self, values, taste):
-        if taste is not None and taste not in TASTES:
-            return False
-        if not values:
+        """Choose a personal taste, or reset to the inherited one with None."""
+        if not values or (taste is not None and taste not in ALL_GIFT_TASTES):
             return False
         keys = {self.key(value) for value in values}
-        known = set(self.items) | {self.key(value) for entries in self.assignments.values() for value in entries}
-        if keys - known:
+        saved = {self.key(v): v for entries in self.assignments.values() for v in entries}
+        if keys - self.items.keys() - saved.keys():
             return False
-        personal = self.memberships()
-        neutral_items = self.original.get("neutral") if isinstance(self.original.get("neutral"), list) else []
-        neutral_keys = {self.key(v) for v in neutral_items if isinstance(v, str)}
-        if taste is None:
-            if not (keys & (set(personal) | neutral_keys)):
-                return False
-        else:
-            if all(personal.get(k) == taste for k in keys) and not (keys & neutral_keys):
-                return False
+        if taste and keys & SPECIAL_GIFT_IDS:
+            return False
         updated = {
-            name: [value for value in entries if self.key(value) not in keys or name == taste]
+            name: [value for value in entries if name == taste or self.key(value) not in keys]
             for name, entries in self.assignments.items()
         }
         if taste:
@@ -1309,63 +1453,66 @@ class GiftsPage(QWidget):
             for value in values:
                 key = self.key(value)
                 if key not in seen:
-                    updated[taste].append("(O)" + key if key in self.items else value)
+                    updated[taste].append("(O)" + key if key in self.items else saved[key])
                     seen.add(key)
             if len(updated[taste]) > MAX_GIFTS_PER_TASTE:
-                self.feedback.setText(f"A taste can contain up to {MAX_GIFTS_PER_TASTE} items. Select fewer items.")
+                self.feedback.setText(f"A taste can contain up to {MAX_GIFTS_PER_TASTE} personal choices. Select fewer items.")
                 self.feedback.show()
                 return False
-        neutral_pruned = self._prune_original_neutral(keys)
-        if updated == self.assignments and not neutral_pruned:
+        if updated == self.assignments:
             return False
-        self._clear_preset_undo()
+        self._remember()
         self.assignments = updated
-        self.render()
+        if self.expanded:
+            self.expand_group(None)
+        self.render(selected=[self.key(v) for v in values])
         self.changed.emit()
         return True
 
     def load(self, gifts):
-        self._clear_preset_undo()
-        new_original = deepcopy(gifts)
-        new_assignments = {taste: list(gifts.get(taste, [])) for taste in TASTES}
+        self._reset_undo()
+        new_assignments = {taste: list(gifts.get(taste, [])) for taste in ALL_GIFT_TASTES}
         same_assignments = self._rendered and new_assignments == self.assignments
-        self.original = new_original
+        self.original = deepcopy(gifts)
         self.assignments = new_assignments
-        self._load_reactions(gifts.get("reactions"))
         if not same_assignments:
+            if self.expanded:
+                self.expand_group(None)
             self.render()
+        if self.pages.currentWidget() == self.preset_preview:
+            self.refresh_preset()
 
     def dump(self):
-        resolved = {}
-        assigned_keys = set()
+        """Save personal tastes only. Conversations owns any reaction fields."""
+        result = deepcopy(self.original)
         for taste, values in self.assignments.items():
-            resolved[taste] = list(dict.fromkeys("(O)" + self.key(value) if self.key(value) in self.items else value for value in values))
-            assigned_keys.update(self.key(value) for value in resolved[taste])
-        result = {**deepcopy(self.original), **resolved}
-        if isinstance(result.get("neutral"), list):
-            kept_neutral = [
-                entry for entry in result["neutral"]
-                if not isinstance(entry, str) or self.key(entry) not in assigned_keys
-            ]
-            if kept_neutral:
-                result["neutral"] = kept_neutral
-            else:
-                result.pop("neutral", None)
-        reactions = {taste: field.text() for taste, field in self.reaction_fields.items() if field.text().strip()}
-        if reactions:
-            result["reactions"] = reactions
-        else:
-            result.pop("reactions", None)
+            result[taste] = [self._saved_value(value) for value in values]
+        if not result["neutral"]:
+            result.pop("neutral")
         return result
 
+    def _saved_value(self, value):
+        """Keep legacy references verbatim unless export needs a qualified catalog ID."""
+        key = self.key(value)
+        if key not in self.items or value.startswith("(O)"):
+            return value
+        try:
+            if _gift_id(value) == key:
+                return value
+        except ValueError:
+            # Catalog names such as Diamond aren't all known to the exporter.
+            pass
+        return "(O)" + key
+
     def load_catalog_snapshot(self, snapshot):
-        self._clear_preset_undo()
         validated = validate_catalog(snapshot) if snapshot is not None else None
         if self._indexed and validated == self.custom_catalog:
             return
+        self._reset_undo()
         self.custom_catalog = validated
         self.catalog = self.custom_catalog or self.base_catalog
         self._index_catalog()
+        self.catalog_changed.emit()
 
     def catalog_snapshot(self):
         return deepcopy(self.custom_catalog)

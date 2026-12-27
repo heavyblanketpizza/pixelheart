@@ -292,6 +292,22 @@ _TASTE_ROWS: dict[str, tuple[str, ...]] = {
         ".....oooo.....",
         "..............",
     ),
+    "neutral": (
+        "..............",
+        "..oooooooooo..",
+        ".ommmmmmmmmmo.",
+        "ommmmmmmmmmmmo",
+        "ommmmmmmmmmmmo",
+        "ommmmmmmmmmmmo",
+        "ommHHHHHHHHmmo",
+        "ommHHHHHHHHmmo",
+        "ommmmmmmmmmmmo",
+        "ommmmmmmmmmmmo",
+        "ommmmmmmmmmmmo",
+        ".ommmmmmmmmmo.",
+        "..oooooooooo..",
+        "..............",
+    ),
     "dislike": (
         "..............",
         "....ooooo.....",
@@ -833,6 +849,8 @@ def _taste_palette(taste: str, *, disabled: bool = False) -> dict[str, str]:
             "G": COLORS["success_rule"],
             "W": COLORS["cedar_dark"],
         }
+    if taste == "neutral":
+        return {"o": COLORS["muted"], "m": COLORS["rule_strong"], "H": COLORS["paper"]}
     if taste == "dislike":
         return {
             "o": COLORS["muted"],
@@ -849,7 +867,7 @@ def _taste_palette(taste: str, *, disabled: bool = False) -> dict[str, str]:
 
 
 def taste_pixmap(taste: str, size: int = 14, dpr: float = 1.0) -> QPixmap:
-    """Return a crisp pixel-art gift taste emblem ('love', 'like', 'dislike', 'hate')."""
+    """Return a crisp pixel-art gift taste emblem."""
     normalized = taste if taste in _TASTE_ROWS else "love"
     logical = max(10, int(size))
     dpr_f = _normalize_dpr(dpr)

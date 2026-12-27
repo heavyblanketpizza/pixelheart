@@ -3,6 +3,7 @@ import re
 import uuid
 
 from .dialogue_templates import MAX_DIALOGUES
+from .gift_reactions import is_gift_dialogue, reaction_lines
 from .provenance import source_metadata
 
 
@@ -27,9 +28,11 @@ ENUM_FIELDS = {
     "palette": {"peach", "lavender", "sage"},
     "portrait_key": {"mira", "elliott", "juniper"},
 }
-INT_FIELDS = {"day": (1, 28), "home_x": (0, 1000), "home_y": (0, 1000)}
+INT_FIELDS = {"day": (1, 28), "home_x": (0, 1000), "home_y": (0, 1000), "kiss_sprite_index": (0, 8191)}
 NESTED_FIELDS = {"dialogues", "schedule", "gifts", "events", "relationships"}
-EDITABLE_FIELDS = set(TEXT_FIELDS) | set(ENUM_FIELDS) | set(INT_FIELDS) | NESTED_FIELDS | {"romanceable", "life", "storyline", "engagement_dialogue"}
+BOOL_FIELDS = {"romanceable", "island_visits", "kiss_sprite_facing_right"}
+EDITABLE_FIELDS = (set(TEXT_FIELDS) | set(ENUM_FIELDS) | set(INT_FIELDS) | NESTED_FIELDS | BOOL_FIELDS
+                   | {"life", "storyline", "engagement_dialogue"})
 READ_ONLY_FIELDS = {"id", "status", "created_at", "updated_at", "portrait_url", "sprite_url", "game_namespace"}
 MAX_GIFTS_PER_TASTE = 5000
 
@@ -84,11 +87,12 @@ def validate_draft(data):
                 errors[key] = f"Enter a whole number from {low} to {high}."
             else:
                 cleaned[key] = value
-    if "romanceable" in data:
-        if type(data["romanceable"]) is not bool:
-            errors["romanceable"] = "Choose true or false."
-        else:
-            cleaned["romanceable"] = data["romanceable"]
+    for key in BOOL_FIELDS:
+        if key in data:
+            if type(data[key]) is not bool:
+                errors[key] = "Choose true or false."
+            else:
+                cleaned[key] = data[key]
     for key in NESTED_FIELDS:
         if key in data:
             try:
@@ -151,10 +155,11 @@ def validate_nested(key, value):
             if not isinstance(reactions, dict) or set(reactions) - set(all_tastes):
                 fail("Gift reactions must map love, like, dislike, hate, or neutral to text.", ".reactions")
             cleaned_reactions = {}
-            for taste, line in reactions.items():
-                if not isinstance(line, str) or len(line) > 2000 or "\x00" in line:
-                    fail("Each gift reaction must be text of at most 2000 characters.", f".reactions.{taste}")
-                cleaned_reactions[taste] = line
+            for taste, value_or_list in reactions.items():
+                lines = reaction_lines(value_or_list)
+                if not lines or any(not isinstance(line, str) or len(line) > 2000 or "\x00" in line for line in lines):
+                    fail("Each gift reply must be text of at most 2000 characters.", f".reactions.{taste}")
+                cleaned_reactions[taste] = list(lines) if isinstance(value_or_list, list) else value_or_list
             result["reactions"] = cleaned_reactions
         return result
 
@@ -190,6 +195,8 @@ def validate_nested(key, value):
     for index, entry in enumerate(value):
         suffix = f".{index}"
         metadata_fields = {"source", "source_history"} if key == "dialogues" else set()
+        if key == "dialogues" and is_gift_dialogue(entry):
+            metadata_fields.add("alternatives")
         if not isinstance(entry, dict) or set(entry) - (set(schema) | {"id"} | metadata_fields):
             fail("Each entry must be an object with the expected fields.", suffix)
         entry_id = entry.get("id", str(uuid.uuid4()))
@@ -198,6 +205,13 @@ def validate_nested(key, value):
         seen_ids.add(entry_id)
         result = {"id": entry_id}
         if key == "dialogues":
+            if "alternatives" in entry:
+                lines = entry["alternatives"]
+                if not isinstance(lines, list) or any(
+                    not isinstance(line, str) or len(line) > 8000 or "\x00" in line for line in lines
+                ):
+                    fail("Use gift replies of at most 8000 characters each.", suffix + ".alternatives")
+                result["alternatives"] = list(lines)
             try:
                 result.update(source_metadata(entry))
             except ValueError as exc:
@@ -223,3 +237,25 @@ def validate_nested(key, value):
             result[field] = item
         results.append(result)
     return results
+
+
+def validate_event_v2_readiness(event, assets=None, *, character=None, world=None):
+    """Run v2 Heart Event readiness diagnostics (structured fix_actions + MF-2/4/5/8/14)."""
+    from .story_compiler import validate_event
+    return validate_event(event, assets, character=character, world=world)
+
+
+def validate_event_dialogue_text(text, *, is_farmer_narration=False, allow_vanilla_commands=False):
+    """Validate event dialogue text allowing Stardew 1.6 tags ($0..$15, ^, ${^}, %farm, etc.)."""
+    from .story_compiler import validate_dialogue_text
+    return validate_dialogue_text(
+        text,
+        is_farmer_narration=is_farmer_narration,
+        allow_vanilla_commands=allow_vanilla_commands,
+    )
+
+
+def validate_event_pack_assets(character, assets=None, *, world=None, project_root=None):
+    """Validate non-placeholder EventAssetPack files exist on disk before export."""
+    from .story_compiler import validate_event_pack
+    return validate_event_pack(character, assets, world=world, project_root=project_root)

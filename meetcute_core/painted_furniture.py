@@ -1,4 +1,4 @@
-"""Repaint furniture from the game library as a new item owned by the NPC's pack.
+"""Painted and generated furniture owned by the NPC's pack.
 
 The painted texture keeps the game sheet's width and the piece's columns. Only
 whole rows above the piece are cut, so the sprite index moves by whole rows and
@@ -18,6 +18,7 @@ from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 from pathlib import Path
+import re
 from threading import Lock
 
 from PIL import Image
@@ -30,6 +31,7 @@ from .pixel_sheets import SheetError, encode_png, open_png
 
 LOCAL_PREFIX = "(F)MeetCute.Painted."
 PAINTED_PREFIXES = (LOCAL_PREFIX, "(F)Pixelheart.Painted.")
+GENERATED_PREFIX = "(F)MeetCute.Generated."
 SEAT_KINDS = frozenset({"chair", "bench", "couch", "armchair"})
 _UNPAINTABLE_KINDS = {
     "bed": "Beds", "bed double": "Beds", "bed child": "Beds",
@@ -190,6 +192,34 @@ def _shift_lights(lights, top, bottom):
     return result
 
 
+def _store_mirrored(image, project_root):
+    """Keep the same editable preview layout for paintings and original decorations."""
+    with Image.new("RGBA", (image.width * 2, image.height)) as atlas:
+        atlas.paste(image, (0, 0))
+        with image.transpose(Image.Transpose.FLIP_LEFT_RIGHT) as mirror:
+            atlas.paste(mirror, (image.width, 0))
+        return _store_texture(encode_png(atlas), project_root)
+
+
+def build_generated_decor(png: bytes, project_root):
+    """Stage an original static decoration, with no dependency on a game item."""
+    if not isinstance(png, bytes) or len(png) > MAX_TEXTURE_BYTES:
+        raise PaintedFurnitureError("Choose a 32 × 32 furniture PNG.")
+    with open_png(png) as canvas:
+        alpha = canvas.getchannel("A")
+        if canvas.size != (32, 32) or alpha.getextrema() != (0, 255) or not alpha.getcolors(2):
+            raise PaintedFurnitureError("Furniture needs a visible 32 × 32 decoration on a transparent background.")
+        digest = hashlib.sha256(canvas.tobytes()).hexdigest()[:16]
+        preview = _store_mirrored(canvas, project_root)
+    return validate_definition({
+        "id": GENERATED_PREFIX + digest, "name": "Generated decoration", "kind": "decor",
+        "collection": {"id": "MeetCute.Generated", "name": "AI-generated furniture"},
+        "footprint": [2, 1], "sprite_size": [2, 2], "rotations": 1, "placement": "indoors",
+        "sprite_index": 0, "texture": f"MeetCute/Generated/{digest}", "preview_asset": preview,
+        "frames": [{"rotation": 0, "rect": [0, 0, 32, 32], "duration_ms": 100}],
+    })
+
+
 def build_painted(definition, canvas_png, project_root, *, front_sheet=None, price=None):
     """Store a painting as a new furniture definition beside the piece it came from.
 
@@ -222,16 +252,11 @@ def build_painted(definition, canvas_png, project_root, *, front_sheet=None, pri
                 front.paste(canvas, (left, 0), mask)
     texture = encode_png(band)
     digest = hashlib.sha256(texture).hexdigest()[:12]
-    atlas = Image.new("RGBA", (width * 2, band_height), (0, 0, 0, 0))
-    atlas.paste(band, (0, 0))
-    with band.transpose(Image.Transpose.FLIP_LEFT_RIGHT) as mirror:
-        atlas.paste(mirror, (width, 0))
-    band.close()
     try:
-        preview_asset = _store_texture(encode_png(atlas), project_root)
+        preview_asset = _store_mirrored(band, project_root)
         front_asset = _store_texture(encode_png(front), project_root) if front is not None else ""
     finally:
-        atlas.close()
+        band.close()
         if front is not None:
             front.close()
     origin = source.get("painted_from")
@@ -282,8 +307,8 @@ def painted_front_png(definition, project_root):
 
 def local_hex(definition):
     identity = definition["id"]
-    if not identity.startswith(PAINTED_PREFIXES):
-        raise PaintedFurnitureError("This isn't a painted piece.")
+    if not identity.startswith(PAINTED_PREFIXES) and not is_generated(definition):
+        raise PaintedFurnitureError("This isn't a local furniture piece.")
     return identity.split(".", 2)[2]
 
 
@@ -291,8 +316,16 @@ def is_painted(definition):
     return bool(definition.get("painted_from")) and definition["id"].startswith(PAINTED_PREFIXES)
 
 
+def is_generated(definition):
+    """Original decorations export like paintings but have no original to restore."""
+    identity = definition["id"]
+    digest = identity.removeprefix(GENERATED_PREFIX)
+    return (identity.startswith(GENERATED_PREFIX) and re.fullmatch(r"[a-f0-9]{16}", digest) is not None
+            and definition.get("texture") == f"MeetCute/Generated/{digest}")
+
+
 def exported_furniture_id(definition, npc_id):
-    """The qualified item ID the exported pack gives this painted piece."""
+    """The qualified item ID the exported pack gives this local piece."""
     return f"(F){npc_id}_Furniture_{local_hex(definition)}"
 
 
@@ -301,15 +334,16 @@ def texture_asset(definition, npc_id):
 
 
 def native_record(definition, npc_id):
-    """The ``Data/Furniture`` key and slash-delimited record for a painted piece."""
+    """The ``Data/Furniture`` key and slash-delimited record for a local piece."""
     definition = validate_definition(definition)
     key = exported_furniture_id(definition, npc_id)[3:]
     sprite_width, sprite_height = definition["sprite_size"]
     footprint_width, footprint_height = definition["footprint"]
     kind = definition["kind"].replace("/", " ")
     name = definition["name"].replace("/", "-")
+    price = 0 if is_generated(definition) else definition["painted_from"]["price"]
     fields = [key, kind, f"{sprite_width} {sprite_height}", f"{footprint_width} {footprint_height}",
-              str(definition["rotations"]), str(definition["painted_from"]["price"]),
+              str(definition["rotations"]), str(price),
               str(_PLACEMENTS[definition["placement"]]), name, str(definition["sprite_index"]),
 
               texture_asset(definition, npc_id).replace("/", "\\"), "true"]

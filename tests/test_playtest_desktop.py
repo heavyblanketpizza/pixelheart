@@ -83,10 +83,11 @@ class PlaytestDesktopTests(QtTestCase):
 
     def test_first_chapter_exports_installs_and_records_actual_revision_without_later_drafts(self):
         playtest = self.create()
-        self.window.events.list.setCurrentRow(0)
-        self.window.events.mark_ready()
-        self.assertEqual(self.window.events.records[0]['story']['stage'], 'ready')
-        self.assertEqual(self.window.events.records[1]['story']['stage'], 'scene')
+        first_id = self.window.story.events()[0].id
+        self.window.story.open_event(first_id)
+        self.window.story._on_readiness_status_toggled('ready')
+        self.assertEqual(self.window.story.events()[0].status, 'ready')
+        self.assertEqual(self.window.story.events()[1].status, 'draft')
         self.artwork()
         archive = self.export()
         self.assertTrue(export_is_current(self.window.document, archive.read_bytes()))
@@ -142,8 +143,9 @@ class PlaytestDesktopTests(QtTestCase):
 
     def test_playtest_repairs_open_the_related_editor_by_key(self):
         page = self.create()
-        self.window.events.list.setCurrentRow(0)
-        self.window.events.mark_ready()
+        first_id = self.window.story.events()[0].id
+        self.window.story.open_event(first_id)
+        self.window.story._on_readiness_status_toggled('ready')
         page.refresh()
         with patch.object(self.window, 'open_section', wraps=self.window.open_section) as open_section:
             page.tests.setCurrentRow(0)
@@ -153,7 +155,7 @@ class PlaytestDesktopTests(QtTestCase):
             page.tests.setCurrentRow(event_index)
             page.fix_test()
             open_section.assert_called_with('story')
-            self.assertEqual(self.window.events.list.currentRow(), 0)
+            self.assertEqual(self.window.story.current_event().id, first_id)
         marriage_index = next(index for index, case in enumerate(page.cases) if case['id'] == 'marriage')
         page.tests.setCurrentRow(marriage_index)
         with patch.object(self.window, 'open_life_editor', wraps=self.window.open_life_editor) as open_life:

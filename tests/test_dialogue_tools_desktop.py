@@ -314,7 +314,6 @@ class DialoguePageWiringTests(QtTestCase):
         settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=settings))
         self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=settings))
-        self.enterContext(patch("meetcute.story_page.EventsPage.update_scene_preview"))
         self.window = MainWindow(auto_download_icons=False)
         self.page = self.window.dialogue
 
@@ -363,17 +362,18 @@ class DialoguePageWiringTests(QtTestCase):
             self.assertIsInstance(editor.box, DialogueBoxPreview)
         self.assertFalse(hasattr(self.window.life.editors["routines"], "emotion_bar"))
 
-    def test_gift_trigger_dropdown_populates_even_when_dialogue_page_created_before_gifts(self):
+    def test_gift_triggers_belong_to_gift_reactions_and_keep_everyday_key_safe(self):
         picker = self.page.fields["trigger"]
         self.page.load([{"id": "a", "trigger": "Mon", "text": "Hi"}])
-        picker.occasion.setCurrentIndex(picker.occasion.findData("gift"))
-        self.assertGreater(picker.gift.count(), 100)
-        self.assertEqual(picker.gift.currentIndex(), -1)
+        self.assertEqual(picker.occasion.findData("gift"), -1)
+        self.assertEqual(picker.occasion.findData("birthday_gift"), -1)
+        picker.occasion.setCurrentIndex(picker.occasion.findData("other"))
+        picker.other.setText("AcceptGift_(O)309")
+        self.assertIn("Gift reactions", picker.key_label.text())
         self.assertEqual(picker.value(), "Mon")
-        picker.gift.setEditText("")
-        picker.gift.lineEdit().editingFinished.emit()
-        self.assertEqual(picker.gift.currentIndex(), -1)
-        self.assertEqual(picker.value(), "Mon")
+        self.assertGreater(self.window.gift_reactions.subjects.count(), 100)
+        self.assertTrue(self.window.gift_reactions.select_gift("(O)309"))
+        self.assertIn("Acorn", self.window.gift_reactions.title.text())
 
     def test_dialogue_page_resets_box_on_row_switch_follows_cursor_filters_and_preserves_duplicate_occasion(self):
         self.page.load([
@@ -457,9 +457,13 @@ class DialoguePageWiringTests(QtTestCase):
         self.assertEqual(active_emotion_index("Hello $" + "9" * 4400, 10), -1)
         path = self.root / "character.json"
         self.assertTrue(self.window.save_to(path))
-        self.window.open_section("dialogue")
-        picker = self.page.fields["trigger"]
-        picker.occasion.setCurrentIndex(picker.occasion.findData("gift"))
-        picker.gift.setEditText("Coffee")
+        self.window.open_gift_reactions()
+        reactions = self.window.gift_reactions
+        reactions.search.setText("Coffee")
+        self.assertTrue(reactions.select_gift("(O)395"))
+        reactions.text.setPlainText("Just the thing!$h")
         self.assertTrue(self.window.save())
-        self.assertEqual(load_project(path)["character"]["dialogues"][0]["trigger"], "AcceptGift_(O)395")
+        rows = load_project(path)["character"]["dialogues"]
+        self.assertEqual(rows[0]["trigger"], "Introduction")
+        self.assertEqual(rows[-1]["trigger"], "AcceptGift_(O)395")
+        self.assertEqual(rows[-1]["text"], "Just the thing!$h")

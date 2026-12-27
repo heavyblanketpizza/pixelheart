@@ -2,12 +2,17 @@
 from copy import deepcopy
 import unittest
 
+from dataclasses import replace
+
 from meetcute_core.projects import new_project
 from meetcute_core.life import (
     LifeValidationError, compile_life, life_issues, life_structure_issues,
     new_life_record, normalize_life,
 )
-from meetcute_core.story import new_event, new_beat, event_game_id
+from meetcute_core.story import (
+    EventTrigger, event_game_id, new_beat, new_event, new_story_event_v2,
+    serialize_event,
+)
 
 
 class LifeTests(unittest.TestCase):
@@ -155,6 +160,85 @@ class LifeTests(unittest.TestCase):
         for raw in examples:
             with self.subTest(raw=raw):
                 self.assertTrue(life_structure_issues(raw))
+
+    def test_v2_ready_event_dict_and_dataclass_validate_and_compile_after_event_id(self):
+        v2_ready = replace(
+            new_story_event_v2(self.character, name="Rainy Dock", hearts=4),
+            status="ready",
+            game_event_slug="rainy_dock",
+        )
+        v2_dict = serialize_event(v2_ready)
+        self.character["events"] = [v2_dict]
+        row = self.add(text="Remember the rain on the pier?$h")
+        row["conditions"]["after_event_id"] = v2_dict["id"]
+        self.assertEqual(self.errors(), [])
+        compiled = compile_life(self.character, "Example.Sol")
+        self.assertEqual(compiled["patches"][0]["When"]["HasSeenEvent"], "{{ModId}}_rainy_dock")
+        self.assertEqual(compiled["patches"][0]["When"]["HasSeenEvent"], event_game_id(v2_dict, self.character))
+
+        # Direct StoryEvent dataclass works identically
+        self.character["events"] = [v2_ready]
+        self.assertEqual(self.errors(), [])
+        compiled_dc = compile_life(self.character, "Example.Sol")
+        self.assertEqual(compiled_dc["patches"][0]["When"]["HasSeenEvent"], "{{ModId}}_rainy_dock")
+
+        # Export validation (which calls life_issues directly) does not misreport ready v2 event as draft
+        from meetcute_core.exporting import validate_character
+        self.character["events"] = [v2_dict]
+        export_life_errors = [
+            issue for issue in validate_character(self.character)
+            if issue["level"] == "error" and issue["field"].startswith("life.")
+        ]
+        self.assertEqual(export_life_errors, [])
+
+    def test_v2_draft_and_daily_repeating_events_block_enabled_rules(self):
+        v2_draft = serialize_event(new_story_event_v2(self.character, name="Draft Event", hearts=6))
+        v2_daily = serialize_event(
+            replace(
+                new_story_event_v2(self.character, name="Daily Event", hearts=6),
+                status="ready",
+                trigger=EventTrigger(min_hearts=6, repeat="daily"),
+            )
+        )
+        self.character["events"] = [v2_draft, v2_daily]
+        row = self.add()
+        row["conditions"]["after_event_id"] = v2_draft["id"]
+        self.assertIn("ready", self.errors()[0]["message"])
+
+        row["conditions"]["after_event_id"] = v2_daily["id"]
+        self.assertIn("Repeating", self.errors()[0]["message"])
+
+        row["enabled"] = False
+        self.assertEqual(self.errors(), [])
+
+    def test_mixed_v1_and_v2_events_with_shared_hearts_resolve_by_exact_id(self):
+        v1_ready = new_event(self.character)
+        v1_ready["hearts"] = 4
+        v1_ready["story"].update(stage="ready", beats=[{**new_beat(), "text": "Legacy line."}])
+        v2_part1_draft = serialize_event(new_story_event_v2(self.character, name="Part 1", hearts=4))
+        v2_part2_ready = serialize_event(
+            replace(new_story_event_v2(self.character, name="Part 2", hearts=4), status="ready")
+        )
+        self.character["events"] = [v1_ready, v2_part1_draft, v2_part2_ready]
+
+        r_v1 = self.add(text="Legacy memory.")
+        r_v1["name"] = "After v1"
+        r_v1["conditions"]["after_event_id"] = v1_ready["id"]
+        r_v2 = self.add(text="Part 2 memory.")
+        r_v2["name"] = "After v2 Part 2"
+        r_v2["conditions"]["after_event_id"] = v2_part2_ready["id"]
+        self.assertEqual(self.errors(), [])
+        patches = compile_life(self.character, "Example.Sol")["patches"]
+        self.assertEqual(
+            [p["When"]["HasSeenEvent"] for p in patches],
+            [event_game_id(v1_ready, self.character), event_game_id(v2_part2_ready, self.character)],
+        )
+
+        r_draft = self.add(text="Part 1 memory.")
+        r_draft["name"] = "After v2 Part 1"
+        r_draft["conditions"]["after_event_id"] = v2_part1_draft["id"]
+        self.assertEqual(len(self.errors()), 1)
+        self.assertIn("ready", self.errors()[0]["message"])
 
     def test_unknown_metadata_survives_compile(self):
         row = self.add()

@@ -48,6 +48,16 @@ class DevelopmentPackTests(unittest.TestCase):
         self.data["items"].append(item)
         return item
 
+    def test_preview_budget_counts_distinct_files_across_pieces_and_actor(self):
+        self.add_piece()
+        self.path.write_text(json.dumps(self.data))
+        # Two shared views, the room and all actor poses use just three files.
+        with patch.object(catalogue, "MAX_PREVIEW_IMAGES", 3):
+            self.assertEqual(len(load_development_pack(self.path).data["items"]), 2)
+        with patch.object(catalogue, "MAX_PREVIEW_IMAGES", 2):
+            with self.assertRaisesRegex(CataloguePackError, "pack size limit"):
+                load_development_pack(self.path)
+
     def test_delete_persists_one_row_and_keeps_other_metadata_and_assets(self):
         survivor = self.add_piece()
         self.data.update(groups=["Study", "Empty group"], private_notes={"related_id": "Example.Globe", "keep": True})

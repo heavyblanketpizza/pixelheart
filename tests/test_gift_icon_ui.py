@@ -70,9 +70,9 @@ class GiftIconUITests(QtTestCase):
         return dialog
 
     def test_default_library_and_each_allocation_use_icon_mode_and_nonnull_icons(self):
-        self.assertEqual(self.page.library.count(), 637)
-        self.assertTrue(all(not self.page.library.item(row).icon().isNull()
-                            for row in range(self.page.library.count())))
+        self.assertEqual(sum(group.count() for group in self.page.groups.values()), 636)
+        self.assertTrue(all(not group.item(row).icon().isNull()
+                            for group in self.page.groups.values() for row in range(group.count())))
         for taste, item_id in zip(self.page.lists, ("395", "421", "66", "24")):
             self.assertTrue(self.page.assign_items([item_id], taste))
             target = self.page.lists[taste]
@@ -100,7 +100,7 @@ class GiftIconUITests(QtTestCase):
 
         with patch.object(ItemIconsDialog, "exec", choose_and_close):
             self.page.import_icons()
-        self.assertEqual(self.icon_color(self.page.library.item(0)), "#0000ff")
+        self.assertEqual(self.page.library.count(), 0)
         self.assertEqual(self.icon_color(self.page.lists["love"].item(0)), "#0000ff")
         self.assertEqual(self.page.dump(), assignment_before)
         self.assertEqual(changed.count(), 0)
@@ -179,39 +179,18 @@ class GiftIconUITests(QtTestCase):
         self.assertEqual(legacy.commands.toPlainText(), "")
         self.assertIn("no sprite references", legacy.status.text())
 
-    def test_custom_gift_reactions_round_trip_and_omit_empty_dict(self):
+    def test_conversations_owns_reactions_and_gift_edits_preserve_them(self):
         self.assertNotIn("reactions", self.page.dump())
         self.assertEqual(self.page.item_list_button.text(), "Item list")
-        self.assertNotIn("▾", self.page.item_list_button.text())
         self.assertFalse(self.page.taste_buttons["love"].isEnabled())
-
-        changed = QSignalSpy(self.page.changed)
-        self.page.reactions_toggle.click()
-        self.assertFalse(self.page.reactions_panel.isHidden())
-        self.page.reaction_fields["love"].setText("Best gift ever!$l")
-        self.page.reaction_fields["neutral"].setText("Oh, thank you.")
-        self.assertEqual(changed.count(), 2)
-        dumped = self.page.dump()
-        self.assertEqual(dumped["reactions"], {"love": "Best gift ever!$l", "neutral": "Oh, thank you."})
-
-        self.page.reaction_fields["hate"].setText("No/thanks")
-        self.assertTrue(self.page.reaction_fields["hate"].property("error"))
-        self.assertFalse(self.page.reactions_error.isHidden())
-        self.page.reaction_fields["hate"].clear()
-        self.assertFalse(self.page.reaction_fields["hate"].property("error"))
-
-        reloaded = GiftsPage()
-        self.addCleanup(reloaded.deleteLater)
-        reload_spy = QSignalSpy(reloaded.changed)
-        reloaded.load(dumped)
-        self.assertEqual(reload_spy.count(), 0)
-        self.assertEqual(reloaded.reaction_fields["love"].text(), "Best gift ever!$l")
-        self.assertEqual(reloaded.reaction_fields["neutral"].text(), "Oh, thank you.")
-        self.assertEqual(reloaded.dump()["reactions"], dumped["reactions"])
-
-        reloaded.reaction_fields["love"].clear()
-        reloaded.reaction_fields["neutral"].clear()
-        self.assertNotIn("reactions", reloaded.dump())
+        self.assertFalse(hasattr(self.page, "reaction_fields"))
+        changes = QSignalSpy(self.page.changed)
+        reactions = {"love": "Best gift ever!$l", "neutral": "Oh, thank you."}
+        self.page.load({"reactions": reactions})
+        self.assertEqual(changes.count(), 0)
+        self.page.assign_items(["395"], "love")
+        self.assertEqual(self.page.dump()["reactions"], reactions)
+        self.assertEqual(changes.count(), 1)
 
     def test_keyboard_shortcuts_assign_and_clear_and_identical_loads_skip_rebuild(self):
         self.set_custom_catalog()
@@ -234,9 +213,8 @@ class GiftIconUITests(QtTestCase):
         index_mock.assert_not_called()
         render_mock.assert_not_called()
 
-    def test_neutral_pruning_shared_clear_disable_token_validation_debounce_zero_import_and_crisp_icons(self):
-        import sys
-        # 1. Reassigning items from original["neutral"] prunes neutral and drops empty neutral.
+    def test_personal_neutral_is_editable_and_preserved_by_presets(self):
+        # Reassigning items from original["neutral"] prunes neutral and drops empty neutral.
         self.page.load({
             "love": [], "like": [], "dislike": [], "hate": [],
             "neutral": ["(O)74", "(O)395"],
@@ -247,54 +225,29 @@ class GiftIconUITests(QtTestCase):
         self.assertTrue(self.page.assign_items(["(O)395"], "like"))
         self.assertNotIn("neutral", self.page.dump())
 
-        # Preset application also prunes neutral, and undo_preset restores it.
-        self.page.load({
-            "love": [], "like": [], "dislike": [], "hate": [],
-            "neutral": ["(O)395"],
-        })
+        self.page.load({"neutral": ["(O)395"]})
         self.assertTrue(self.page.apply_preset())
-        if "395" in self.page.memberships():
-            self.assertNotIn("neutral", self.page.dump())
-            self.assertTrue(self.page.undo_preset())
-            self.assertEqual(self.page.dump()["neutral"], ["(O)395"])
+        self.assertEqual(self.page.memberships()["395"], "neutral")
+        self.page.undo()
+        self.assertEqual(self.page.dump()["neutral"], ["(O)395"])
 
-        # 2. clear_buttons[taste] is disabled with tooltip when only shared defaults are selected.
-        self.page.load({"love": [], "like": [], "dislike": [], "hate": []})
-        self.page.show_game_defaults.setChecked(True)
-        love_list = self.page.lists["love"]
-        self.assertGreater(love_list.count(), 0)
-        love_list.item(0).setSelected(True)
-        self.assertFalse(self.page.clear_buttons["love"].isEnabled())
-        self.assertIn("Shared", self.page.clear_buttons["love"].toolTip())
-        self.assertTrue(self.page.assign_items(["(O)74"], "love"))
-        love_list.clearSelection()
-        love_list.item(0).setSelected(True)
-        self.assertTrue(self.page.clear_buttons["love"].isEnabled())
-
-        # 3. Gift reaction validation rejects Content Patcher {{ tokens alongside '/'.
-        self.page.reaction_fields["love"].setText("Hi {{Player}}!")
-        self.assertTrue(self.page.reaction_fields["love"].property("error"))
-        self.assertFalse(self.page.reactions_error.isHidden())
-        self.assertIn("{{", self.page.reactions_error.text())
-        self.page.reaction_fields["love"].clear()
-        self.assertFalse(self.page.reaction_fields["love"].property("error"))
-        self.assertTrue(self.page.reactions_error.isHidden())
-
-        # 4. ItemIconsDialog importing 0 textures skips _index_catalog.
+    def test_icon_import_search_debounce_and_crisp_icons(self):
+        import sys
+        # ItemIconsDialog importing 0 textures skips _index_catalog.
         with patch.object(ItemIconsDialog, "exec", return_value=QDialog.DialogCode.Rejected), \
                 patch.object(self.page, "_index_catalog") as index_mock:
             self.page.import_icons()
         index_mock.assert_not_called()
 
-        # 5. Interactive search typing is debounced (~80ms) while setText remains immediate.
-        with patch.object(self.page, "render_library", wraps=self.page.render_library) as render_lib:
+        # Interactive search typing is debounced (~80ms) while setText remains immediate.
+        with patch.object(self.page, "_filter_changed", wraps=self.page._filter_changed) as render_lib:
             self.page.search.setFocus()
             QTest.keyClicks(self.page.search, "Cof")
             self.assertEqual(render_lib.call_count, 0)
             self.wait_until(lambda: render_lib.call_count == 1)
         self.page.search.clear()
 
-        # 6. Crisp integer-scaled icons: 32px at 1x DPR, 64px at 2x DPR.
+        # Crisp integer-scaled icons: 32px at 1x DPR, 64px at 2x DPR.
         with patch.object(self.page, "devicePixelRatioF", return_value=1.0), \
                 patch.object(self.page.icon_store, "icon", wraps=self.page.icon_store.icon) as icon_call:
             self.page.item_icon("(O)74")
@@ -304,7 +257,7 @@ class GiftIconUITests(QtTestCase):
             self.page.item_icon("(O)74")
             self.assertEqual(icon_call.call_args.kwargs.get("size"), 64)
 
-        # 7. Bottom breathing room and platform modifier hint.
+        # Bottom breathing room and platform modifier hint.
         self.assertGreaterEqual(self.page.layout().contentsMargins().bottom(), 10)
         expected_mod = "Cmd-click" if sys.platform == "darwin" else "Ctrl-click"
         self.assertIn(expected_mod, self.page.keyboard_hint.text())

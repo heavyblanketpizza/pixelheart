@@ -1,13 +1,13 @@
-"""The Overview page and heart-marked sidebar show what's done and what's next."""
+"""The Overview page and sidebar show what's done and what's next."""
 import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import unittest
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from meetcute.app import MainWindow, PROGRESS_ROLE, SECTION_INDEX, SECTIONS
-from meetcute.pixel_widgets import StepMedallion
+from meetcute.pixel_widgets import HeartMeter, StepMedallion
 from meetcute_core.progress import STEP_KEYS
 from tests.qt_support import QtTestCase
 
@@ -32,7 +32,7 @@ class OverviewTests(QtTestCase):
         self.assertEqual(SECTIONS[0][0], "overview")
         self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["overview"])
 
-    def test_nav_hearts_follow_progress(self):
+    def test_nav_seals_follow_progress(self):
         row = SECTION_INDEX["identity"]
         self.assertIs(self.window.navigation.item(row).data(PROGRESS_ROLE), False)
         self.assertIsNone(self.window.navigation.item(SECTION_INDEX["overview"]).data(PROGRESS_ROLE))
@@ -47,7 +47,7 @@ class OverviewTests(QtTestCase):
 
     def test_overview_lists_steps_and_opens_them(self):
         overview = self.window.overview
-        self.assertEqual(overview.meter.filled(), 0)
+        self.assertIn("0 of 8 steps complete", overview.steps_text.text())
         self.assertEqual(len(overview.step_buttons), 8)
         self.assertIn("name", overview.next_title.text().lower())
         overview.step_buttons["gifts"].click()
@@ -55,6 +55,24 @@ class OverviewTests(QtTestCase):
         self.window.open_section("overview")
         overview.next_button.click()
         self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["identity"])
+
+    def test_romance_badge_and_project_checklist_without_friendship_counter(self):
+        from copy import deepcopy
+
+        document = deepcopy(self.window.document)
+        character = document["character"]
+        character.update(name="Mira", romanceable=True)
+        character["gifts"]["love"] = ["(O)72"]
+        self.window.load_document(document)
+        before = deepcopy(self.window.document)
+        self.window.refresh_progress()
+        overview = self.window.overview
+        self.assertEqual(overview.romance_chip.text(), "Romanceable")
+        self.assertFalse(any("hearts" in label.text().lower() for label in overview.profile_card.findChildren(QLabel)))
+        self.assertFalse(overview.findChildren(HeartMeter))
+        self.assertIn("2 of 8 steps complete", overview.steps_text.text())
+        self.assertEqual(self.window.sidebar_progress.text(), "2/8 steps")
+        self.assertEqual(self.window.document, before)
 
     def test_overview_shows_blockers_from_checks(self):
         self.window.open_section("gifts")
@@ -71,8 +89,6 @@ class OverviewTests(QtTestCase):
             row = overview.step_rows[key]
             self.assertEqual(row.objectName(), "journeyRow")
             self.assertIsInstance(row.medallion, StepMedallion)
-            self.assertIs(row.heart, row.medallion)
-            self.assertIs(overview.step_hearts[key], row.medallion)
             self.assertEqual(row.medallion.section_key(), key)
             medallion_keys.append(row.medallion.section_key())
         self.assertEqual(len(set(medallion_keys)), len(STEP_KEYS))
@@ -204,7 +220,7 @@ class OverviewTests(QtTestCase):
             self.app.processEvents()
         self.assertTrue(overview._stacked)
         self.assertEqual(overview._profile_header.direction(), QBoxLayout.Direction.LeftToRight)
-        self.assertEqual(overview._profile_footer.direction(), QBoxLayout.Direction.LeftToRight)
+        self.assertEqual(overview._stats_grid.getItemPosition(3)[:2], (0, 3))
         self.assertLess(overview.profile_card.height(), 300)
         self.assertLess(overview.next_card.geometry().top(), 320)
 

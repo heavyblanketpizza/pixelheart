@@ -142,6 +142,65 @@ class PlaceReferencesTests(unittest.TestCase):
         self.world["characters"] = [None, {"character": None}]
         self.assertEqual(place_removal_blockers(self.place, self.character, self.world), [])
 
+    def test_v2_event_mid_branch_cuts_and_return_locations_are_tracked_and_renamed(self):
+        from meetcute_core.story import (
+            Beat,
+            ChoiceBranch,
+            EndBehavior,
+            MapRef,
+            SceneCut,
+            StoryEvent,
+            serialize_event,
+        )
+
+        ev = StoryEvent(
+            id="v2-place-ev",
+            name="Cottage Visit",
+            trigger_location="Cottage",
+            scenes=(
+                SceneCut(id="s0", map_ref=MapRef(kind="world_location", target_id=self.game_id)),
+                SceneCut(id="s1", map_ref=MapRef(kind="cutscene_map", target_id="Cottage")),
+            ),
+            branches={
+                "br_yes": ChoiceBranch(
+                    id="br_yes",
+                    name="Yes",
+                    segments=(
+                        Beat(id="b1"),
+                        SceneCut(id="br_cut", map_ref=MapRef(kind="world_location", target_id="Cottage")),
+                        SceneCut(id="br_temp", map_ref=MapRef(kind="cutscene_map", target_id="Cottage")),
+                    ),
+                    end_behavior=EndBehavior(kind="position", x=2, y=3, return_location=self.game_id),
+                ),
+            },
+            end_behavior=EndBehavior(kind="standard", return_location="Cottage"),
+        )
+        self.character["events"] = [serialize_event(ev)]
+
+        blockers = place_removal_blockers(self.place, self.character, self.world)
+        self.assertEqual(
+            self.fields(blockers),
+            {
+                "events.0.trigger_location",
+                "events.0.scenes.0.map_ref.target_id",
+                "events.0.end_behavior.return_location",
+                "events.0.branches.br_yes.segments.1.map_ref.target_id",
+                "events.0.branches.br_yes.end_behavior.return_location",
+            },
+        )
+
+        updated_char, updated_world = rename_place(self.character, self.world, self.place["id"], "TeaHouse")
+        new_game_id = exported_location_id(updated_world["locations"][0], updated_char)
+        migrated_ev = updated_char["events"][0]
+        self.assertEqual(migrated_ev["trigger_location"], "TeaHouse")
+        self.assertEqual(migrated_ev["scenes"][0]["map_ref"]["target_id"], new_game_id)
+        self.assertEqual(migrated_ev["scenes"][1]["map_ref"]["target_id"], "Cottage")
+        self.assertEqual(migrated_ev["end_behavior"]["return_location"], "TeaHouse")
+        self.assertEqual(migrated_ev["branches"]["br_yes"]["segments"][1]["map_ref"]["target_id"], "TeaHouse")
+        self.assertEqual(migrated_ev["branches"]["br_yes"]["segments"][2]["map_ref"]["target_id"], "Cottage")
+        self.assertEqual(migrated_ev["branches"]["br_yes"]["end_behavior"]["return_location"], new_game_id)
+        self.assertEqual(place_references(self.place, updated_char, updated_world), [])
+
 
 if __name__ == "__main__":
     unittest.main()

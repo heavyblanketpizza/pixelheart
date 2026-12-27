@@ -40,6 +40,41 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertEqual(DesignerConfig.from_mapping(explicit.as_mapping()), explicit)
 
+    def test_api_providers_use_only_their_own_key_and_never_save_env_values(self):
+        for name in ("openai", "openrouter"):
+            with self.subTest(provider=name), patch.dict(os.environ, {}, clear=True):
+                config = DesignerConfig.from_mapping({
+                    "designer/provider": name, f"designer/{name}_model": "future",
+                    "designer/google_api_key": "unrelated",
+                    f"designer/{name}_thinking_options": "AUTO,new", f"designer/{name}_thinking_level": "new",
+                })
+                self.assertFalse(config.is_configured)
+                with self.assertRaises(ProviderError):
+                    make_provider(config)
+                os.environ[f"{name.upper()}_API_KEY"] = "env-credential"
+                self.assertTrue(config.is_configured)
+                provider = make_provider(config)
+                self.assertEqual(provider.provider_id, name)
+                self.assertEqual(provider.api_key, "env-credential")
+                self.assertEqual(provider.thinking_level, "NEW")
+                self.assertNotIn("env-credential", config.as_mapping().values())
+
+    def test_fallbacks_are_model_specific_and_auto_omits_gemini_thinking_config(self):
+        from meetcute_designer.google_provider import google_request_body
+        self.assertNotIn("thinkingConfig", google_request_body("model", "", [], [],
+                                                              thinking_level="AUTO")["generationConfig"])
+        body = google_request_body("model", "", [], [], thinking_level="FUTURE")
+        self.assertEqual(body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "FUTURE")
+        for model, supported, unsupported in (("gpt-6.3-astra", "MAX", "NONE"), ("gpt-5.4", "NONE", "MINIMAL"),
+                                               ("gpt-4.1", "AUTO", "HIGH")):
+            config = DesignerConfig(provider="openai", openai_model=model)
+            self.assertIn(supported, config.thinking_options)
+            self.assertNotIn(unsupported, config.thinking_options)
+        unsupported = DesignerConfig(google_model="gemini-2.5-pro", google_api_key="key")
+        self.assertEqual(make_provider(unsupported).thinking_level, "AUTO")
+        explicit = DesignerConfig(google_api_key="key", google_thinking_options="AUTO")
+        self.assertEqual(make_provider(explicit).thinking_level, "AUTO")
+
     def test_default_address_is_where_llama_server_and_mlx_listen(self):
         self.assertEqual(DEFAULTS["designer/local_base_url"], "http://localhost:8080/v1")
 
@@ -81,7 +116,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(blank.exception.kind, "model")
         with patch("meetcute_designer.config.AnthropicProvider") as anthropic_cls:
             make_provider(DesignerConfig.from_mapping({"designer/provider": "anthropic", "designer/anthropic_api_key": "k"}))
-        anthropic_cls.assert_called_once_with(model="claude-opus-5-5", api_key="k")
+        anthropic_cls.assert_called_once_with(model="claude-opus-5-5", api_key="k", thinking_level="MEDIUM")
 
 
 class AppConfigTests(unittest.TestCase):

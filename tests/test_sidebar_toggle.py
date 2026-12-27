@@ -117,7 +117,7 @@ class SidebarToggleTests(QtTestCase):
         self.assertEqual(window.new_button.geometry().y(), window.open_button.geometry().y())
         self.assertIs(window.character_badge.parentWidget(), window.sidebar)
         self.assertEqual(window.character_badge.objectName(), "panel")
-        self.assertEqual(window.sidebar_character_hearts.text(), "0/8 ♥")
+        self.assertEqual(window.sidebar_progress.text(), "0/8 steps")
 
         # &View menu preserves existing actions and inserts &Show sidebar right after &AI designer
         view_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "&View")

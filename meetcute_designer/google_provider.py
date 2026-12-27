@@ -7,11 +7,12 @@ import json
 import os
 import re
 import threading
-from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .image_models import image_efforts
+from .image_requests import DECLINED, INVALID_IMAGE, decode_image, image_error, image_prompt, read_image_response
 from .providers import (
     CHECK_TIMEOUT,
     STREAM_RESET,
@@ -30,33 +31,19 @@ from .providers import (
     strip_think_tags,
     validate_api_key,
 )
-
-
-ThinkingLevel = Literal["XHIGH", "HIGH", "MEDIUM", "LOW"]
+from .thinking import AUTO, level_label, model_label
 
 API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_MODEL = "gemini-4-neon"
-DEFAULT_THINKING_LEVEL: ThinkingLevel = "XHIGH"
-THINKING_LEVELS: tuple[ThinkingLevel, ...] = ("XHIGH", "HIGH", "MEDIUM", "LOW")
-THINKING_LABELS = {
-    "XHIGH": "Highest (XHigh)",
-    "HIGH": "High",
-    "MEDIUM": "Medium",
-    "LOW": "Low",
-}
-THINKING_SHORT_LABELS = {
-    "XHIGH": "XHigh",
-    "HIGH": "High",
-    "MEDIUM": "Medium",
-    "LOW": "Low",
-}
+DEFAULT_THINKING_LEVEL = "XHIGH"
+THINKING_LEVELS = (AUTO, "XHIGH", "HIGH", "MEDIUM", "LOW", "MINIMAL")
 ENV_KEYS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 REQUEST_TIMEOUT = 300.0
 MAX_OUTPUT_TOKENS = 16384
 SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 
 AUTH_MESSAGE = "MEETC#TE couldn't sign in to Google Gemini. Check your API key in Set up AI designer."
-MISSING_KEY_MESSAGE = "Add a Google Gemini API key (or set GEMINI_API_KEY) to start designing with Gemini 4 Neon."
+MISSING_KEY_MESSAGE = "Add a Gemini API key or set GEMINI_API_KEY or GOOGLE_API_KEY."
 
 _REFUSAL_REASONS = {
     "SAFETY": "Google Gemini declined to answer due to safety filters.",
@@ -70,12 +57,12 @@ _REFUSAL_REASONS = {
 }
 
 
-def normalize_thinking_level(level: str | None) -> ThinkingLevel:
+def normalize_thinking_level(level: str | None) -> str:
     cleaned = str(level or "").strip().upper()
     if cleaned in ("HIGHEST", "MAX", "EXTRA_HIGH", "EXTRA-HIGH"):
         return "XHIGH"
     if cleaned in THINKING_LEVELS:
-        return cleaned  # type: ignore[return-value]
+        return cleaned
     return DEFAULT_THINKING_LEVEL
 
 
@@ -186,14 +173,13 @@ def google_request_body(
 
     body: dict = {
         "contents": contents,
-        "generationConfig": {
-            "maxOutputTokens": MAX_OUTPUT_TOKENS,
-            "thinkingConfig": {
-                "thinkingLevel": normalize_thinking_level(thinking_level),
-                "includeThoughts": True,
-            },
-        },
+        "generationConfig": {"maxOutputTokens": MAX_OUTPUT_TOKENS},
     }
+    if thinking_level.upper() != AUTO:
+        body["generationConfig"]["thinkingConfig"] = {
+            "thinkingLevel": thinking_level.upper(),
+            "includeThoughts": True,
+        }
     if system:
         body["systemInstruction"] = {"parts": [{"text": system}]}
     if tools:
@@ -580,6 +566,7 @@ def google_reply(payload: dict, model: str) -> Reply:
 
 class GoogleProvider:
 
+    provider_id = "google"
     supports_thinking_events = True
 
     def __init__(
@@ -588,12 +575,17 @@ class GoogleProvider:
         model: str = DEFAULT_MODEL,
         api_key: str = "",
         thinking_level: str = DEFAULT_THINKING_LEVEL,
+        image_model: str = "",
+        image_effort: str = AUTO,
         base_url: str = API_BASE_URL,
         timeout: float = REQUEST_TIMEOUT,
     ):
         self.model = _model_name(model)
         self.api_key = str(api_key or "").strip()
-        self.thinking_level = normalize_thinking_level(thinking_level)
+        self.thinking_level = thinking_level.strip().upper()
+        image_model = image_model.strip().removeprefix("models/").strip()
+        self.image_model = "" if image_model.lower() == "off" else image_model
+        self.image_effort = image_effort.strip().upper() or AUTO
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._handle_lock = threading.Lock()
@@ -601,8 +593,7 @@ class GoogleProvider:
 
     @property
     def label(self) -> str:
-        short = THINKING_SHORT_LABELS.get(self.thinking_level, self.thinking_level.title())
-        return f"{self.model} ({short})"
+        return model_label(self.model, self.thinking_level)
 
     def abort(self) -> None:
         """Unblock any active HTTP request without blocking on BufferedReader."""
@@ -626,10 +617,10 @@ class GoogleProvider:
         on_text=None,
         on_thinking=None,
         allow_stream: bool = True,
+        image: bool = False,
     ) -> dict:
         key = self._effective_key()
         headers = {
-            "x-goog-api-key": key,
             "Accept": "application/json, text/event-stream" if allow_stream else "application/json",
         }
         data = None
@@ -642,6 +633,10 @@ class GoogleProvider:
             headers=headers,
             method="POST" if body is not None else "GET",
         )
+        if image:
+            request.add_unredirected_header("x-goog-api-key", key)
+        else:
+            request.add_header("x-goog-api-key", key)
         effective_timeout = self.timeout if timeout is None else timeout
         handle = _AbortHandle()
         with self._handle_lock:
@@ -649,12 +644,17 @@ class GoogleProvider:
         try:
             with _open_abortable(request, timeout=effective_timeout, urlopen_fn=urlopen, handle=handle) as response:
                 handle.attach_response(response)
-                payload = _read_google_payload(response, on_text, on_thinking, allow_stream=allow_stream)
+                if image:
+                    payload = read_image_response(response)
+                else:
+                    payload = _read_google_payload(response, on_text, on_thinking, allow_stream=allow_stream)
         except StreamCancelled:
             raise
         except Exception as exc:
             if handle.aborted:
                 raise StreamCancelled() from None
+            if image:
+                raise image_error(exc) from None
             raise google_error(exc, self.model, timeout=effective_timeout) from None
         finally:
             with self._handle_lock:
@@ -662,8 +662,44 @@ class GoogleProvider:
                     self._active_handle = None
         if handle.aborted:
             raise StreamCancelled()
-        _raise_if_google_error(payload, self.model)
+        if not image:
+            _raise_if_google_error(payload, self.model)
         return payload
+
+    def generate_image(self, prompt: str, *, aspect_ratio: str, opaque: bool = False) -> bytes:
+        """Use a separate non-streaming Gemini image request on the active key."""
+        model = self.image_model
+        transparent = not opaque and model.startswith("gemini-nano-banana-3")
+        prompt = image_prompt(model, prompt, aspect_ratio, transparent=transparent, opaque=opaque)
+        # Gemini's closest supported aspect ratio for a 1:2 walking sheet is 9:16.
+        image_config = {"aspectRatio": "9:16" if aspect_ratio == "1:2" else aspect_ratio}
+        if transparent:
+            image_config["background"] = "TRANSPARENT"
+        config = {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": image_config}
+        if self.image_effort != AUTO and self.image_effort in image_efforts(self.provider_id, model):
+            config["thinkingConfig"] = {"thinkingLevel": self.image_effort}
+        body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": config}
+        payload = self._request(f"{_model_path(model)}:generateContent", body, allow_stream=False, image=True)
+        feedback = payload.get("promptFeedback")
+        if isinstance(feedback, dict) and feedback.get("blockReason"):
+            raise ProviderError("server", DECLINED)
+        candidates = payload.get("candidates")
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            raise ProviderError("server", INVALID_IMAGE)
+        candidate = candidates[0]
+        finish = candidate.get("finishReason")
+        if finish and finish != "STOP":
+            raise ProviderError("server", INVALID_IMAGE if finish in ("MAX_TOKENS", "NO_IMAGE") else DECLINED)
+        content = candidate.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if isinstance(parts, list):
+            for part in parts:
+                if not isinstance(part, dict) or part.get("thought"):
+                    continue
+                blob = part.get("inlineData")
+                if isinstance(blob, dict) and blob.get("mimeType") in ("image/png", "image/jpeg", "image/webp"):
+                    return decode_image(blob.get("data"))
+        raise ProviderError("server", INVALID_IMAGE)
 
     def complete(
         self,
@@ -693,5 +729,5 @@ class GoogleProvider:
         if not (payload.get("name") or payload.get("displayName")):
             raise ProviderError("server", "Google Gemini returned an unexpected model response.")
         display = str(payload.get("displayName") or self.model).strip()
-        thinking_caption = THINKING_LABELS.get(self.thinking_level, self.thinking_level)
+        thinking_caption = "Highest (XHigh)" if self.thinking_level == "XHIGH" else level_label(self.thinking_level)
         return f"Connected to Google Gemini · {display} · {thinking_caption} thinking"

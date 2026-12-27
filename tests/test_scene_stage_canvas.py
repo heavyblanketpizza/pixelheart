@@ -568,157 +568,657 @@ class SceneStageCanvasTests(QtTestCase):
             self.assertEqual(self.canvas.actor_at(second.center()), 1)
         self.canvas.grab()
 
-    def test_cast_editor_row_resize_default_villager_columns_remove_and_preview_toolbar_hiding(self):
-        from meetcute.story_page import CastEditor
-        editor = CastEditor()
-        self.addCleanup(editor.deleteLater)
-        editor.resize(620, 480)
-        editor.show()
-        self.app.processEvents()
-        self.assertEqual(editor.table.columnWidth(1), 68)
-        self.assertEqual(editor.table.columnWidth(2), 68)
-        self.assertEqual(editor.table.columnWidth(3), 88)
-        self.assertFalse(editor.remove_button.isEnabled())
-        editor.load([dict(id="a", name="$npc", x=32, y=62, facing=2),
-                     dict(id="b", name="farmer", x=32, y=64, facing=0)])
-        self.assertFalse(editor.remove_button.isEnabled())
-        editor.add()
-        self.assertEqual(editor.records[-1]["name"], "Abigail")
-        self.assertTrue(editor.remove_button.isEnabled())
-        editor.add()
-        self.assertEqual(editor.records[-1]["name"], "Alex")
-        picker = editor.table.cellWidget(2, 0)
-        picker.combo.setCurrentIndex(picker.custom_index)
-        self.assertEqual(editor.table.rowHeight(2), 88)
-        picker.combo.setCurrentIndex(picker.combo.findData("Abigail"))
-        self.assertEqual(editor.table.rowHeight(2), 38)
-        # Hiding preview hides farmer, expand_button, and view_button and keeps them hidden on resize.
-        editor.toggle_preview()
-        self.assertTrue(editor.preview_panel.isHidden())
-        self.assertTrue(editor.farmer.isHidden())
-        self.assertTrue(editor.expand_button.isHidden())
-        self.assertTrue(editor.view_button.isHidden())
-        editor.resize(400, 480)
-        self.app.processEvents()
-        self.assertTrue(editor.farmer.isHidden())
-        self.assertTrue(editor.expand_button.isHidden())
-        self.assertTrue(editor.view_button.isHidden())
-        editor.resize(620, 480)
-        self.app.processEvents()
-        self.assertTrue(editor.farmer.isHidden())
-        self.assertTrue(editor.expand_button.isHidden())
-        self.assertTrue(editor.view_button.isHidden())
-        editor.toggle_preview()
-        self.assertFalse(editor.farmer.isHidden())
-        self.assertFalse(editor.view_button.isHidden())
-
-    def test_beats_editor_alignment_move_init_splitter_preservation_and_events_rehearsal_polish(self):
-        from unittest.mock import patch
-        from PIL import Image
+    def test_studio_stage_inspector_and_playback_inside_main_window(self):
         from meetcute.app import MainWindow
         from meetcute.theme import apply_theme
         from meetcute_core.projects import new_project
         from meetcute_core.story import new_beat, new_event
 
         apply_theme(self.app, content_root=None)
-        with patch("meetcute.story_page.EventsPage.update_scene_preview"):
-            window = MainWindow(auto_download_icons=False, preload_story=False)
-            self.addCleanup(window.deleteLater)
-            document = new_project()
-            event = new_event(document["character"], "first_meeting")
-            event["story"]["actors"].append({"id": "abi", "name": "Abigail", "x": 34, "y": 62, "facing": 3})
-            choice = new_beat("choice")
-            choice["text"] = "Walk together?"
-            choice["choices"][0].update(label="Yes!", text="First box.#$b#Second box.", friendship=40)
-            choice["choices"][1].update(label="Later", text="Box A.#$b#Box B.", friendship=-10)
-            event["story"]["beats"] = [
-                {"id": "b1", "kind": "dialogue", "actor": "$npc", "text": "Line one.#$b#Line two.", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
-                {"id": "b2", "kind": "dialogue", "actor": "farmer", "text": "You hear the river.", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
-                {"id": "b3", "kind": "move", "actor": "$npc", "text": "", "x": 2, "y": 0, "facing": 1, "duration": 500, "amount": 25, "emote": 20},
-                choice,
-                {"id": "b5", "kind": "dialogue", "actor": "Abigail", "text": "Hi!", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
-            ]
-            document["character"]["events"] = [event]
-            window.load_document(document)
-            window.resize(1360, 820)
-            window.show()
-            window.open_section("story")
-            self.app.processEvents()
-            self.app.processEvents()
+        window = MainWindow(auto_download_icons=False, preload_story=False)
+        self.addCleanup(window.deleteLater)
+        document = new_project()
+        event = new_event(document["character"], "first_meeting")
+        event["story"]["actors"].append({"id": "abi", "name": "Abigail", "x": 34, "y": 62, "facing": 3})
+        choice = new_beat("choice")
+        choice["text"] = "Walk together?"
+        choice["choices"][0].update(label="Yes!", text="First box.#$b#Second box.", friendship=40)
+        choice["choices"][1].update(label="Later", text="Box A.#$b#Box B.", friendship=-10)
+        event["story"]["beats"] = [
+            {"id": "b1", "kind": "dialogue", "actor": "$npc", "text": "Line one.#$b#Line two.", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
+            {"id": "b2", "kind": "dialogue", "actor": "farmer", "text": "You hear the river.", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
+            {"id": "b3", "kind": "move", "actor": "$npc", "text": "", "x": 2, "y": 0, "facing": 1, "duration": 500, "amount": 25, "emote": 20},
+            choice,
+            {"id": "b5", "kind": "dialogue", "actor": "Abigail", "text": "Hi!", "x": 0, "y": 0, "facing": 2, "duration": 500, "amount": 25, "emote": 20},
+        ]
+        document["character"]["events"] = [event]
+        window.load_document(document)
+        window.resize(1360, 820)
+        window.show()
+        window.open_section("story")
+        self.app.processEvents()
+        self.app.processEvents()
 
-            events = window.events
-            beats = events.beats
-            # 1. Character label aligns cleanly with ActorSelector combobox (no huge vertical gap).
-            actor_widget = beats.fields["actor"]
-            actor_label = beats.form.labelForField(actor_widget)
-            self.assertLessEqual(abs(actor_widget.combo.mapTo(beats.details, QPoint(0, 0)).y() - actor_label.y()), 6)
-            # 2. Wide window allows scene_inspector to grow up to 520px and compact beat list ceiling >= 150px.
-            self.assertEqual(events.scene_inspector.maximumWidth(), 520)
-            self.assertGreaterEqual(beats.list.maximumHeight(), 150)
-            # 3. User splitter drag is preserved across subsequent resizes.
-            beats.split.setSizes([155, 220])
-            beats.split.splitterMoved.emit(155, 1)
-            before_sizes = beats.split.sizes()
-            beats.resize(beats.width(), beats.height() + 20)
+        story = window.story
+        story.set_current_step(3)
+        self.app.processEvents()
+        self.assertEqual(story.layout_mode, "wide")
+        self.assertTrue(story.canvas.isVisible())
+        self.assertTrue(story.beat_strip.isVisible())
+        self.assertTrue(story.inspector.isVisible())
+        self.assertTrue(window.page_header.isHidden())
+        self.assertEqual(len(story.current_event().scenes[0].actors), 3)
+        self.assertEqual(len(story.current_event().scenes[0].beats), 5)
+        story.playback.set_cursor(0, 0, 0)
+        self.assertIsNotNone(story.playback.current_frame())
+        story.playback.step_next()
+        self.assertEqual(story.playback.current_frame().beat_index, 1)
+        window.dirty = False
+        window.close()
+
+
+class StageCanvasV2AndPlaybackTests(QtTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _make_sample_event(self):
+        from meetcute_core.event_assets import EventAssetPack, PropAsset, TempActorSheet
+        from meetcute_core.story import (
+            ActorPlacement,
+            AmbientMood,
+            Beat,
+            BranchOption,
+            CameraAction,
+            CameraStart,
+            ChoiceAnchor,
+            ChoiceBranch,
+            DialogueAnchor,
+            EventTrigger,
+            MapRef,
+            PropAction,
+            SceneCut,
+            SpriteAction,
+            StoryEvent,
+            WalkAction,
+            Waypoint,
+        )
+
+        assets = EventAssetPack(
+            props=(PropAsset(id="p_mug", slug="mug", name="Mug", frame_width=16, frame_height=16),),
+            temp_actors=(
+                TempActorSheet(
+                    id="ta_cat",
+                    slug="cat",
+                    name="Cat",
+                    display_name="Mochi",
+                    frame_width=32,
+                    frame_height=32,
+                ),
+            ),
+        )
+        ev = StoryEvent(
+            id="ev_canvas_v2",
+            name="Studio V2 Test",
+            trigger_location="Beach",
+            trigger=EventTrigger(min_hearts=4, weathers=("rainy",)),
+            scenes=(
+                SceneCut(
+                    id="c0",
+                    name="Pier",
+                    map_ref=MapRef(kind="vanilla", target_id="Beach"),
+                    camera_start=CameraStart(mode="tile", x=10, y=10, clamp=True),
+                    ambient_mood=AmbientMood(lighting_mode="natural"),
+                    actors=(
+                        ActorPlacement(id="a1", actor_id="$npc", x=10, y=10, facing=2),
+                        ActorPlacement(id="a2", actor_id="farmer", x=12, y=10, facing=3),
+                    ),
+                    beats=(
+                        Beat(
+                            id="b0",
+                            cues=(
+                                SpriteAction(id="sp0", mode="pose", actor="$npc", frame=17),
+                                SpriteAction(id="sp1", mode="pose", actor="farmer", frame=101),
+                                PropAction(id="pr0", mode="spawn_prop", instance_id="mug1", prop_asset_id="p_mug", x=11.0, y=10.0),
+                                PropAction(id="ta0", mode="spawn_temp_actor", temp_actor_id="ta_cat", instance_name="mochi", x=14.0, y=10.0),
+                                CameraAction(id="cam0", mode="pan_to_tile", x=14, y=10, duration_ms=1000),
+                            ),
+                            anchor=DialogueAnchor(actor="$npc", text="Watch the waves!$h"),
+                        ),
+                        Beat(
+                            id="b1",
+                            anchor=WalkAction(
+                                id="w1",
+                                blocking=True,
+                                actor="$npc",
+                                waypoints=(Waypoint(x=12, y=10),),
+                                final_facing=1,
+                            ),
+                        ),
+                        Beat(
+                            id="b2",
+                            anchor=ChoiceAnchor(
+                                mode="branch",
+                                prompt="Stay a while?",
+                                branch_options=(
+                                    BranchOption(id="o0", label="Yes, gladly", branch_id="br_yes"),
+                                    BranchOption(id="o1", label="Maybe later", branch_id="br_no"),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            branches={
+                "br_yes": ChoiceBranch(
+                    id="br_yes",
+                    name="Yes",
+                    segments=(Beat(id="by0", anchor=DialogueAnchor(actor="$npc", text="I am so glad!")),),
+                ),
+                "br_no": ChoiceBranch(
+                    id="br_no",
+                    name="No",
+                    segments=(Beat(id="bn0", anchor=DialogueAnchor(actor="$npc", text="See you soon.")),),
+                ),
+            },
+        )
+        return ev, assets
+
+    def test_v2_select_tool_first_click_works_empty_deselects_and_shift_drag_uncapped_offset(self):
+        from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QWidget
+        from meetcute_core.stage_sim import evaluate_scene_at
+
+        ev, assets = self._make_sample_event()
+        frame = evaluate_scene_at(ev, assets, 0, 0, elapsed_ms=0)
+
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        layout = QHBoxLayout(host)
+        edit = QLineEdit()
+        canvas = StageCanvas(studio_mode=True)
+        # 5-row NPC sheet (includes row 4 = frames 16..19!)
+        tall_sheet = QImage(64, 160, QImage.Format.Format_ARGB32_Premultiplied)
+        tall_sheet.fill(Qt.GlobalColor.transparent)
+        p = QPainter(tall_sheet)
+        p.fillRect(16, 128, 16, 32, QColor("#22bb88"))  # frame 17!
+        p.end()
+        temp_sheet = QImage(64, 32, QImage.Format.Format_ARGB32_Premultiplied)
+        temp_sheet.fill(QColor("#cc8833"))
+        canvas.set_studio_assets(sprites={"$npc": tall_sheet}, temp_actor_sprites={"ta_cat": temp_sheet})
+        canvas.set_stage_frame(frame, fit=True)
+        layout.addWidget(edit)
+        layout.addWidget(canvas, 1)
+        host.resize(960, 520)
+        host.show()
+        edit.setFocus()
+        self.app.processEvents()
+
+        # Frame 17 on row 4 crops cleanly & farmer pose 101 renders non-null preview!
+        npc_frame = canvas.sprite_frame(canvas.actors[0])
+        self.assertEqual((npc_frame.width(), npc_frame.height()), (16, 32))
+        self.assertEqual(npc_frame.pixelColor(2, 2).name(), "#22bb88")
+        farmer_frame = canvas.sprite_frame(canvas.actors[1])
+        self.assertFalse(farmer_frame.isNull())
+        self.assertEqual((farmer_frame.width(), farmer_frame.height()), (16, 32))
+
+        selected_ids, moved, offsets, contexts = [], [], [], []
+        canvas.actorSelectedById.connect(selected_ids.append)
+        canvas.actorMoved.connect(lambda *a: moved.append(a))
+        canvas.actorOffsetChanged.connect(lambda *a: offsets.append(a))
+        canvas.tileContextRequested.connect(lambda *a: contexts.append(a))
+
+        # 1. First click while UNFOCUSED selects actor immediately!
+        self.assertFalse(canvas.hasFocus())
+        npc_center = canvas.actor_rect(0).center().toPoint()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=npc_center)
+        self.assertTrue(canvas.hasFocus())
+        self.assertEqual(canvas.selected, 0)
+        self.assertIn("$npc", selected_ids)
+
+        # 2. Clicking empty map DESELECTS and NEVER teleports!
+        empty_pos = canvas.tile_point(4, 4).toPoint()
+        self.assertIsNone(canvas.actor_at(QPointF(empty_pos)))
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=empty_pos)
+        self.assertEqual(canvas.selected, -1)
+        self.assertEqual(moved, [])
+        self.assertEqual(selected_ids[-1], "")
+
+        # 3. Shift+Drag adjusts uncapped sub-tile pixel offset (> 100px!)
+        scale = canvas.geometry_grid()[2]
+        start = canvas.actor_rect(0).center()
+        end = start + QPointF(scale * 2.5, -scale * 3.0)  # +160px, -192px in Stardew px!
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos=start.toPoint())
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, end, end, Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier,
+        )
+        QApplication.sendEvent(canvas, move)
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos=end.toPoint())
+        self.assertTrue(offsets)
+        aid, dx_px, dy_px = offsets[-1]
+        self.assertEqual(aid, "$npc")
+        self.assertGreater(abs(dx_px), 100)
+        self.assertGreater(abs(dy_px), 100)
+        self.assertEqual(moved, [])
+
+        # 4. Right-click emits tileContextRequested
+        QTest.mouseClick(canvas, Qt.MouseButton.RightButton, pos=empty_pos)
+        self.assertEqual(len(contexts), 1)
+        self.assertEqual((contexts[0][0], contexts[0][1]), (4, 4))
+
+        # Renders with dialogue overlay, rain lighting, collision overlay, and View through Camera cleanly
+        canvas.set_collision_grid(bytes([1] * (20 * 15)))
+        canvas.map_size = (20, 15)
+        canvas.set_collision_overlay_visible(True)
+        canvas.grab()
+        canvas.set_camera_view(True)
+        canvas.grab()
+        host.close()
+
+    def test_v2_walk_camera_prop_tools_and_async_tmx_map_loading(self):
+        from pathlib import Path
+        import tempfile
+        from PIL import Image
+        from meetcute_core.stage_sim import evaluate_scene_at, snap_camera_pan
+
+        ev, assets = self._make_sample_event()
+        frame = evaluate_scene_at(ev, assets, 0, 0, elapsed_ms=0)
+
+        canvas = StageCanvas(studio_mode=True)
+        self.addCleanup(canvas.deleteLater)
+        canvas.resize(760, 480)
+        canvas.set_stage_frame(frame, fit=True)
+        canvas.show()
+        self.app.processEvents()
+
+        # Async QThreadPool load of a real temporary .tmx map with Front layer & Buildings collision!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sheet_png = root / "tiles.png"
+            img = Image.new("RGBA", (32, 16), (60, 140, 70, 255))
+            for x in range(16, 32):
+                for y in range(16):
+                    img.putpixel((x, y), (140, 70, 50, 255))
+            img.save(sheet_png)
+            tmx = root / "cut.tmx"
+            tmx.write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<map version="1.10" orientation="orthogonal" renderorder="right-down" '
+                'width="4" height="4" tilewidth="16" tileheight="16" infinite="0">\n'
+                ' <properties><property name="Outdoors" value="T"/></properties>\n'
+                ' <tileset firstgid="1" name="t" tilewidth="16" tileheight="16" tilecount="2" columns="2">\n'
+                '  <image source="tiles.png" width="32" height="16"/>\n'
+                ' </tileset>\n'
+                ' <layer id="1" name="Back" width="4" height="4"><data encoding="csv">'
+                '1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1</data></layer>\n'
+                ' <layer id="2" name="Buildings" width="4" height="4"><data encoding="csv">'
+                '0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0</data></layer>\n'
+                ' <layer id="3" name="Front" width="4" height="4"><data encoding="csv">'
+                '0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0</data></layer>\n'
+                '</map>\n',
+                encoding="utf-8",
+            )
+            doc = {
+                "character": {"id": "c1", "internal_name": "Luna"},
+                "event_assets": {
+                    "cutscene_maps": [
+                        {"id": "cm1", "slug": "cut_set", "name": "Cut Set", "tmx_ref": "cut.tmx"}
+                    ]
+                },
+            }
+            loaded_locs = []
+            canvas.mapLoaded.connect(loaded_locs.append)
+            canvas.load_map_async(doc, root / "character.json", "cm1")
+            self.wait_until(lambda: not canvas.map_loading)
+            self.assertEqual(loaded_locs, ["cm1"])
+            self.assertEqual(canvas.map_size, (4, 4))
+            self.assertFalse(canvas.background.isNull())
+            self.assertFalse(canvas.foreground.isNull())
+            self.assertIsNotNone(canvas.collision_grid)
+            self.assertEqual(canvas.is_tile_blocked(1, 0), 1)  # Buildings tile at (1, 0)
+            self.assertEqual(canvas.is_tile_blocked(0, 0), 0)
+
+        # Reset map_size so test tiles (10..15) are valid for tool checks
+        canvas.map_size = (24, 20)
+        canvas.collision_grid = bytes([0] * (24 * 20))
+        canvas.fit()
+
+        # Walk tool: click diagonal tile -> orthogonal Manhattan waypoints + facing dial click!
+        walks = []
+        canvas.walkPathEdited.connect(lambda *a: walks.append(a))
+        canvas.select_actor(0)
+        canvas.set_tool("walk")
+        target_pt = canvas.tile_point(13, 12).toPoint()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=target_pt)
+        self.assertTrue(walks)
+        aid, wps, fface = walks[-1]
+        self.assertEqual(aid, "$npc")
+        self.assertEqual([(w.x, w.y) for w in wps], [(13, 10), (13, 12)])
+        # Paint to build facing dial hit rects, then click UP (0) arrow on dial
+        canvas.grab()
+        self.assertIn(0, canvas._facing_dial_rects)
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas._facing_dial_rects[0].center().toPoint())
+        self.assertEqual(walks[-1][2], 0)
+
+        # Camera tool: snap click + Shift+Click pan snapped to exact integer slope + drag pan handle!
+        cam_events = []
+        canvas.cameraChanged.connect(cam_events.append)
+        canvas.set_tool("camera")
+        canvas.grab()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas.tile_point(8, 8).toPoint())
+        self.assertEqual(cam_events[-1]["mode"], "snap_tile")
+        self.assertEqual((cam_events[-1]["x"], cam_events[-1]["y"]), (8, 8))
+        canvas.grab()
+        QTest.mouseClick(
+            canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ShiftModifier, pos=canvas.tile_point(15, 11).toPoint()
+        )
+        self.assertEqual(cam_events[-1]["mode"], "pan_to_tile")
+        evx, evy, eex, eey = snap_camera_pan(8.0, 8.0, 15.0, 11.0, cam_events[-1]["duration_ms"])
+        self.assertEqual(cam_events[-1]["pan_velocity"], (evx, evy))
+        self.assertAlmostEqual(cam_events[-1]["x"], eex, places=4)
+        # Drag pan end handle interactively
+        canvas.grab()
+        handle_center = canvas._camera_pan_handle.center()
+        drag_to = canvas.tile_point(16, 12)
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=handle_center.toPoint())
+        move_pan = QMouseEvent(
+            QEvent.Type.MouseMove, drag_to, drag_to, Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(canvas, move_pan)
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=drag_to.toPoint())
+        self.assertEqual(cam_events[-1]["mode"], "pan_to_tile")
+
+        # Prop tool: click to stamp prop + drag existing prop
+        props_placed = []
+        canvas.propPlaced.connect(lambda *a: props_placed.append(a))
+        canvas.set_tool("prop")
+        canvas.set_active_prop_stamp({"mode": "fx_preset", "preset": "floating_heart"})
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas.tile_point(6, 6).toPoint())
+        self.assertEqual(props_placed[-1][0], 6.0)
+        self.assertEqual(props_placed[-1][1], 6.0)
+        self.assertEqual(props_placed[-1][2]["preset"], "floating_heart")
+
+    def test_playback_controller_and_clickable_canvas_choices(self):
+        from meetcute.events.stage_playback import StagePlaybackController
+
+        ev, assets = self._make_sample_event()
+        canvas = StageCanvas(studio_mode=True)
+        self.addCleanup(canvas.deleteLater)
+        canvas.resize(760, 480)
+        canvas.show()
+
+        controller = StagePlaybackController(canvas, fps=30)
+        controller.bind_canvas(canvas)
+
+        frames, cursors, cam_views, choices_prompted = [], [], [], []
+        controller.frameChanged.connect(frames.append)
+        controller.cursorChanged.connect(lambda *a: cursors.append(a))
+        controller.cameraViewChanged.connect(cam_views.append)
+        controller.choicePrompted.connect(choices_prompted.append)
+
+        controller.set_event(ev, assets, farmer_name="Robin")
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[-1].beat_index, 0)
+
+        # Speed & Camera View toggle
+        controller.set_speed(2.0)
+        self.assertEqual(controller.speed(), 2.0)
+        controller.set_camera_view(True)
+        self.assertTrue(canvas.camera_view)
+        self.assertEqual(cam_views, [True])
+        controller.set_camera_view(False)
+
+        # Play + deterministic ticks advance through Dialogue (b0) -> Walk (b1) -> pause on Choice (b2)!
+        controller.play()
+        self.assertTrue(controller.is_playing())
+        controller.toggle_play()
+        self.assertFalse(controller.is_playing())
+        controller.play_from_current()
+        self.assertTrue(controller.is_playing())
+
+        # Advance 4000ms (x2.0 = 8000ms) -> reaches Choice b2 and pauses automatically!
+        controller.tick(4000)
+        self.assertFalse(controller.is_playing())
+        self.assertTrue(controller.waiting_for_choice)
+        self.assertEqual(controller.beat_index, 2)
+        self.assertTrue(choices_prompted)
+
+        # Render canvas so choice_button_rects() populates, then CLICK Option 0 directly on StageCanvas!
+        canvas.grab()
+        choice_rects = canvas.choice_button_rects()
+        self.assertEqual(len(choice_rects), 2)
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=choice_rects[0].center().toPoint())
+        self.app.processEvents()
+
+        # Clicking option 0 entered br_yes and resumed playback!
+        self.assertEqual(controller.current_frame().dialogue.raw_text, "I am so glad!")
+        self.assertEqual(controller.current_frame().branch_stack, ("br_yes",))
+
+        # Rewind back to choice and pick Option 1!
+        controller.rewind_to_choice()
+        self.assertTrue(controller.waiting_for_choice)
+        controller.choose_option(1)
+        self.assertEqual(controller.current_frame().dialogue.raw_text, "See you soon.")
+        self.assertEqual(controller.current_frame().branch_stack, ("br_no",))
+
+        # step_prev / step_next / restart
+        controller.restart(autoplay=False)
+        self.assertEqual((controller.cut_index, controller.beat_index), (0, 0))
+        self.assertFalse(controller.is_playing())
+        controller.step_next()
+        self.assertEqual(controller.beat_index, 1)
+        controller.step_prev()
+        self.assertEqual(controller.beat_index, 0)
+
+    def test_fit_to_frame_centers_off_origin_cast_and_playback_passes_npc_name(self):
+        from meetcute.events.stage_playback import StagePlaybackController
+        from meetcute_core.event_assets import EventAssetPack
+        from meetcute_core.story import (
+            ActorPlacement,
+            Beat,
+            CameraStart,
+            DialogueAnchor,
+            MapRef,
+            SceneCut,
+            StoryEvent,
+        )
+
+        ev = StoryEvent(
+            id="ev_pier_fit",
+            name="Pier Framing",
+            trigger_location="Beach",
+            scenes=(
+                SceneCut(
+                    id="c_pier",
+                    name="Beach Pier",
+                    map_ref=MapRef(kind="vanilla", target_id="Beach"),
+                    camera_start=CameraStart(mode="tile", x=22, y=28, clamp=True),
+                    actors=(
+                        ActorPlacement(id="a_npc", actor_id="$npc", x=21, y=28, facing=1),
+                        ActorPlacement(id="a_farm", actor_id="farmer", x=24, y=28, facing=3),
+                    ),
+                    beats=(
+                        Beat(
+                            id="b_hi",
+                            anchor=DialogueAnchor(actor="$npc", text="Meet me on the pier!$h"),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        canvas = StageCanvas(studio_mode=True)
+        self.addCleanup(canvas.deleteLater)
+        canvas.resize(520, 380)
+        canvas.map_size = (104, 50)
+        canvas.show()
+
+        controller = StagePlaybackController(canvas, fps=30)
+        controller.bind_canvas(canvas)
+        frame = controller.set_event(ev, EventAssetPack(), farmer_name="Robin", npc_name="Abigail")
+        self.assertIsNotNone(frame)
+        self.assertIsNotNone(frame.dialogue)
+        self.assertEqual(frame.dialogue.display_name, "Abigail")
+        npc_actor = next(a for a in frame.actors if a.actor_id == "$npc")
+        self.assertEqual(npc_actor.display_name, "Abigail")
+
+        canvas.fit_to_frame(frame)
+        bx, by, bw, bh = canvas.bounds
+        self.assertNotEqual((bx, by), (0.0, 0.0))
+        self.assertTrue(bx <= 21.5 <= bx + bw and by <= 28.5 <= by + bh)
+        self.assertTrue(bx <= 24.5 <= bx + bw and by <= 28.5 <= by + bh)
+
+    def test_stylized_farmer_fallback_camera_pan_mode_and_smooth_prop_drag(self):
+        from meetcute_core.stage_sim import evaluate_scene_at, snap_camera_pan
+
+        ev, assets = self._make_sample_event()
+        frame = evaluate_scene_at(ev, assets, 0, 0, elapsed_ms=0)
+
+        canvas = StageCanvas(studio_mode=True)
+        self.addCleanup(canvas.deleteLater)
+        canvas.resize(760, 480)
+        canvas.map_size = (24, 20)
+        canvas.set_stage_frame(frame, fit=True)
+        canvas.show()
+        self.app.processEvents()
+
+        # H1: Stylized 16x32 pixel Farmer fallback renders non-null across all 4 facings when SD unmounted
+        for gender in ("female", "male"):
+            canvas.set_scene_preview(farmer_gender=gender)
+            for facing in (0, 1, 2, 3):
+                img = canvas.sprite_frame({"name": "farmer", "facing": facing})
+                self.assertFalse(img.isNull(), f"Farmer fallback null for {gender} facing={facing}")
+                self.assertEqual((img.width(), img.height()), (16, 32))
+                has_opaque = any(
+                    img.pixelColor(x, y).alpha() > 0
+                    for x in range(img.width())
+                    for y in range(img.height())
+                )
+                self.assertTrue(has_opaque, f"Farmer fallback transparent for {gender} facing={facing}")
+
+        # H9: Explicit set_camera_pan_mode(True) drags/clicks pan destination WITHOUT secret Shift+Click
+        cam_events = []
+        pan_toggles = []
+        canvas.cameraChanged.connect(cam_events.append)
+        canvas.cameraPanModeChanged.connect(pan_toggles.append)
+        canvas.set_tool("camera")
+        canvas.set_camera_pan_mode(True)
+        self.assertTrue(canvas.camera_pan_mode)
+        self.assertEqual(pan_toggles, [True])
+        canvas.grab()
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas.tile_point(15, 11).toPoint())
+        self.assertTrue(cam_events)
+        self.assertEqual(cam_events[-1]["mode"], "pan_to_tile")
+        evx, evy, eex, eey = snap_camera_pan(10.0, 10.0, 15.0, 11.0, cam_events[-1]["duration_ms"])
+        self.assertEqual(cam_events[-1]["pan_velocity"], (evx, evy))
+        self.assertAlmostEqual(cam_events[-1]["x"], eex, places=4)
+
+        canvas.set_camera_pan_mode(False)
+        self.assertFalse(canvas.camera_pan_mode)
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas.tile_point(9, 9).toPoint())
+        self.assertEqual(cam_events[-1]["mode"], "snap_tile")
+
+        # B4: Dragging existing prop emits moved=True cleanly (never spawning a new prop stamp)
+        prop_events = []
+        canvas.propPlaced.connect(lambda *args: prop_events.append(args))
+        canvas.set_tool("prop")
+        canvas.set_active_prop_stamp({"mode": "fx_preset", "preset": "lantern_glow", "label": "Lantern Glow"})
+        self.assertEqual(canvas.active_prop_stamp()["preset"], "lantern_glow")
+        mug_pos = canvas.tile_point(11.0, 10.0)
+        dest_pos = canvas.tile_point(13.0, 10.0)
+        QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=mug_pos.toPoint())
+        drag = QMouseEvent(
+            QEvent.Type.MouseMove, dest_pos, dest_pos, Qt.MouseButton.NoButton,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(canvas, drag)
+        QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=dest_pos.toPoint())
+        self.assertTrue(prop_events)
+        self.assertEqual(prop_events[-1][2], {"instance_id": "mug1", "moved": True})
+
+        # Clicking empty tile stamps the actual armed stamp (lantern_glow, not sparkles)
+        empty_pos = canvas.tile_point(6.0, 6.0)
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=empty_pos.toPoint())
+        self.assertEqual(prop_events[-1][2]["preset"], "lantern_glow")
+        self.assertNotIn("moved", prop_events[-1][2])
+        canvas.grab()
+
+    def test_cinema_mode_converts_heart_tokens_and_fits_compact_636px_without_clipping(self):
+        from meetcute_core.event_assets import EventAssetPack
+        from meetcute_core.stage_sim import evaluate_scene_at
+        from meetcute_core.story import (
+            ActorPlacement,
+            Beat,
+            DialogueAnchor,
+            EventTrigger,
+            MapRef,
+            SceneCut,
+            StoryEvent,
+        )
+
+        heart = chr(0x2665)
+        ev = StoryEvent(
+            id="ev_cinema_heart",
+            name="Pier Toast",
+            trigger_location="Beach",
+            trigger=EventTrigger(min_hearts=4, weathers=("rainy",)),
+            scenes=(
+                SceneCut(
+                    id="c0",
+                    name="Beach Pier",
+                    map_ref=MapRef(kind="vanilla", target_id="Beach"),
+                    actors=(
+                        ActorPlacement(id="a1", actor_id="$npc", x=21, y=28, facing=1),
+                        ActorPlacement(id="a2", actor_id="farmer", x=24, y=28, facing=3),
+                    ),
+                    beats=(
+                        Beat(
+                            id="b0",
+                            anchor=DialogueAnchor(
+                                actor="$npc",
+                                text="Ah, @ — right on time! Does this emerald silk catch the pier lantern glow?<$h#$b#Only 3 < 5 stars tonight.<$l",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        frame = evaluate_scene_at(ev, EventAssetPack(), 0, 0, elapsed_ms=0, farmer_name="Farmer", npc_name="Maren")
+        self.assertIsNotNone(frame.dialogue)
+        page0_text = "\n".join(frame.dialogue.pages[0])
+        self.assertIn(f"glow? {heart}", page0_text)
+        self.assertNotIn("<", page0_text)
+        page1_text = "\n".join(frame.dialogue.pages[1])
+        self.assertIn("3 < 5", page1_text)
+        self.assertIn(f"tonight. {heart}", page1_text)
+
+        # Compact 636px Step 5 Cinema Mode heights (600x215 and 614x150): zero clipping of line 3 or speaker name
+        canvas = StageCanvas(studio_mode=True)
+        self.addCleanup(canvas.deleteLater)
+        self.assertLessEqual(canvas.minimumHeight(), 120)
+        canvas.set_header_visible(False)
+        canvas.set_dialogue_overlay_visible(True)
+        portrait = QImage(128, 128, QImage.Format.Format_ARGB32_Premultiplied)
+        portrait.fill(QColor("#336655"))
+        canvas.set_studio_assets(portraits={"$npc": portrait})
+        canvas.set_stage_frame(frame, fit=True)
+        for target_w, target_h in ((600, 215), (614, 150)):
+            canvas.resize(target_w, target_h)
+            canvas.show()
             self.app.processEvents()
-            self.assertEqual(beats.split.sizes()[0], before_sizes[0])
-            # 4. _refresh_beat_portraits does NOT fall back to $npc portrait for another villager.
-            npc_portrait = Image.new("RGBA", (128, 192), "#229955")
-            events._scene_assets = {"portraits": {"$npc": npc_portrait}}
-            beats.list.setCurrentRow(1)
-            beats.list.setCurrentRow(0)
-            self.assertFalse(beats.emotion_bar.buttons["neutral"].icon().isNull())
-            beats.list.setCurrentRow(4)  # Abigail has no portrait in _scene_assets
-            self.assertTrue(beats.emotion_bar.buttons["neutral"].icon().isNull())
-            # 5. focus_field("...beats.0.kind") focuses inspector type_button instead of hidden kind combo.
-            beats.list.setCurrentRow(0)
-            self.assertTrue(beats.fields["kind"].isHidden())
-            events.focus_field("events.0.story.beats.0.kind")
-            self.assertTrue(beats.type_button.hasFocus())
-            # 6. Switching kind to "move" initializes x=2, y=0, facing=1 and syncs direction/steps.
-            beats.fields["kind"].setCurrentIndex(beats.fields["kind"].findData("move"))
-            self.assertEqual((beats.records[0]["x"], beats.records[0]["y"], beats.records[0]["facing"]), (2, 0, 1))
-            self.assertEqual(beats.move_direction.currentData(), "right")
-            self.assertEqual(beats.move_steps.value(), 2)
-            # Restore beat 0 to dialogue for rehearsal assertions.
-            beats.fields["kind"].setCurrentIndex(beats.fields["kind"].findData("dialogue"))
-            # 7. update_preview defers update_playtest_status and rehearse while on Scene tab.
-            events.phases.setCurrentIndex(events.SCENE)
-            with patch.object(events, "update_playtest_status", wraps=events.update_playtest_status) as playtest, \
-                    patch.object(events, "rehearse", wraps=events.rehearse) as rehearse_fn:
-                events.update_preview(refresh_scene=False)
-                playtest.assert_not_called()
-                rehearse_fn.assert_not_called()
-                events.phases.setCurrentIndex(events.REHEARSE)
-                self.assertGreaterEqual(playtest.call_count, 1)
-                self.assertGreaterEqual(rehearse_fn.call_count, 1)
-            # 8. Rehearse layout: choice panel above rehearsal_box, page resets, farmer hides portrait bay,
-            #    no duplicate dialogue text below box, natural move phrasing.
-            rehearsal_layout = events.rehearsal_choice_panel.parentWidget().layout()
-            self.assertLess(rehearsal_layout.indexOf(events.rehearsal_choice_panel),
-                            rehearsal_layout.indexOf(events.rehearsal_box))
-            events.restart_rehearsal()
-            self.assertTrue(events.rehearsal_box.portrait_visible)
-            self.assertTrue(events.rehearsal_text.isHidden())
-            events.rehearsal_box.show_page(1)
-            self.assertEqual(events.rehearsal_box.page, 1)
-            events.restart_rehearsal()
-            self.assertEqual(events.rehearsal_box.page, 0)
-            events.rehearsal_box.show_page(1)
-            events.step_rehearsal(1)  # farmer narration
-            self.assertEqual(events.rehearsal_box.page, 0)
-            self.assertFalse(events.rehearsal_box.portrait_visible)
-            events.rehearsal_box.canvas.grab()
-            events.step_rehearsal(1)  # move beat
-            self.assertFalse(events.rehearsal_text.isHidden())
-            self.assertIn("moves 2 tiles right", events.rehearsal_text.text())
-            events.step_rehearsal(1)  # choice beat
-            self.assertFalse(events.rehearsal_choice_panel.isHidden())
-            self.assertTrue(events.rehearsal_text.isHidden())
-            self.assertNotIn("First box.", events.choice_result.text())
-            events.rehearsal_box.show_page(1)
-            self.assertEqual(events.rehearsal_box.page, 1)
-            events.rehearsal_choice_buttons[1].click()
-            self.assertEqual(events.rehearsal_box.page, 0)
-            window.dirty = False
-            window.close()
+            canvas.grab()
+
+            vp = canvas.scene_rect()
+            self.assertEqual(canvas.height(), target_h)
+            self.assertFalse(canvas._dialogue_outer_rect.isEmpty())
+            self.assertGreaterEqual(canvas._dialogue_outer_rect.top(), vp.top())
+            self.assertLessEqual(canvas._dialogue_outer_rect.bottom(), vp.bottom())
+            self.assertGreaterEqual(canvas._dialogue_text_rect.height(), 60.0)
+            self.assertLessEqual(canvas._dialogue_text_rect.bottom(), canvas._dialogue_outer_rect.bottom())
+            self.assertFalse(canvas._dialogue_name_rect.isEmpty())
+            self.assertGreaterEqual(canvas._dialogue_name_rect.height(), 14.0)
+            self.assertLessEqual(canvas._dialogue_name_rect.bottom(), canvas._dialogue_outer_rect.bottom())
+            self.assertLessEqual(canvas._dialogue_name_rect.bottom(), vp.bottom())
+
+
+

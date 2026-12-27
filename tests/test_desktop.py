@@ -139,18 +139,21 @@ class DesktopTests(QtTestCase):
         window.identity.fields["name"].setText("Ada")
         window.dialogue.fields["text"].setPlainText("A new beginning.$h")
         window.schedule.table.cellWidget(0, 5).setText("Read at home")
-        window.story.milestones.buttons[2].click()
-        window.events.fields["name"].setText("A walk at sunset")
+        window.story.select_heart(2)
+        window.story.top_bar.title_edit.setText("A walk at sunset")
+        window.story.top_bar.title_edit.editingFinished.emit()
         window.gifts.assign_items(["421", "66"], "love")
         self.valid_artwork()
         self.assertTrue(window.save())
         loaded = load_project(self.file)
         self.assertEqual(loaded["workspace"], {"custom": "retained"})
         self.assertEqual(loaded["character"]["gifts"]["extension"], gift_metadata)
-        for collection in ("dialogues", "schedule", "events", "relationships"):
+        for collection in ("dialogues", "schedule", "relationships"):
             self.assertEqual(loaded["character"][collection][0]["extension"], entry_metadata)
+        self.assertEqual(loaded["character"]["events"][0]["schema_version"], 2)
+        self.assertEqual(loaded["character"]["events"][0]["extra"]["top_extensions"]["extension"], entry_metadata)
         self.assertEqual(loaded["character"]["events"][0]["name"], "A walk at sunset")
-        self.assertEqual(loaded["character"]["events"][0]["description"], "At dusk")
+        self.assertEqual(loaded["character"]["events"][0]["notes"]["description"], "At dusk")
         self.assertEqual(loaded["character"]["relationships"][0]["relation"], "Friend")
         self.assertEqual(loaded["character"]["relationships"][0]["description"], "Artists")
         blockers = [issue for issue in window.export_page.refresh() if issue["level"] == "error"]
@@ -162,8 +165,9 @@ class DesktopTests(QtTestCase):
         with zipfile.ZipFile(destination) as archive:
             exported = json.loads(archive.read("[CP] NewCharacter/project.json"))["character"]
         self.assertEqual(exported["gifts"]["extension"], gift_metadata)
-        for collection in ("dialogues", "schedule", "events", "relationships"):
+        for collection in ("dialogues", "schedule", "relationships"):
             self.assertEqual(exported[collection][0]["extension"], entry_metadata)
+        self.assertEqual(exported["events"][0]["extra"]["top_extensions"]["extension"], entry_metadata)
         self.assertEqual(exported["events"], loaded["character"]["events"])
         self.assertEqual(exported["relationships"], character["relationships"])
         self.errors.assert_not_called()
@@ -176,17 +180,18 @@ class DesktopTests(QtTestCase):
         relationship["story"]["target"] = "Leah"
         document["character"]["relationships"] = [relationship]
         original_event = next(event for event in document["character"]["events"] if event["hearts"] == 4)
-        original_event["description"] = "A promise for another spring."
-        original_event["story"]["arc_ids"] = [relationship["id"]]
+        original_event["notes"]["description"] = "A promise for another spring."
+        original_event.setdefault("extra", {}).setdefault("story_extensions", {})["arc_ids"] = [relationship["id"]]
         window.load_document(document)
         window.dialogue.add()
         window.dialogue.fields["text"].setPlainText("Mondays smell like fresh bread.$h")
         dialogue = window.dialogue.dump()[-1]
         self.assertEqual(dialogue["trigger"], "Mon")
-        window.story.milestones.buttons[4].click()
-        window.events.fields["name"].setText("A letter by the river")
-        window.events.beats.fields["text"].setPlainText("Will you bring the sketchbook next spring?$h")
-        event = window.events.dump()[window.events.current]
+        window.story.select_heart(4)
+        window.story.top_bar.title_edit.setText("A letter by the river")
+        window.story.top_bar.title_edit.editingFinished.emit()
+        window.story.inspector.dlg_text_edit.setPlainText("Will you bring the sketchbook next spring?$h")
+        event = next(e for e in window.story.dump()["events"] if e["id"] == window.story.current_event().id)
 
         first_stop_id = window.schedule.dump()[0]["id"]
         window.schedule.add()
@@ -205,9 +210,9 @@ class DesktopTests(QtTestCase):
         self.assertEqual(character["dialogues"][-1], dialogue)
         self.assertEqual(next(saved for saved in character["events"] if saved["id"] == event["id"]), event)
         self.assertEqual(event["hearts"], 4)
-        self.assertEqual(event["description"], "A promise for another spring.")
-        self.assertEqual(event["story"]["arc_ids"], [relationship["id"]])
-        self.assertEqual(event["story"]["beats"][0]["text"], "Will you bring the sketchbook next spring?$h")
+        self.assertEqual(event["notes"]["description"], "A promise for another spring.")
+        self.assertEqual(event["extra"]["story_extensions"]["arc_ids"], [relationship["id"]])
+        self.assertEqual(event["scenes"][0]["beats"][0]["anchor"]["text"], "Will you bring the sketchbook next spring?$h")
         self.assertEqual(character["relationships"][0], relationship)
         self.assertEqual(character["schedule"][1]["location"], "Forest")
         self.assertEqual(character["schedule"][1]["x"], 21)
@@ -409,9 +414,14 @@ class DesktopTests(QtTestCase):
         self.assertEqual(inspect_artwork(prepared_path)["width"], 128)
         chooser = window.artwork.cards["portrait"]["select"]
         chooser.setCurrentIndex(chooser.findData("original"))
+        window.artwork.select_source("portrait")
         self.assertEqual(resolve_artwork(window.document, window.project_file, "portrait"), original_path)
-        self.assertTrue(any(issue["field"] == "portrait" and issue["level"] == "error" for issue in window.validate_project()))
+        hd_checks = [issue for issue in window.validate_project() if issue["field"] == "portrait"]
+        self.assertFalse(any(issue["level"] == "error" for issue in hd_checks))
+        self.assertTrue(any("Scale Up Unofficial" in issue["message"] for issue in hd_checks))
+        self.assertEqual(original_path.read_bytes(), source.read_bytes())
         chooser.setCurrentIndex(chooser.findData("prepared"))
+        window.artwork.select_source("portrait")
         self.assertFalse(any(issue["field"] == "portrait" and issue["level"] == "error" for issue in window.validate_project()))
         window.artwork.remove("portrait")
         self.assertIsNone(window.document["artwork"]["portrait"])

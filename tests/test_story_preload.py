@@ -1,25 +1,16 @@
 """Explicit new-project stories never leak into imports or erase authored work."""
-import os
-
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
 from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from PySide6.QtWidgets import QApplication
-
-from meetcute.storyline_page import StorylinePage
 from meetcute_core.life import new_life_record
 from meetcute_core.projects import (
     ProjectError, new_project, save_project, load_project,
     untouched_story_starter, clear_story_starter,
 )
 from meetcute_core.story import compile_story
-from tests.qt_support import QtTestCase
-from tests.test_storyline_desktop import WorkshopStub
 
 
 class StoryPreloadTests(unittest.TestCase):
@@ -100,59 +91,6 @@ class StoryPreloadTests(unittest.TestCase):
                 self.assertFalse(untouched_story_starter(character))
                 with self.assertRaises(ProjectError):
                     clear_story_starter(character)
-
-
-class StoryPreloadDesktopTests(QtTestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.application = QApplication.instance() or QApplication([])
-
-    def setUp(self):
-        self.character = new_project(story_starter="romance")["character"]
-        self.workshop = WorkshopStub(self.character)
-        self.page = StorylinePage(self.workshop)
-        self.workshop.page = self.page
-        self.page.load(self.character)
-        self.page.changed.connect(self.page.refresh_context)
-
-    def tearDown(self):
-        self.page.close()
-        self.page.deleteLater()
-        self.application.processEvents()
-
-    def test_start_blank_and_local_undo_restore_exact_starter_identities(self):
-        original = self.workshop.character()
-        self.assertTrue(self.page.start_blank_button.isEnabled())
-        self.assertTrue(self.page.start_blank())
-        self.assertEqual(self.page.records, [])
-        self.assertEqual(self.workshop.events.records, [])
-        self.assertTrue(self.page._can_restore_starter())
-        self.page.restore_removed()
-        self.assertEqual(self.workshop.character(), original)
-        self.assertTrue(self.page.start_blank_button.isEnabled())
-
-    def test_authored_changes_disable_bulk_clear_but_keep_normal_removal(self):
-        self.page.fields["purpose"].setPlainText("A purpose written by the author.")
-        self.assertFalse(self.page.start_blank_button.isEnabled())
-        before = self.workshop.character()
-        self.assertFalse(self.page.start_blank())
-        self.assertEqual(self.workshop.character(), before)
-        self.assertTrue(self.page.remove_button.isEnabled())
-
-    def test_local_restore_cannot_overwrite_work_written_after_start_blank(self):
-        self.page.start_blank()
-        self.page.add_chapter()
-        self.page.fields["name"].setText("My new beginning")
-        before = self.workshop.character()
-        self.assertFalse(self.page._can_restore_starter())
-        self.page.restore_removed()
-        self.assertEqual(self.workshop.character(), before)
-
-    def test_loading_an_empty_project_does_not_preload_or_offer_bulk_removal(self):
-        self.workshop.events.records = []
-        self.page.load(new_project()["character"])
-        self.assertEqual(self.page.records, [])
-        self.assertTrue(self.page.start_blank_button.isHidden())
 
 
 if __name__ == "__main__":

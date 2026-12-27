@@ -116,7 +116,8 @@ class FramePairs(QWidget):
             width, height = sheet.display_size
             target = QRect(0, 0, width * self.zoom * span, height * self.zoom)
             target.moveCenter(bounds.center())
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            smooth = sheet.kind == "portrait" and image.width() > max(64, target.width() * self.devicePixelRatioF())
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth)
             painter.drawPixmap(target, image)
             empty = all(n in sheet.blank_frames for n in range(index, index + span))
             message = "Transparent" if empty else ""
@@ -295,6 +296,10 @@ class ArtworkReviewDialog(QDialog):
         footer = QHBoxLayout()
         self.save_button = button("Save HTML review…", self.save_html, "primary")
         footer.addWidget(self.save_button)
+        self.include_references = QCheckBox("Embed reference artwork in HTML")
+        self.include_references.setToolTip("Includes all comparison sheets in this file. Check permission before sharing.")
+        self.include_references.toggled.connect(self._update_save_button)
+        footer.addWidget(self.include_references)
         footer.addStretch()
         footer.addWidget(button("Close", self.accept, "quiet"))
         root.addLayout(footer)
@@ -347,7 +352,8 @@ class ArtworkReviewDialog(QDialog):
             self.detail_info.setText("")
         self.original_action.setEnabled(self.kind in self.originals)
         self.clear_action.setEnabled(reference is not None)
-        self.save_button.setEnabled(bool(self.sheets or self.references))
+        self.include_references.setVisible(bool(self.references))
+        self._update_save_button()
         self.walk_controls.setEnabled(bool(sheet and sheet.frame_count >= 16))
         descriptions, warnings = [], list(self.notes)
         for item in (sheet, reference):
@@ -434,6 +440,7 @@ class ArtworkReviewDialog(QDialog):
             self._set_status(f"Could not load reference: {exc}" + (" Previous reference kept." if kind in self.references else ""), "error")
             return False
         self.references[kind] = sheet
+        self.include_references.setChecked(False)
         self.refresh_kind(preserve_zoom=True)
         return True
 
@@ -456,6 +463,7 @@ class ArtworkReviewDialog(QDialog):
                 references = {kind: load_review_sheet(loaded[kind], kind, loaded.get("name", "Game reference"))
                               for kind in ("portrait", "sprite")}
                 self.references = references
+                self.include_references.setChecked(False)
                 self.refresh_kind(preserve_zoom=True)
         except (ArtworkValidationError, OSError, ValueError) as exc:
             self._set_status(f"Could not use reference: {exc}", "error")
@@ -464,13 +472,18 @@ class ArtworkReviewDialog(QDialog):
 
     def clear_reference(self):
         self.references.pop(self.kind, None)
+        self.include_references.setChecked(False)
         self.refresh_kind(preserve_zoom=True)
 
-    def export_to(self, path):
+    def _update_save_button(self):
+        self.save_button.setEnabled(bool(self.sheets or (self.include_references.isChecked() and self.references)))
+
+    def export_to(self, path, *, include_references=True):
         path = Path(path)
         if path.suffix.lower() not in (".html", ".htm"):
             path = path.with_name(path.name + ".html")
-        payload = render_artwork_review_html(self.title, self.sheets, self.references, appearance=self.appearance).encode("utf-8")
+        references = self.references if include_references else {}
+        payload = render_artwork_review_html(self.title, self.sheets, references, appearance=self.appearance).encode("utf-8")
         output = QSaveFile(str(path))
         if not output.open(QIODevice.OpenModeFlag.WriteOnly):
             raise OSError(output.errorString())
@@ -492,7 +505,10 @@ class ArtworkReviewDialog(QDialog):
         if not path:
             return
         try:
-            self.export_to(path)
-            self._set_status("HTML review saved with embedded artwork. It opens offline in a browser.", "success")
+            included = self.include_references.isChecked()
+            self.export_to(path, include_references=included)
+            self.include_references.setChecked(False)
+            detail = " Includes reference artwork." if included else " Reference artwork excluded." if self.references else ""
+            self._set_status("HTML review saved for offline viewing." + detail, "success")
         except (OSError, ValueError) as exc:
             self._set_status(f"Could not save review: {exc}", "error")

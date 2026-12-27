@@ -1,21 +1,19 @@
-"""Workspace interactions stay usable without requiring local game assets."""
+"""Heart Events Studio workspace layout, Focus Stage, and life/designer wiring."""
 import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from copy import deepcopy
-from types import SimpleNamespace
-from unittest.mock import patch
+from pathlib import Path
 import tempfile
+from unittest.mock import patch
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
 
-from meetcute.app import MainWindow
+from meetcute.app import MainWindow, SECTION_INDEX
 from meetcute.theme import apply_theme
-from meetcute.schedule_time import EventTime
-from meetcute_core.story import new_relationship
 from meetcute_core.projects import new_project
-from meetcute_core.story_planning import new_chapter
+from meetcute_core.story import new_relationship
 from tests.qt_support import QtTestCase
 
 
@@ -26,19 +24,19 @@ class StoryWorkspaceTests(QtTestCase):
         apply_theme(cls.app)
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.settings = patch("meetcute.game_import.game_import_settings", return_value=SimpleNamespace(value=lambda *_: self.temporary.name))
-        self.settings.start()
-        self.window = MainWindow()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
+        self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=settings))
+        self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=settings))
+        self.window = MainWindow(auto_download_icons=False)
         self.window.resize(1440, 900)
         self.window.show()
         self.window.open_section("story")
-        self.page = self.window.events
-        self.page.phases.setCurrentIndex(self.page.SCENE)
+        self.story = self.window.story
         self.settle()
 
     def settle(self):
-        for _ in range(5):
+        for _ in range(4):
             self.app.processEvents()
 
     def tearDown(self):
@@ -46,105 +44,65 @@ class StoryWorkspaceTests(QtTestCase):
         self.window.close()
         self.window.deleteLater()
         self.app.processEvents()
-        self.settings.stop()
-        self.temporary.cleanup()
 
-    def test_scene_and_sequence_share_the_workspace_without_page_scrolling(self):
-        for size, orientation in [((1440, 900), Qt.Orientation.Horizontal), ((1020, 700), Qt.Orientation.Horizontal)]:
-            with self.subTest(size=size):
-                self.window.resize(*size)
-                self.settle()
-                scroll = self.page.phases.currentWidget()
-                self.assertEqual(self.page.scene_split.orientation(), orientation)
-                self.assertEqual(scroll.horizontalScrollBar().maximum(), 0)
-                self.assertEqual(scroll.verticalScrollBar().maximum(), 0)
-                for widget in (self.page.actors.canvas, self.page.beats.list):
-                    self.assertTrue(widget.isVisible())
-                    center = widget.mapTo(scroll.viewport(), widget.rect().center())
-                    self.assertTrue(scroll.viewport().rect().contains(center))
-        self.assertFalse(hasattr(self.page, "template"))
-        self.assertTrue(self.page.next_button.isHidden())
-        self.assertFalse(hasattr(self.page, "rail"))
-        self.assertTrue(self.page.compact_browser.isHidden())
-        self.window.story.milestones.buttons[6].click()
-        self.assertEqual(self.page.current, 2)
+    def test_responsive_modes_and_focus_stage_toggle_sidebar_cleanly(self):
+        self.assertEqual(self.story.layout_mode, "wide")
+        self.assertTrue(self.window.sidebar_visible())
+        self.story.toggle_focus_stage()
+        self.settle()
+        self.assertFalse(self.window.sidebar_visible())
+        self.assertTrue(self.story.focus_stage_btn.isChecked())
+        self.window._toggle_focus_stage_shortcut()
+        self.settle()
+        self.assertTrue(self.window.sidebar_visible())
+        self.assertFalse(self.story.focus_stage_btn.isChecked())
 
-    def test_event_removal_unlinks_saved_chapter_and_global_undo_restores_everything(self):
-        document = self.window.project_snapshot()
-        chapter = new_chapter('A saved chapter')
-        removed_id = document['character']['events'][0]['id']
-        chapter['event_ids'] = [removed_id]
-        document['character']['storyline']['chapters'] = [chapter]
-        self.window.load_document(document)
+        self.window.resize(1020, 700)
+        self.story.set_current_step(3)
+        self.settle()
+        self.assertIn(self.story.layout_mode, ("medium", "compact", "wide"))
+        self.assertTrue(self.story.canvas.isVisible())
+        self.assertTrue(self.window.page_header.isHidden())
+
+    def test_open_designer_and_life_signals_wire_cleanly_in_main_window(self):
+        self.story.openDesignerRequested.emit("Draft a cozy 4-heart event.")
+        self.assertFalse(self.window.designer.isHidden())
+        self.assertEqual(self.window.designer.input.toPlainText(), "Draft a cozy 4-heart event.")
+
+        ev_id = self.story.current_event().id
+        self.story.addLifeRuleRequested.emit("dialogues", ev_id)
+        self.assertEqual(self.window.stack.currentIndex(), SECTION_INDEX["dialogue"])
+        self.assertEqual(self.window.dialogue_tabs.currentIndex(), 1)
+        rule = self.window.life.editors["dialogues"].records[-1]
+        self.assertEqual(rule["conditions"]["after_event_id"], ev_id)
+
         self.window.open_section("story")
-        before = self.window.project_snapshot()
-        self.page.remove()
-        self.assertEqual(len(self.page.records), 5)
-        self.assertTrue(all(removed_id not in chapter['event_ids'] for chapter in self.window.story.legacy_storyline['chapters']))
-        self.assertTrue(self.page.reference_issues.isHidden())
-        self.window.project_history.undo()
-        self.assertEqual(self.window.project_snapshot(), before)
+        self.story.openLifeRuleRequested.emit("dialogues", rule["id"])
+        self.assertEqual(self.window.stack.currentIndex(), SECTION_INDEX["dialogue"])
+        self.assertEqual(self.window.life.editors["dialogues"].records[self.window.life.editors["dialogues"].current]["id"], rule["id"])
 
-    def test_hiding_scene_gives_the_sequence_the_available_width_and_reopens(self):
-        before = self.window.project_snapshot()
-        self.page.actors.toggle_preview()
-        self.settle()
-        self.assertGreater(self.page.scene_inspector.width(), self.page.scene_workspace.width() - 30)
-        self.assertLessEqual(self.page.actors.height(), 44)
-        self.page.actors.toggle_preview()
-        self.settle()
-        self.assertEqual(self.page.scene_split.orientation(), Qt.Orientation.Horizontal)
-        self.assertGreater(self.page.actors.canvas.height(), 200)
-        self.assertEqual(self.window.project_snapshot(), before)
-
-    def test_a_real_prerequisite_blocks_removal_with_a_working_editor_link(self):
-        self.page.records[1]["story"]["previous_event_id"] = self.page.records[0]["id"]
-        self.window.story.on_change()
-        before = self.window.project_snapshot()
-        self.page.remove()
-        self.assertEqual(self.window.project_snapshot(), before)
-        self.assertEqual(self.page.reference_issues.count(), 1)
-        item = self.page.reference_issues.item(0)
-        self.page.open_reference_issue(item)
-        self.settle()
-        self.assertEqual(self.page.current, 1)
-        self.assertEqual(self.page.phases.currentIndex(), self.page.TRIGGER)
-        self.assertTrue(self.page.reference_issues.isHidden())
-
-    def test_saved_relationship_issue_explains_preservation_without_mutating_data(self):
+    def test_saved_relationship_issue_preserves_data_and_shows_status_message(self):
         document = self.window.project_snapshot()
         relationship = new_relationship()
-        relationship['story']['boundaries'] = 'An authored boundary.'
-        document['character']['relationships'] = [relationship]
+        relationship["story"]["boundaries"] = "An authored boundary."
+        document["character"]["relationships"] = [relationship]
         self.window.load_document(document)
         self.window.open_section("story")
         before = deepcopy(self.window.project_snapshot())
-        self.window.resize(1020, 700)
-        self.window.story.open_issue('relationships.0.story.boundaries')
+        self.window.story.open_issue("relationships.0.story.boundaries")
         self.settle()
-        self.assertTrue(self.page.notice.isVisible())
-        self.assertIn('remain in your project', self.page.notice.text())
+        self.assertIn("preserved", self.window.statusBar().currentMessage())
         self.assertEqual(self.window.project_snapshot(), before)
 
-    def test_empty_milestone_creates_a_scene_only_after_explicit_request(self):
+    def test_empty_milestone_gallery_creates_scene_only_on_explicit_action(self):
         self.window.load_document(new_project())
         self.window.open_section("story")
-        self.window.story.milestones.buttons[8].click()
+        self.story.ribbon.milestone_buttons[8].click()
         self.settle()
-        self.assertEqual(self.page.records, [])
-        self.assertTrue(self.window.story.empty.isVisible())
-        self.window.story.create_scene_button.click()
-        self.assertEqual(len(self.page.records), 1)
-        self.assertEqual(self.page.records[0]['hearts'], 8)
-        self.assertEqual(self.page.phases.currentIndex(), self.page.SCENE)
-        self.assertTrue(self.page.editor.isVisible())
-        self.assertTrue(self.window.story.empty.isHidden())
-
-    def test_event_clock_steps_across_hours_and_midnight_without_invalid_minutes(self):
-        clock = self.page.story_fields["time_start"]
-        self.assertIsInstance(clock, EventTime)
-        for initial, steps, expected in [(650, 1, 700), (700, -1, 650), (2350, 1, 2400), (2600, 1, 2600), (600, -1, 600)]:
-            clock.setValue(initial)
-            clock.stepBy(steps)
-            self.assertEqual(clock.value(), expected)
-            self.assertEqual(clock.text(), f"{expected // 100:02d}:{expected % 100:02d}")
+        self.assertEqual(self.story.events(), [])
+        self.assertIs(self.story.main_stack.currentWidget(), self.story.empty_gallery)
+        created = self.story.create_blank_event(8)
+        self.assertIsNotNone(created)
+        self.assertEqual(len(self.story.events()), 1)
+        self.assertEqual(self.story.events()[0].hearts, 8)
+        self.assertIs(self.story.main_stack.currentWidget(), self.story.workspace_stack)

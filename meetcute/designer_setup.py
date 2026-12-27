@@ -1,54 +1,44 @@
-"""Choose where the AI designer's words come from: Google Gemini, Anthropic, local server, or off."""
+"""Configure the AI designer and browse provider models without blocking the editor."""
 from __future__ import annotations
 
 import os
 import time
 
 import shiboken6
-from PySide6.QtCore import QSignalBlocker, QThread, Signal, Slot
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
-    QButtonGroup, QComboBox, QDialog, QFormLayout, QGridLayout, QHBoxLayout, QLineEdit,
+    QButtonGroup, QComboBox, QCompleter, QDialog, QFormLayout, QGridLayout, QHBoxLayout, QLineEdit,
     QRadioButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from meetcute_designer.config import (
-    DEFAULTS, DesignerConfig, PROVIDERS, make_provider, url_is_loopback, validate_base_url,
+    MISSING_KEYS, PROVIDERS, DesignerConfig, url_is_loopback, validate_base_url,
 )
-from meetcute_designer.google_provider import (
-    DEFAULT_MODEL as GOOGLE_DEFAULT_MODEL,
-    DEFAULT_THINKING_LEVEL as GOOGLE_DEFAULT_THINKING_LEVEL,
-    MISSING_KEY_MESSAGE as MISSING_GOOGLE_KEY,
-    THINKING_LEVELS,
-    GoogleProvider,
-    detected_google_env_var,
-)
-from meetcute_designer.providers import LocalServerProvider, ProviderError
+from meetcute_designer.google_provider import detected_google_env_var
+from meetcute_designer.image_models import image_choices, image_efforts, image_models, listed_images
+from meetcute_designer.model_discovery import Catalog, discover_models
+from meetcute_designer.providers import ProviderError
+from meetcute_designer.thinking import AUTO, fallback_options, level_label, options
 
 from .widgets import button, label
 
 
-NOTICE = ("Your character's text is sent to this provider while you chat. "
-          "Keys are stored in MEETC#TE's settings as plain text.")
-GOOGLE_KEY_HINT = "Leave blank to use GEMINI_API_KEY or GOOGLE_API_KEY from your environment."
-GOOGLE_MODELS = ("gemini-4-neon", "gemini-4-hydrogen", "gemini-2.5-pro", "gemini-2.5-flash")
-THINKING_CHOICES = (
-    ("XHIGH", "Highest (XHigh) — deepest reasoning"),
-    ("HIGH", "High — balanced reasoning"),
-    ("MEDIUM", "Medium — faster replies"),
-    ("LOW", "Low — quick & light"),
-)
-ANTHROPIC_KEY_HINT = "Leave blank to use the ANTHROPIC_API_KEY environment variable."
-ANTHROPIC_ENV_DETECTED = "ANTHROPIC_API_KEY is detected in your environment — you can leave API key blank."
-LOCAL_MODEL_HINT = ("Run llama.cpp's llama-server with --jinja, or MLX's mlx_lm.server; both listen at port 8080. "
-                    "Click Test connection to discover loaded models (even while Model is blank): llama-server "
-                    "accepts any name, mlx_lm.server needs the model path. Pick a model that can call tools.")
+KEY_NOTICE = "Keys entered here are saved in plain text on this computer."
+NOTICE = f"Model lists refresh without sending character text. {KEY_NOTICE}"
+LOCAL_MODEL_HINT = ("Use an OpenAI-compatible server with tool calling, such as llama.cpp’s llama-server "
+                    "with --jinja or MLX’s mlx_lm.server.")
 UNENCRYPTED = "This address isn't on this computer, so the connection isn't encrypted."
-MISSING_LOCAL_MODEL = "Enter a model name, or click Test connection to discover models from your server."
 PROVIDER_TITLES = {
     "google": "Google (Gemini)",
     "anthropic": "Anthropic (Claude)",
+    "openai": "OpenAI",
+    "openrouter": "OpenRouter",
     "local": "Local model server",
     "off": "Off",
+}
+KEY_PLACEHOLDERS = {
+    "google": "AIza…", "anthropic": "sk-ant-…", "openai": "sk-…",
+    "openrouter": "sk-or-…", "local": "Optional server key",
 }
 CHECK_WAIT_MS = 12000
 
@@ -87,20 +77,15 @@ def _set_tone(widget, tone: str | None) -> None:
         widget.update()
 
 
-def _run_provider_check(config: DesignerConfig) -> tuple[str, list[str]]:
-    if config.provider == "local" and not config.local_model:
-        try:
-            base_url = validate_base_url(config.local_base_url)
-        except ValueError as exc:
-            raise ProviderError("not_running", str(exc)) from None
-        provider = LocalServerProvider(base_url=base_url, model="", api_key=config.local_api_key)
-    elif config.provider == "google" and not config.has_google_key:
-        raise ProviderError("auth", MISSING_GOOGLE_KEY)
-    else:
-        provider = make_provider(config)
-    if hasattr(provider, "check_details"):
-        return provider.check_details()
-    return provider.check(), []
+def _run_provider_check(config: DesignerConfig) -> tuple[str, Catalog]:
+    models = discover_models(config)
+    images = getattr(models, "image_models", ())
+    if images:
+        return f"{len(models)} chat · {len(images)} image models", models
+    if not models:
+        return "No suitable models listed. You can enter a model ID.", models
+    noun = "model" if len(models) == 1 else "models"
+    return f"{len(models)} {noun} available", models
 
 
 class _AdaptiveStack(QStackedWidget):
@@ -131,9 +116,9 @@ class ConnectionCheck(QThread):
             message, models = _run_provider_check(self.config)
             self.result.emit(self.generation, message, True, models)
         except ProviderError as exc:
-            self.result.emit(self.generation, exc.message, False, [])
-        except Exception as exc:
-            self.result.emit(self.generation, f"The provider returned an error: {exc}", False, [])
+            self.result.emit(self.generation, exc.message, False, {})
+        except Exception:
+            self.result.emit(self.generation, "Couldn’t load models. Try refreshing.", False, {})
         finally:
             self.done_generation.emit(self.generation)
 
@@ -161,6 +146,173 @@ def _secret_row(text: str, placeholder: str, accessible_name: str):
     return row, field, toggle
 
 
+def _model_picker(name: str) -> QComboBox:
+    picker = QComboBox()
+    picker.setEditable(True)
+    picker.setAccessibleName(name)
+    picker.lineEdit().setPlaceholderText("Choose a model or enter an ID")
+    picker.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    picker.setMinimumContentsLength(14)
+    picker.setMaxVisibleItems(12)
+    picker.completer().setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+    picker.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+    picker.completer().setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+    return picker
+
+
+def _set_models(picker, models, selected):
+    with QSignalBlocker(picker):
+        picker.clear()
+        picker.addItems(list(models))
+        picker.setCurrentIndex(picker.findText(selected))
+        if picker.currentIndex() == -1:
+            picker.setEditText(selected)
+
+
+def _set_levels(picker, levels, selected):
+    with QSignalBlocker(picker):
+        picker.clear()
+        for level in levels:
+            picker.addItem(level_label(level), level)
+        picker.setCurrentIndex(max(0, picker.findData(selected)))
+
+
+class _ProviderForm(QWidget):
+    """Keep each provider's key, model and effort independent while switching pages."""
+
+    def __init__(self, provider: str, config: DesignerConfig):
+        super().__init__()
+        self.provider = provider
+        self.catalog = Catalog()
+        self.levels_by_model = {}
+        title = PROVIDER_TITLES[provider]
+        self.form = QFormLayout(self)
+        self.form.setContentsMargins(0, 4, 0, 4)
+        self.form.setHorizontalSpacing(14)
+        self.form.setVerticalSpacing(8)
+        self.form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        if provider == "local":
+            self.url = QLineEdit(config.local_base_url)
+            self.url.setAccessibleName("Local server address")
+            self.form.addRow("Address", self.url)
+
+        row, self.key, self.toggle = _secret_row(
+            getattr(config, f"{provider}_api_key"), KEY_PLACEHOLDERS[provider], f"{title} API key"
+        )
+        self.form.addRow("API key", row)
+        if provider != "local":
+            env = f"{provider.upper()}_API_KEY"
+            detected = detected_google_env_var() if provider == "google" else (
+                env if os.environ.get(env, "").strip() else ""
+            )
+            if detected:
+                self.env_hint = label(f"{detected} detected. Leave the key blank to use it.", "hint", True)
+                _set_tone(self.env_hint, "success")
+            else:
+                names = "GEMINI_API_KEY or GOOGLE_API_KEY" if provider == "google" else env
+                self.env_hint = label(f"Or set {names} in your environment.", "hint", True)
+            self.form.addRow("", self.env_hint)
+
+        self.model = _model_picker(f"{title} model")
+        model = getattr(config, f"{provider}_model")
+        if model:
+            self.model.addItem(model)
+        cached = getattr(config, f"{provider}_thinking_options")
+        if cached:
+            self.catalog[model] = options(cached.split(","))
+        self.form.addRow("Chat model" if image_models(provider) else "Model", self.model)
+        self.thinking = QComboBox()
+        caption = "Thinking" if provider == "google" else "Reasoning"
+        self.thinking.setAccessibleName(f"{title} {caption.lower()} level")
+        self.form.addRow(caption, self.thinking)
+        if provider == "local":
+            self.form.addRow("", label(LOCAL_MODEL_HINT, "hint", True))
+
+        self.levels_by_model[model] = getattr(config, f"{provider}_thinking_level")
+        self.sync_thinking()
+        self.model.currentTextChanged.connect(self.sync_thinking)
+        self.thinking.currentIndexChanged.connect(self._remember_level)
+
+        self.image_model = None
+        if image_models(provider):
+            self.image_model = _model_picker(f"{title} image model")
+            self.image_model.setToolTip("Choose Off to disable image generation in chat.")
+            self.form.addRow("Image model", self.image_model)
+            caption = "Image thinking" if provider == "google" else "Image quality"
+            self.image_effort = QComboBox()
+            self.image_effort.setAccessibleName(f"{title} {caption.lower()}")
+            self.image_effort.setToolTip("Auto uses the image model’s default. Higher levels may cost more.")
+            self.form.addRow(caption, self.image_effort)
+            selected = getattr(config, f"{provider}_image_model")
+            cached = getattr(config, f"{provider}_image_options")
+            self.catalog.image_models.extend(listed_images(provider, cached.split(",")))
+            self.image_levels = {selected: getattr(config, f"{provider}_image_effort")}
+            self._set_image_models(selected)
+            self.image_model.currentTextChanged.connect(self.sync_image_effort)
+            self.image_effort.currentIndexChanged.connect(self._remember_image_effort)
+
+    def _set_image_models(self, selected):
+        choices = image_choices(self.provider, selected, getattr(self.catalog, "image_models", ()))
+        if selected.lower() == "off":
+            selected = "Off"
+        _set_models(self.image_model, (*choices, "Off"), selected)
+        self.sync_image_effort()
+
+    def _remember_image_effort(self):
+        self.image_levels[self.image_model.currentText().strip()] = self.image_effort.currentData()
+
+    def sync_image_effort(self):
+        model = self.image_model.currentText().strip()
+        levels = image_efforts(self.provider, model)
+        _set_levels(self.image_effort, levels, self.image_levels.get(model, AUTO))
+        self.form.setRowVisible(self.image_effort, len(levels) > 1)
+
+    def _remember_level(self):
+        self.levels_by_model[self.model.currentText().strip()] = self.thinking.currentData()
+
+    def sync_thinking(self):
+        model = self.model.currentText().strip()
+        advertised = self.catalog.get(model)
+        levels = advertised or fallback_options(self.provider, model)
+        current = self.levels_by_model.get(model, AUTO)
+        _set_levels(self.thinking, levels, current)
+        self.form.setRowVisible(self.thinking, len(levels) > 1)
+        if advertised and self.provider in ("google", "openai"):
+            source = "Levels come from the provider’s model list or OpenRouter’s public catalog."
+        elif advertised:
+            source = "Levels reported by the provider."
+        else:
+            source = "Suggested levels based on this model’s API."
+        self.thinking.setToolTip(f"{source} Auto uses the model’s default.")
+
+    def set_catalog(self, catalog: Catalog):
+        self.catalog = catalog
+        model = self.model.currentText()
+        if not model and self.provider == "local" and catalog:
+            model = next(iter(catalog))
+        _set_models(self.model, catalog, model)
+        self.sync_thinking()
+        if self.image_model is not None:
+            self._set_image_models(self.image_model.currentText())
+
+    def values(self) -> dict:
+        prefix = f"designer/{self.provider}_"
+        model = self.model.currentText().strip()
+        values = {
+            prefix + "model": model,
+            prefix + "api_key": self.key.text().strip(),
+            prefix + "thinking_level": self.thinking.currentData() or AUTO,
+            prefix + "thinking_options": ",".join(self.catalog.get(model) or ()),
+        }
+        if self.image_model is not None:
+            image = self.image_model.currentText().strip()
+            values[prefix + "image_model"] = "off" if not image or image.lower() == "off" else image
+            values[prefix + "image_effort"] = self.image_effort.currentData() or AUTO
+            values[prefix + "image_options"] = ",".join(getattr(self.catalog, "image_models", ()))
+        return values
+
+
 class DesignerSetupDialog(QDialog):
     def __init__(self, parent, config: DesignerConfig, *, inline: bool = False):
         super().__init__(parent)
@@ -168,18 +320,23 @@ class DesignerSetupDialog(QDialog):
         self.check_thread = None
         self._connected_checks: list[ConnectionCheck] = []
         self._check_generation = 0
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self.run_check)
+        self._saved_local_url = config.local_base_url.rstrip("/")
+        self._model_count_message = ""
         self._url_error = None
         self.setWindowTitle("Set up AI designer")
         self.setMinimumWidth(600)
         root = QVBoxLayout(self)
         root.setContentsMargins(26, 24, 26, 22)
-        root.setSpacing(14)
+        root.setSpacing(10)
 
         header = QVBoxLayout()
         header.setSpacing(4)
         header.addWidget(label("Set up AI designer", "title", True))
         header.addWidget(label(
-            "Defaults to Google Gemini 4 Neon with highest thinking (XHigh). Nothing is sent until you add a key or pick a server.",
+            "Choose a provider to see its models. You can also type a model ID.",
             "muted", True,
         ))
         root.addLayout(header)
@@ -190,13 +347,8 @@ class DesignerSetupDialog(QDialog):
         choices.setVerticalSpacing(8)
         group = QButtonGroup(self)
         self.provider_buttons = {}
-        provider_grid = (
-            ("google", 0, 0),
-            ("anthropic", 0, 1),
-            ("local", 1, 0),
-            ("off", 1, 1),
-        )
-        for key, row, col in provider_grid:
+        for index, key in enumerate(PROVIDERS):
+            row, col = divmod(index, 2)
             radio = QRadioButton(PROVIDER_TITLES[key])
             radio.setAccessibleName(f"Provider {PROVIDER_TITLES[key]}")
             group.addButton(radio)
@@ -208,128 +360,32 @@ class DesignerSetupDialog(QDialog):
 
         self.pages = _AdaptiveStack()
 
-        google_page = QWidget()
-        google_form = QFormLayout(google_page)
-        google_form.setContentsMargins(0, 4, 0, 4)
-        google_form.setHorizontalSpacing(14)
-        google_form.setVerticalSpacing(10)
-        self.google_model = QComboBox()
-        self.google_model.setEditable(True)
-        self.google_model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.google_model.setAccessibleName("Google Gemini model")
-        for model_id in GOOGLE_MODELS:
-            self.google_model.addItem(model_id)
-        current_google_model = config.google_model or GOOGLE_DEFAULT_MODEL
-        if self.google_model.findText(current_google_model) < 0:
-            self.google_model.insertItem(0, current_google_model)
-        self.google_model.setCurrentText(current_google_model)
-
-        self.google_thinking = QComboBox()
-        self.google_thinking.setAccessibleName("Google Gemini thinking level")
-        for level, caption in THINKING_CHOICES:
-            self.google_thinking.addItem(caption, level)
-        thinking_idx = self.google_thinking.findData(config.google_thinking_level or GOOGLE_DEFAULT_THINKING_LEVEL)
-        self.google_thinking.setCurrentIndex(thinking_idx if thinking_idx >= 0 else 0)
-
-        google_key_row, self.google_key, self.google_key_toggle = _secret_row(
-            config.google_api_key, "AIza…", "Google Gemini API key"
-        )
-        google_form.addRow("Model", self.google_model)
-        google_form.addRow("Thinking", self.google_thinking)
-        google_form.addRow("API key", google_key_row)
-        google_env = detected_google_env_var()
-        if google_env:
-            self.google_env_hint = label(
-                f"{google_env} is detected in your environment — you can leave API key blank.",
-                "notice", True,
-            )
-            _set_tone(self.google_env_hint, "success")
-        else:
-            self.google_env_hint = label(GOOGLE_KEY_HINT, "hint", True)
-        google_form.addRow("", self.google_env_hint)
-        self.pages.addWidget(google_page)
-
-        anthropic_page = QWidget()
-        anthropic_form = QFormLayout(anthropic_page)
-        anthropic_form.setContentsMargins(0, 4, 0, 4)
-        anthropic_form.setHorizontalSpacing(14)
-        anthropic_form.setVerticalSpacing(10)
-        self.anthropic_model = QLineEdit(config.anthropic_model)
-        self.anthropic_model.setAccessibleName("Anthropic model")
-        key_row, self.anthropic_key, self.anthropic_key_toggle = _secret_row(
-            config.anthropic_api_key, "sk-ant-…", "Anthropic API key"
-        )
-        anthropic_form.addRow("Model", self.anthropic_model)
-        anthropic_form.addRow("API key", key_row)
-        env_present = bool(os.environ.get("ANTHROPIC_API_KEY", "").strip())
-        if env_present:
-            self.anthropic_env_hint = label(ANTHROPIC_ENV_DETECTED, "notice", True)
-            _set_tone(self.anthropic_env_hint, "success")
-        else:
-            self.anthropic_env_hint = label(ANTHROPIC_KEY_HINT, "hint", True)
-        anthropic_form.addRow("", self.anthropic_env_hint)
-        self.pages.addWidget(anthropic_page)
-
-        local_page = QWidget()
-        local_form = QFormLayout(local_page)
-        local_form.setContentsMargins(0, 4, 0, 4)
-        local_form.setHorizontalSpacing(14)
-        local_form.setVerticalSpacing(10)
-        self.local_url = QLineEdit(config.local_base_url)
-        self.local_url.setAccessibleName("Local server address")
-        self.local_model = QLineEdit(config.local_model)
-        self.local_model.setAccessibleName("Local model")
-        self.local_model.setPlaceholderText("mlx-community/Qwen2.5-7B-Instruct-4bit")
-        self.discovered_models = QComboBox()
-        self.discovered_models.setAccessibleName("Discovered local models")
-        self.discovered_models.currentTextChanged.connect(self._picked_discovered_model)
-        self._discovered_label = label("Detected", "muted")
-        self._discovered_label.hide()
-        self.discovered_models.hide()
-        local_key_row, self.local_key, self.local_key_toggle = _secret_row(
-            config.local_api_key, "Only if your server asks for one", "Local server key"
-        )
-        local_form.addRow("Address", self.local_url)
-        local_form.addRow("Model", self.local_model)
-        local_form.addRow(self._discovered_label, self.discovered_models)
-        local_form.addRow("", label(LOCAL_MODEL_HINT, "hint", True))
-        local_form.addRow("Key", local_key_row)
-        self.pages.addWidget(local_page)
-
+        self.forms = {name: _ProviderForm(name, config) for name in PROVIDERS if name != "off"}
+        for page in self.forms.values():
+            self.pages.addWidget(page)
+        self.local_url = self.forms["local"].url
         off_page = QWidget()
         off_layout = QVBoxLayout(off_page)
         off_layout.setContentsMargins(0, 6, 0, 6)
         off_layout.addWidget(label("The AI designer stays out of the way. You can turn it back on anytime from View → Set up AI designer.", "hint", True))
         self.pages.addWidget(off_page)
-        self._provider_pages = {
-            "google": google_page,
-            "anthropic": anthropic_page,
-            "local": local_page,
-            "off": off_page,
-        }
-
+        self._provider_pages = {**self.forms, "off": off_page}
         root.addWidget(self.pages)
-
+        self.check_row = QWidget()
+        check_bar = QHBoxLayout(self.check_row)
+        check_bar.setContentsMargins(0, 0, 0, 0)
+        check_bar.setSpacing(12)
+        self.check_button = button("Refresh models", self.run_check)
+        self.check_button.setToolTip("Check the connection and load the latest model list")
+        check_bar.addWidget(self.check_button)
+        self.check_result = label("", "muted", True)
+        check_bar.addWidget(self.check_result, 1)
+        root.addWidget(self.check_row)
         self.url_notice = label("", "notice", True)
         self.url_notice.hide()
         root.addWidget(self.url_notice)
         self.notice = label(NOTICE, "notice", True)
         root.addWidget(self.notice)
-
-        self.check_row = QWidget()
-        check_layout = QVBoxLayout(self.check_row)
-        check_layout.setContentsMargins(0, 0, 0, 0)
-        check_layout.setSpacing(6)
-        check_bar = QHBoxLayout()
-        check_bar.setContentsMargins(0, 0, 0, 0)
-        self.check_button = button("Test connection", self.run_check)
-        check_bar.addWidget(self.check_button)
-        check_bar.addStretch()
-        check_layout.addLayout(check_bar)
-        self.check_result = label("", "notice", True)
-        self.check_result.hide()
-        check_layout.addWidget(self.check_result)
-        root.addWidget(self.check_row)
 
         actions = QHBoxLayout()
         actions.setSpacing(10)
@@ -340,13 +396,19 @@ class DesignerSetupDialog(QDialog):
         actions.addWidget(self.save_button)
         root.addLayout(actions)
 
-        for key, radio in self.provider_buttons.items():
-            radio.toggled.connect(self._provider_changed)
-        self.google_key.textChanged.connect(self._google_key_changed)
-        self.local_url.textChanged.connect(self._validate_url)
-        self.local_model.textChanged.connect(self._local_model_changed)
-        self.provider_buttons[config.provider if config.provider in PROVIDERS else "google"].setChecked(True)
-        self._provider_changed()
+        group.buttonToggled.connect(self._provider_changed)
+        for page in self.forms.values():
+            page.key.textChanged.connect(self._credentials_changed)
+            page.model.currentTextChanged.connect(self._model_changed)
+            if page.image_model is not None:
+                page.image_model.currentTextChanged.connect(self._model_changed)
+        self.local_url.textChanged.connect(self._credentials_changed)
+        self.provider_buttons[config.provider if config.provider in PROVIDERS else "off"].setChecked(True)
+        group.checkedButton().setFocus()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_refresh()
 
     def selected_provider(self) -> str:
         return next((key for key, radio in self.provider_buttons.items() if radio.isChecked()), "off")
@@ -357,42 +419,82 @@ class DesignerSetupDialog(QDialog):
             page = self.pages.widget(index)
             policy = QSizePolicy.Policy.Preferred if page is current else QSizePolicy.Policy.Ignored
             page.setSizePolicy(QSizePolicy.Policy.Expanding, policy)
-            page.adjustSize()
-        self.pages.updateGeometry()
-        if self.layout() is not None:
-            self.layout().activate()
+        # The stack otherwise reserves space for hidden providers' image controls.
+        layout = self.layout()
+        width = max(self.minimumWidth(), layout.sizeHint().width())
+        margins = layout.contentsMargins()
+        page_width = width - margins.left() - margins.right()
+        page_height = current.heightForWidth(page_width) if current.hasHeightForWidth() else current.sizeHint().height()
+        self.pages.setFixedHeight(max(current.minimumSizeHint().height(), page_height))
+        layout.activate()
         self.setMinimumHeight(0)
-        hint = self.layout().sizeHint() if self.layout() is not None else self.sizeHint()
-        self.resize(max(self.minimumWidth(), hint.width()), hint.height())
+        height = layout.totalHeightForWidth(width)
+        self.resize(width, height if height > 0 else layout.sizeHint().height())
 
-    def _provider_changed(self, *_):
-        self._check_generation += 1
+    def _provider_changed(self, _button, checked):
+        if not checked:
+            return
         provider = self.selected_provider()
-        page = self._provider_pages.get(provider)
+        self.pages.setCurrentWidget(self._provider_pages[provider])
+        if provider in ("google", "openai"):
+            self.notice.setText(
+                f"Your key and chats go directly to {'Google' if provider == 'google' else 'OpenAI'}. "
+                "Image requests use this key and may cost extra. "
+                f"OpenRouter’s public catalog suggests missing effort levels. {KEY_NOTICE}"
+            )
+        else:
+            self.notice.setText(NOTICE)
+        self.notice.setVisible(provider != "off")
+        self.check_row.setVisible(provider != "off")
+        self._schedule_refresh()
+
+    def _credentials_changed(self):
+        page = self.forms.get(self.selected_provider())
         if page is not None:
-            self.pages.setCurrentWidget(page)
-        active = provider != "off"
-        self.notice.setVisible(active)
-        self.check_row.setVisible(active)
-        self.check_button.setEnabled(active)
-        self.check_result.setText("")
-        self.check_result.hide()
+            page.set_catalog(Catalog())
+        self._schedule_refresh(650)
+
+    def _schedule_refresh(self, delay=150):
+        self._refresh_timer.stop()
+        self._check_generation += 1
+        self._model_count_message = ""
+        self.check_result.clear()
+        self.check_button.setEnabled(True)
+        self._validate_url()
+        self._fit_height()
+        if not self.isVisible() or self._url_error or self.selected_provider() == "off":
+            return
+        config = DesignerConfig.from_mapping(self.values())
+        if config.provider == "local":
+            # Never forward an existing credential automatically to a newly typed host.
+            if (config.local_base_url != self._saved_local_url
+                    and (config.api_key or not url_is_loopback(config.local_base_url))):
+                return
+        elif not config.api_key:
+            return
+        self._refresh_timer.start(delay)
+
+    def _model_changed(self):
+        if self._model_count_message:
+            self._show_model_count()
         self._validate_url()
         self._fit_height()
 
-    def _google_key_changed(self, *_):
-        if self.url_notice.isVisible() and self.url_notice.text() == MISSING_GOOGLE_KEY and self.google_key.text().strip():
-            self.url_notice.hide()
-            self._fit_height()
-
-    def _local_model_changed(self, *_):
-        if self.url_notice.isVisible() and self.url_notice.text() == MISSING_LOCAL_MODEL and self.local_model.text().strip():
-            self._validate_url()
-            self._fit_height()
-
-    def _picked_discovered_model(self, model_id: str):
-        if model_id.strip():
-            self.local_model.setText(model_id.strip())
+    def _show_model_count(self):
+        page = self.forms[self.selected_provider()]
+        model = page.model.currentText().strip()
+        image = page.image_model.currentText().strip() if page.image_model is not None else ""
+        images = getattr(page.catalog, "image_models", ())
+        if model and model not in page.catalog:
+            self.check_result.setText(f"{self._model_count_message}. The current ID isn’t listed.")
+            _set_tone(self.check_result, "warning")
+        elif (hasattr(page.catalog, "image_models") and image and image.lower() != "off"
+              and image.removeprefix("models/") not in images):
+            self.check_result.setText(f"{self._model_count_message}. The image ID isn’t listed.")
+            _set_tone(self.check_result, "warning")
+        else:
+            self.check_result.setText(self._model_count_message)
+            _set_tone(self.check_result, "success")
 
     def _validate_url(self, *_):
         self._url_error = None
@@ -420,50 +522,35 @@ class DesignerSetupDialog(QDialog):
             url = validate_base_url(url)
         except ValueError:
             pass
-        thinking = self.google_thinking.currentData()
-        if thinking not in THINKING_LEVELS:
-            thinking = GOOGLE_DEFAULT_THINKING_LEVEL
-        values = dict(DEFAULTS)
-        values.update({
-            "designer/provider": self.selected_provider(),
-            "designer/google_model": self.google_model.currentText().strip() or DEFAULTS["designer/google_model"],
-            "designer/google_thinking_level": thinking,
-            "designer/google_api_key": self.google_key.text().strip(),
-            "designer/anthropic_model": self.anthropic_model.text().strip() or DEFAULTS["designer/anthropic_model"],
-            "designer/anthropic_api_key": self.anthropic_key.text().strip(),
-            "designer/local_base_url": url,
-            "designer/local_model": self.local_model.text().strip(),
-            "designer/local_api_key": self.local_key.text().strip(),
-        })
+        values = {"designer/provider": self.selected_provider(), "designer/local_base_url": url}
+        for form in self.forms.values():
+            values.update(form.values())
         return values
 
     def accept(self):
-        provider = self.selected_provider()
-        if provider == "google":
-            if not self.google_key.text().strip() and not detected_google_env_var():
-                self.url_notice.setText(MISSING_GOOGLE_KEY)
-                _set_tone(self.url_notice, "error")
-                self.url_notice.show()
-                self.google_key.setFocus()
-                self._fit_height()
-                return
-        elif provider == "local":
-            if self._url_error:
-                self.url_notice.setText(self._url_error)
-                _set_tone(self.url_notice, "error")
-                self.url_notice.show()
-                self._fit_height()
-                return
-            if not self.local_model.text().strip():
-                self.url_notice.setText(MISSING_LOCAL_MODEL)
-                _set_tone(self.url_notice, "error")
-                self.url_notice.show()
-                self.local_model.setFocus()
-                self._fit_height()
-                return
-        super().accept()
+        config = DesignerConfig.from_mapping(self.values())
+        name = config.provider
+        if name == "off":
+            super().accept()
+            return
+        page = self.forms[name]
+        if self._url_error:
+            error, field = self._url_error, self.local_url
+        elif name in ("google", "openai", "openrouter") and not config.api_key:
+            error, field = MISSING_KEYS[name], page.key
+        elif not page.model.currentText().strip():
+            error, field = "Choose a model or enter its ID.", page.model
+        else:
+            super().accept()
+            return
+        self.url_notice.setText(error)
+        _set_tone(self.url_notice, "error")
+        self.url_notice.show()
+        field.setFocus()
+        self._fit_height()
 
     def _disconnect_checks(self):
+        self._refresh_timer.stop()
         self._check_generation += 1
         for thread in list(self._connected_checks):
             if shiboken6.isValid(thread):
@@ -483,10 +570,12 @@ class DesignerSetupDialog(QDialog):
         super().closeEvent(event)
 
     def run_check(self):
+        self._refresh_timer.stop()
         self._check_generation += 1
         generation = self._check_generation
         config = DesignerConfig.from_mapping(self.values())
-        self.check_result.setText("Checking…")
+        self._model_count_message = ""
+        self.check_result.setText("Loading models…")
         _set_tone(self.check_result, "info")
         self.check_result.show()
         self._fit_height()
@@ -495,9 +584,9 @@ class DesignerSetupDialog(QDialog):
                 message, models = _run_provider_check(config)
                 self._on_check_result(generation, message, True, models)
             except ProviderError as exc:
-                self._on_check_result(generation, exc.message, False, [])
-            except Exception as exc:
-                self._on_check_result(generation, f"The provider returned an error: {exc}", False, [])
+                self._on_check_result(generation, exc.message, False, {})
+            except Exception:
+                self._on_check_result(generation, "Couldn’t load models. Try refreshing.", False, {})
             return
         self.check_button.setEnabled(False)
         thread = ConnectionCheck(config, generation)
@@ -521,19 +610,12 @@ class DesignerSetupDialog(QDialog):
         self.check_result.setText(message)
         _set_tone(self.check_result, "success" if ok else "error")
         self.check_result.show()
-        if ok and models and self.selected_provider() == "local":
-            current_model = self.local_model.text().strip()
-            with QSignalBlocker(self.discovered_models):
-                self.discovered_models.clear()
-                self.discovered_models.addItems(list(models))
-                if current_model and current_model in models:
-                    self.discovered_models.setCurrentText(current_model)
-                else:
-                    self.discovered_models.setCurrentIndex(0)
-            self._discovered_label.show()
-            self.discovered_models.show()
-            if not current_model:
-                self.local_model.setText(models[0])
+        if ok and self.selected_provider() in self.forms:
+            page = self.forms[self.selected_provider()]
+            page.set_catalog(models)
+            if models or getattr(models, "image_models", ()):
+                self._model_count_message = message
+                self._show_model_count()
         self._fit_height()
 
     @Slot(int)

@@ -343,7 +343,7 @@ def _semantic_rules(c, pieces=None):
     """Shared semantic tone and state styling for banners, cards, badges, and status labels."""
     if pieces is not None:
         interactive_surfaces = f"""QFrame#card[dropTarget="true"] {{ {_border(pieces, 'panel_drop', 'panel')} background: {c['gold_soft']}; }}
-QFrame#card[taste="love"][dropTarget="true"], QFrame#card[taste="like"][dropTarget="true"], QFrame#card[taste="dislike"][dropTarget="true"], QFrame#card[taste="hate"][dropTarget="true"] {{ border-image: none; background: {c['gold_soft']}; border: 1.5px solid {c['gold']}; border-top: 3px solid {c['gold']}; border-radius: 4px; }}
+QFrame#card[taste="neutral"][dropTarget="true"], QFrame#card[taste="love"][dropTarget="true"], QFrame#card[taste="like"][dropTarget="true"], QFrame#card[taste="dislike"][dropTarget="true"], QFrame#card[taste="hate"][dropTarget="true"] {{ border-image: none; background: {c['gold_soft']}; border: 1.5px solid {c['gold']}; border-top: 3px solid {c['gold']}; border-radius: 4px; }}
 QFrame#panel[clickable="true"]:hover {{ {_border(pieces, 'panel_hover', 'panel')} background: {c['hover']}; }}
 QWidget#sidebar > QFrame#panel[clickable="true"]:hover {{ {_border(pieces, 'panel_hover', 'panel')} background: {c['hover']}; }}
 QFrame#panel[clickable="true"]:focus, QWidget#sidebar > QFrame#panel[clickable="true"]:focus {{ {_border(pieces, 'panel_hover', 'panel')} background: {c['hover']}; outline: 1px dotted {c['cedar_dark']}; }}
@@ -352,7 +352,7 @@ QFrame#panel[hovered="true"], QFrame#panel[clickable="true"][hovered="true"]:hov
 QWidget#sidebar > QFrame#panel[hovered="true"], QWidget#sidebar > QFrame#panel[clickable="true"][hovered="true"]:hover, QWidget#sidebar > QFrame#panel[clickable="true"][hovered="true"]:focus {{ {_border(pieces, 'panel_drop', 'panel')} background: {c['gold_soft']}; }}"""
     else:
         interactive_surfaces = f"""QFrame#card[dropTarget="true"] {{ background: {c['gold_soft']}; border: 1.5px solid {c['gold']}; }}
-QFrame#card[taste="love"][dropTarget="true"], QFrame#card[taste="like"][dropTarget="true"], QFrame#card[taste="dislike"][dropTarget="true"], QFrame#card[taste="hate"][dropTarget="true"] {{ background: {c['gold_soft']}; border: 1.5px solid {c['gold']}; border-top: 3px solid {c['gold']}; border-radius: 4px; }}
+QFrame#card[taste="neutral"][dropTarget="true"], QFrame#card[taste="love"][dropTarget="true"], QFrame#card[taste="like"][dropTarget="true"], QFrame#card[taste="dislike"][dropTarget="true"], QFrame#card[taste="hate"][dropTarget="true"] {{ background: {c['gold_soft']}; border: 1.5px solid {c['gold']}; border-top: 3px solid {c['gold']}; border-radius: 4px; }}
 QFrame#panel[clickable="true"]:hover, QWidget#sidebar > QFrame#panel[clickable="true"]:hover {{ background: {c['hover']}; border-color: {c['cedar_dark']}; }}
 QFrame#panel[clickable="true"]:focus, QWidget#sidebar > QFrame#panel[clickable="true"]:focus {{ background: {c['hover']}; border: 1.5px solid {c['cedar_dark']}; }}
 QFrame#panel[clickable="true"][pressed="true"], QWidget#sidebar > QFrame#panel[clickable="true"][pressed="true"] {{ background: {c['pressed']}; border-color: {c['wood_outer']}; }}
@@ -367,6 +367,7 @@ QFrame#panel[tone="error"], QFrame#card[tone="error"] {{ border-image: none; bac
 QFrame#panel[tone="warning"], QFrame#card[tone="warning"] {{ border-image: none; background: {c['warning_soft']}; border: 1px solid {c['warning_rule']}; border-radius: 4px; }}
 QFrame#panel[tone="success"], QFrame#card[tone="success"] {{ border-image: none; background: {c['success_soft']}; border: 1px solid {c['success_rule']}; border-radius: 4px; }}
 QFrame#panel[tone="info"], QFrame#card[tone="info"] {{ border-image: none; background: {c['gold_soft']}; border: 1px solid {c['gold_rule']}; border-left: 3px solid {c['gold']}; border-radius: 4px; }}
+QFrame#card[taste="neutral"] {{ border-image: none; background: {c['paper']}; border: 1px solid {c['rule']}; border-top: 3px solid {c['rule_strong']}; border-radius: 4px; }}
 QFrame#card[taste="love"] {{ border-image: none; background: {c['paper']}; border: 1px solid {c['rule']}; border-top: 3px solid {c['accent']}; border-radius: 4px; }}
 QFrame#card[taste="like"] {{ border-image: none; background: {c['paper']}; border: 1px solid {c['rule']}; border-top: 3px solid {c['success']}; border-radius: 4px; }}
 QFrame#card[taste="dislike"] {{ border-image: none; background: {c['paper']}; border: 1px solid {c['rule']}; border-top: 3px solid {c['warning']}; border-radius: 4px; }}

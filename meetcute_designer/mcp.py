@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timezone
+from functools import lru_cache
 import sys
 from pathlib import Path
 
@@ -18,6 +19,7 @@ import mcp_types as types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 
+from meetcute_core.game_scene_assets import discover_game_root
 from meetcute_core.projects import ProjectError, load_project, project_path, save_project
 
 from .tools import ToolContext, ToolError, run_tool, tool_specs
@@ -28,11 +30,11 @@ SERVER_VERSION = "0.1.0"
 CLOSE_WARNING = ("Close this character in MEETC#TE while another agent edits it: the app saves automatically "
                  "a moment after each edit and would overwrite the changes made here.")
 UNEXPECTED = "The tool failed unexpectedly ({kind}). Nothing was changed."
-INSTRUCTIONS = """These tools design the text side of one Stardew Valley villager in a MEETC#TE project: reading and checking progress (read_character, check_character), who they are (set_identity, set_storyline_brief), what they say (write_dialogue), their gifts and custom reactions (search_items, set_gifts), their daily routine (list_places, plan_routine), their heart events with rich scene beats (write_heart_event), and their daily life beyond the first meeting (write_married_life, write_conditional_lines, plan_conditional_routine). Every mutating call edits that character's file directly and is saved at once. There is no undo here, so read first and write deliberately.
+INSTRUCTIONS = """These tools design the text side of one Stardew Valley villager in a MEETC#TE project: reading and checking progress (read_character, check_character), who they are (set_identity, set_storyline_brief), what they say (write_dialogue), their gifts and custom reactions (search_items, set_gifts), their daily routine (list_places, plan_routine), their Heart Events Studio scenes, walkability checks, choreography and custom event assets (inspect_heart_event, inspect_scene_map, manage_heart_event, edit_event_stage, edit_event_script, direct_event_beat, manage_event_asset), and their daily life beyond the first meeting (write_married_life, write_conditional_lines, plan_conditional_routine). Every mutating call edits that character's file directly and is saved at once. There is no undo here, so read first and write deliberately.
 
-Start with read_character (or read_character with section='full' to inspect full lines and event scripts) and check_character to see progress, open birthdays and export blockers. Confirm item ids with search_items and place ids with list_places before using them. Write like a villager, not a form: short, specific lines with a distinct voice. Dialogue syntax: end a sentence with $h (happy), $s (sad), $l (love), $a (angry) or $u (unique) to change their portrait, or nothing for neutral; #$b# starts a new box; @ is the farmer's name. Use nothing else.
+Start with read_character (or read_character with section='full', and inspect_heart_event for lossless detail on one event) and check_character to see progress, open birthdays and export blockers. Confirm item ids with search_items, place ids with list_places, and walkable tiles/paths with inspect_scene_map before using them. Write like a villager, not a form: short, specific lines with a distinct voice. Standard dialogue syntax (write_dialogue, write_married_life, write_conditional_lines): end a sentence with $h (happy), $s (sad), $l (love), $a (angry) or $u (unique) to change their portrait, or nothing for neutral; #$b# starts a new box; @ is the farmer's name. Heart Events dialogue (edit_event_script) also supports $0-$15 custom portraits, ${male^female}$ gender switches, and %farm/%pet/%spouse tokens.
 
-A character needs an Introduction line and one line per weekday to have a voice, gifts need at least one loved item (unlisted items inherit Stardew's universal tastes unless listed in neutral), and heart events sit at 2, 4, 6, 8, 10 and 14 hearts, 14 only when they can be romanced. Heart events support rich beat kinds (dialogue, emote, pause, friendship, and a closing 2-option choice) plus optional relationship, music, season, weather and time prerequisites; the creator stages positions and marks events ready in the app. Entries can also be deleted via remove mode (mode='remove' on write_dialogue, or remove=true on write_heart_event, write_married_life, write_conditional_lines and plan_conditional_routine).
+A character needs an Introduction line and one line per weekday to have a voice, gifts need at least one loved item (unlisted items inherit Stardew's universal tastes unless listed in neutral), and Heart Events support 0-14 hearts (>10 requires romance open) with multiple events per heart count, multi-scene cuts, rich choreography (emote, pause, walks, outfits, props, camera pans, animations, friendship effects), quick-reply and branching choices, and reusable event assets (manage_event_asset). Entries can also be deleted via remove mode (mode='remove' on write_dialogue, action='remove' on manage_heart_event, action='delete' on manage_event_asset, or remove=true on write_married_life, write_conditional_lines and plan_conditional_routine).
 
 Conditional lines get a short name for Conversations → Story reactions (later rules win); married-life lines need romance open and cover morning, rainy morning, evening and rainy evening. A conditional routine replaces the whole day while its conditions hold, so give it a full day of stops with the same times and place ids as plan_routine; a married routine ends with the game's return to the farmhouse automatically, and the creator places every stop on the map afterwards. Any conditional line, married-life line or conditional routine that waits on an unfinished heart event stays a draft until the creator marks that event ready in the app. These tools are the whole set: anything without one here, such as portraits, sprites, homes and exports, is made by the creator in the app."""
 
@@ -55,11 +57,20 @@ def text_result(text: str, *, is_error: bool = False) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=is_error)
 
 
+@lru_cache(maxsize=1)
+def _discovered_game_root() -> Path | None:
+    try:
+        return discover_game_root()
+    except Exception:
+        return None
+
+
 def call_tool(file, name: str, arguments: dict | None, client_label: str) -> types.CallToolResult:
     """One call over the file: load, run the tool, save when it changed something, answer with its message."""
     try:
         document = load_project(file)
-        outcome = run_tool(name, document, {} if arguments is None else arguments, ToolContext(client_label))
+        ctx = ToolContext(client_label, project_file=Path(file), game_root=_discovered_game_root())
+        outcome = run_tool(name, document, {} if arguments is None else arguments, ctx)
         if outcome.receipt is not None:
             if isinstance(outcome.document.get("character"), dict):
                 outcome.document["character"]["updated_at"] = datetime.now(timezone.utc).isoformat()

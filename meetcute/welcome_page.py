@@ -16,7 +16,7 @@ from meetcute_core.library import (
 from meetcute_core.projects import ProjectError, copy_project, load_project
 from .craft_icons import completion_seal_pixmap
 from .game_connection import content_patcher_status, game_connection, open_find_game
-from .pixel_widgets import HeartMeter, PixelTitle, PortraitFrame
+from .pixel_widgets import PixelTitle, PortraitFrame
 from .theme import heart_icon
 from .widgets import button, card, label
 
@@ -41,7 +41,7 @@ def _truncate_tagline(text, limit=96):
 
 
 class CharacterCard(QFrame):
-    """One character: portrait, name, hearts earned, tagline, and when they were last edited."""
+    """Show a character's portrait, name, project progress, tagline and last edit."""
 
     def __init__(self, summary, window, place=""):
         super().__init__()
@@ -115,15 +115,9 @@ class CharacterCard(QFrame):
         header.addLayout(controls, 0)
         text.addLayout(header)
 
-        hearts_row = QHBoxLayout()
-        hearts_row.setContentsMargins(0, 0, 0, 0)
-        hearts_row.setSpacing(6)
-        self.meter = HeartMeter(summary["total"], summary["hearts"])
-        hearts_row.addWidget(self.meter, 0, Qt.AlignmentFlag.AlignVCenter)
         if not self.error:
-            hearts_row.addWidget(label(f"{summary['hearts']}/{summary['total']}", "hint"), 0, Qt.AlignmentFlag.AlignVCenter)
-        hearts_row.addStretch()
-        text.addLayout(hearts_row)
+            self.progress = label(f"{summary['completed_steps']} of {summary['total']} steps complete", "hint", True)
+            text.addWidget(self.progress)
 
         raw_tagline = "" if self.error else str(summary.get("tagline") or "").strip()
         short_tagline, truncated = _truncate_tagline(raw_tagline)

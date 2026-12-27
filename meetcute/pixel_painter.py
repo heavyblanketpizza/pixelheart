@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PIL import Image
 from PySide6.QtCore import QEvent, QPointF, QTimer, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLineEdit, QMenuBar, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QTextEdit,
-    QToolButton, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLineEdit, QMenuBar, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSpinBox,
+    QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
 from meetcute_core.pixel_document import PixelError
@@ -21,18 +22,75 @@ from meetcute_core.pixel_sheets import MAX_TILESHEET_SIDE, SheetError, encode_pn
 from meetcute_core.pixel_tools import LABELS, PixelTools
 from .pixel_canvas import ZOOM_LEVELS, PixelCanvas, image_from_qimage, qimage_from_image
 from .pixel_panels import TOOL_NAMES, ColorPanel, LayerPanel, PreviewPanel, SwatchButton, ToolStrip, format_hex
+from .skin import COLORS
 from .widgets import button, label
 
 __all__ = ["PixelPainterDialog", "choose_tilesheet_size", "image_from_qimage", "qimage_from_image"]
 
 TIP = ("Left button paints, right button paints the second color. Alt-click picks a color, "
        "Shift-click draws a straight line, and Space-drag moves around.")
-ROW_NAMES = {"portrait": "expression row", "sprite": "frame row", "tilesheet": "tile row", "furniture": "tile row"}
+ROW_NAMES = {
+    "portrait": "expression row",
+    "sprite": "frame row",
+    "tilesheet": "tile row",
+    "furniture": "tile row",
+    "prop": "frame row",
+    "temp_actor": "frame row",
+}
+_CUSTOM_SHEET_KINDS = {"prop", "temp_actor"}
+
+
+class _CustomSheetPreviewPanel(PreviewPanel):
+    """Animated row preview for custom-sized prop and temp_actor sheets."""
+
+    def __init__(self, document, kind, parent=None):
+        super().__init__(document, kind, parent)
+        animated = document.frame_count > 1
+        self.play.setVisible(animated)
+        self.speed.setVisible(animated)
+        self.refresh()
+
+    def _frames(self):
+        document = self.document
+        if document.frame_count <= 1:
+            return [None]
+        columns = document.frame_columns
+        if columns > 1:
+            start = min(self.frame, document.frame_count - 1) // columns * columns
+            return list(range(start, start + columns))
+        return list(range(document.frame_count))
+
+    def _caption(self):
+        document = self.document
+        fw, fh = document.frame_size
+        if not self.framed:
+            return f"Whole sheet · {document.width} × {document.height}"
+        index = min(self.frame, document.frame_count - 1)
+        columns = document.frame_columns
+        row = index // columns
+        start = row * columns
+        end = start + columns - 1
+        noun = "Prop" if self.kind == "prop" else "Actor"
+        return f"{noun} row {row} · frames {start}–{end} ({fw} × {fh})"
+
+    def update_timer(self, *_):
+        animated = self.document.frame_count > 1
+        self.play.setVisible(animated)
+        self.speed.setVisible(animated)
+        playing = animated and self.play.isChecked() and len(self.images) > 1
+        if playing:
+            self.timer.start(round(1000 / self.speed.value()))
+        else:
+            self.timer.stop()
+            self.step = 0
+            self.view.update()
 
 
 class PixelPainterDialog(QDialog):
     def __init__(self, document, *, kind, title, context="", save_text="Save to project",
-                 max_bytes=None, validate=None, references=(), parent=None):
+                 max_bytes=None, validate=None, references=(),
+                 focus_row=None, focus_frame=None, reference_frame=None,
+                 art_brief="", parent=None):
         super().__init__(parent)
         self.document, self.kind = document, kind
         self.tools = PixelTools(document)
@@ -43,6 +101,18 @@ class PixelPainterDialog(QDialog):
         self._frame_clip = None
         self._clipboard = None
         self._fitted = False
+        self._art_brief = (art_brief or "").strip()
+        total_rows = max(1, document.height // document.frame_size[1])
+        self._focus_row = focus_row if (type(focus_row) is int and 0 <= focus_row < total_rows) else None
+        self._focus_frame = (focus_frame if type(focus_frame) is int
+                             and 0 <= focus_frame < document.frame_count else None)
+        if self._focus_frame is not None:
+            self._focus_row = self._focus_frame // document.frame_columns
+        self._reference_frame = (
+            reference_frame
+            if (type(reference_frame) is int and 0 <= reference_frame < document.frame_count)
+            else None
+        )
         self.setWindowTitle(f"{title} — MEETC#TE")
         self.setMinimumSize(1000, 700)
         self.resize(1280, 860)
@@ -58,6 +128,24 @@ class PixelPainterDialog(QDialog):
         if context:
             header.addWidget(label(context, "muted"))
         root.addLayout(header)
+
+        self.art_brief_banner = QFrame()
+        self.art_brief_banner.setObjectName("artBriefBanner")
+        self.art_brief_banner.setStyleSheet(
+            f"QFrame#artBriefBanner {{ background: {COLORS['gold_soft']}; "
+            f"border: 1px solid {COLORS['gold']}; border-radius: 6px; }}"
+            "QFrame#artBriefBanner QLabel { background: transparent; }"
+        )
+        brief_lay = QHBoxLayout(self.art_brief_banner)
+        brief_lay.setContentsMargins(10, 6, 10, 6)
+        brief_lay.setSpacing(6)
+        self.art_brief_label = label("", "fieldLabel", True)
+        self.art_brief_label.setStyleSheet(f"color: {COLORS['text']}; font-size: 12px;")
+        self.art_brief_label.setAccessibleName("AI Art Brief")
+        brief_lay.addWidget(self.art_brief_label, 1)
+        root.addWidget(self.art_brief_banner)
+        self.set_art_brief(self._art_brief)
+
         self.notice = label(TIP, "hint", True)
         self.notice.setAccessibleName("Painter status")
         root.addWidget(self.notice)
@@ -66,7 +154,11 @@ class PixelPainterDialog(QDialog):
         self.tool_strip = ToolStrip()
         self.color_panel = ColorPanel(document, self.tools)
         self.layer_panel = LayerPanel(document)
-        self.preview = PreviewPanel(document, kind)
+        self.preview = (
+            _CustomSheetPreviewPanel(document, kind)
+            if kind in _CUSTOM_SHEET_KINDS
+            else PreviewPanel(document, kind)
+        )
 
         body = QHBoxLayout()
         body.setSpacing(14)
@@ -139,7 +231,68 @@ class PixelPainterDialog(QDialog):
             app.installEventFilter(self)
         self.set_tool("pencil")
         self.show_message(TIP)
+        if self._focus_row is not None:
+            focus_frame = self._focus_row * self.document.frame_columns
+            self.canvas.set_active_frame(self._focus_frame if self._focus_frame is not None else focus_frame)
+        if self._reference_frame is not None:
+            self._preload_reference_frame(self._reference_frame, target_row=self._focus_row)
         self.frame_changed(self.canvas.active_frame)
+        self.sync()
+
+    def set_art_brief(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        self._art_brief = cleaned
+        self.art_brief_label.setText(f"AI Art Brief: {cleaned}" if cleaned else "")
+        self.art_brief_banner.setVisible(bool(cleaned))
+
+    def art_brief(self) -> str:
+        return self._art_brief
+
+    def _preload_reference_frame(self, frame_index, *, target_row=None):
+        """Tile a reference frame across ``target_row`` as a locked, onion-skinned guide."""
+        document = self.document
+        if not 0 <= frame_index < document.frame_count:
+            return
+        was_modified = document.modified
+        crop = document.composite(document.frame_box(frame_index), include_reference=False)
+        guide = Image.new("RGBA", (document.width, document.height), (0, 0, 0, 0))
+        fw, fh = document.frame_size
+        columns = document.frame_columns
+        row = target_row if target_row is not None else self.canvas.active_frame // max(1, columns)
+        top = row * fh
+        for col in range(columns):
+            guide.paste(crop, (col * fw, top))
+        try:
+            document.add_reference(guide, f"Pose guide (frame {frame_index})")
+        except PixelError:
+            return
+        if not was_modified:
+            document.mark_saved()
+        if document.frame_count > 1 and "onion" in self.actions:
+            self.actions["onion"].setChecked(True)
+
+    def focus_on_row(self, row):
+        """Zoom and scroll the canvas so ``row`` is centered and comfortable to paint."""
+        document = self.document
+        total_rows = max(1, document.height // document.frame_size[1])
+        if type(row) is not int or not 0 <= row < total_rows:
+            return
+        fw, fh = document.frame_size
+        self.canvas.set_active_frame(row * document.frame_columns)
+        viewport = self.scroll.viewport().size()
+        avail_w = max(240, viewport.width() - 16)
+        avail_h = max(180, viewport.height() - 16)
+        fitting = [
+            level for level in ZOOM_LEVELS
+            if document.width * level <= avail_w and fh * level <= avail_h
+        ]
+        target_zoom = fitting[-1] if fitting else ZOOM_LEVELS[0]
+        self.set_zoom(target_zoom)
+        row_top = row * fh * self.canvas.zoom
+        row_height = fh * self.canvas.zoom
+        vertical = self.scroll.verticalScrollBar()
+        target_y = max(0, row_top - max(0, (viewport.height() - row_height) // 2))
+        vertical.setValue(min(vertical.maximum(), target_y))
 
 
 
@@ -317,7 +470,7 @@ class PixelPainterDialog(QDialog):
         redo.setText(redo_text)
         redo.setToolTip(redo_text)
         redo.setIconText("Redo")
-        spec = sheet_spec(self.kind, document.width, document.height)
+        spec = sheet_spec(self.kind, document.width, document.height, frame_size=document.frame_size)
         self.actions["add_row"].setEnabled(spec.can_add_row(document.height))
         self.actions["remove_row"].setEnabled(spec.can_remove_row(document.height))
         framed = document.frame_count > 1
@@ -575,7 +728,17 @@ class PixelPainterDialog(QDialog):
         super().showEvent(event)
         if not self._fitted:
             self._fitted = True
-            self.fit()
+            if self._focus_row is not None:
+                self.focus_on_row(self._focus_row)
+                if self._focus_frame is not None:
+                    self.canvas.set_active_frame(self._focus_frame)
+                    left, top, right, bottom = self.active_frame_box()
+                    z = self.canvas.zoom
+                    self.scroll.ensureVisible((left + right) * z // 2, (top + bottom) * z // 2,
+                                              self.scroll.viewport().width() // 2,
+                                              self.scroll.viewport().height() // 2)
+            else:
+                self.fit()
             self.canvas.setFocus()
 
 

@@ -48,9 +48,10 @@ def _object(properties, description=None):
 _SEASON = _nullable_enum(SEASONS, "Only in this season.")
 _WEEKDAY = _nullable_enum(WEEKDAYS, "Only on this weekday.")
 _HEARTS = _nullable_int("Only at this many hearts or more, 0 to 14.")
-_AFTER = _nullable_int("Only after the farmer has seen the heart event at this level (see Heart events).")
+_AFTER = _nullable_int("Only after the farmer has seen the heart event at this level (legacy fallback; prefer after_event_id when multiple events share a heart level).")
+_AFTER_ID = {"type": ["string", "null"], "description": "Only after the farmer has seen the heart event with this exact event_id (see read_character(section='events'))."}
 _HOUSE = _nullable_int("Only once the farmhouse has this upgrade or more: 1 kitchen, 2 family home, 3 cellar.")
-HOME_WHEN = _object({"season": _SEASON, "weekday": _WEEKDAY, "min_hearts": _HEARTS, "after_event_hearts": _AFTER, "min_house_upgrade": _HOUSE},
+HOME_WHEN = _object({"season": _SEASON, "weekday": _WEEKDAY, "min_hearts": _HEARTS, "after_event_id": _AFTER_ID, "after_event_hearts": _AFTER, "min_house_upgrade": _HOUSE},
                     "Narrow the line to a season, weekday, friendship level, finished heart event or farmhouse size; null for any.")
 
 
@@ -61,6 +62,7 @@ def _when(relationship):
         "weekday": _WEEKDAY,
         "min_hearts": _HEARTS,
         "relationship": _nullable_enum(RELATIONSHIPS, "Only while not married to, dating, or married to the farmer. " + relationship),
+        "after_event_id": _AFTER_ID,
         "after_event_hearts": _AFTER,
         "min_house_upgrade": _HOUSE,
     }, "At least one condition; null means any.")
@@ -148,14 +150,35 @@ def _conditions(when, events, *, home):
         if type(value) is not int or not 0 <= value <= limit:
             raise ToolError(f"Give {key} as a whole number from 0 to {limit}.")
         result[key] = value
+    after_event_id = when.get("after_event_id")
     hearts = when.get("after_event_hearts")
-    if hearts is not None:
+    if after_event_id is not None:
+        if not isinstance(after_event_id, str) or not after_event_id.strip():
+            raise ToolError("Give after_event_id as a nonempty event ID string.")
+        target_id = after_event_id.strip()
+        event = next((row for row in events if row.get("id") == target_id), None)
+        if event is None:
+            raise ToolError(f"There is no heart event with id '{target_id}'. Create it first with manage_heart_event.")
+        if hearts is not None:
+            if type(hearts) is not int:
+                raise ToolError("Give after_event_hearts as a whole number.")
+            if event.get("hearts") != hearts:
+                raise ToolError(
+                    f"after_event_id '{target_id}' is at {event.get('hearts')} hearts, which conflicts with after_event_hearts={hearts}."
+                )
+        result["after_event_id"] = event["id"]
+    elif hearts is not None:
         if type(hearts) is not int:
             raise ToolError("Give after_event_hearts as a whole number.")
-        event = next((row for row in events if row.get("hearts") == hearts and isinstance(row.get("id"), str)), None)
-        if event is None:
-            raise ToolError(f"There is no heart event at {hearts} hearts. Write it first with write_heart_event.")
-        result["after_event_id"] = event["id"]
+        matches = [row for row in events if row.get("hearts") == hearts and isinstance(row.get("id"), str)]
+        if not matches:
+            raise ToolError(f"There is no heart event at {hearts} hearts. Create it first with manage_heart_event.")
+        if len(matches) > 1:
+            listing = ", ".join(f"{row['id']} ({row.get('name') or 'Untitled'})" for row in matches)
+            raise ToolError(
+                f"Multiple {hearts}-heart events exist ({listing}). Pass after_event_id instead of after_event_hearts."
+            )
+        result["after_event_id"] = matches[0]["id"]
     return result
 
 
@@ -195,11 +218,32 @@ def _write(character, life, kind, planned, keyer):
     return rewritten, pending
 
 
+def _character_for_life_issues(character):
+    """Project v2 event status/repeat into the shadow shape life_issues reads without mutating character."""
+    events = character.get("events")
+    if not isinstance(events, list) or not any(isinstance(row, dict) and row.get("schema_version") == 2 for row in events):
+        return character
+    projected = []
+    for row in events:
+        if isinstance(row, dict) and row.get("schema_version") == 2:
+            tr = row.get("trigger") if isinstance(row.get("trigger"), dict) else {}
+            projected.append({
+                **row,
+                "story": {
+                    "stage": "ready" if row.get("status") == "ready" else "draft",
+                    "repeat": tr.get("repeat", "once"),
+                },
+            })
+        else:
+            projected.append(row)
+    return {**character, "events": projected}
+
+
 def _settle(character, kind, pending):
     """Validate the written rules through the core; a rule only waiting on its event becomes a draft."""
     records = character["life"][kind]
     by_index = {}
-    for issue in life_issues(character):
+    for issue in life_issues(_character_for_life_issues(character)):
         if issue["level"] != "error" or not issue["field"].startswith(f"life.{kind}."):
             continue
         index = issue["field"].split(".")[2]
@@ -224,9 +268,19 @@ def _draft_notes(character, kind, drafts, *, subject=None):
         return "", ""
     count = len(drafts)
     events = {row["id"]: row for row in _events(character) if isinstance(row.get("id"), str)}
-    levels = sorted({events[character["life"][kind][index]["conditions"]["after_event_id"]].get("hearts", 0) for index in drafts})
-    which = (f"the {levels[0]}-heart event" if len(levels) == 1
-             else "the " + ", ".join(f"{level}-heart" for level in levels) + " events")
+    labels = []
+    seen_labels = set()
+    for index in drafts:
+        ev = events.get(character["life"][kind][index]["conditions"]["after_event_id"], {})
+        hearts = ev.get("hearts")
+        tag = f"{hearts}-heart" if type(hearts) is int else f"'{ev.get('name') or 'special'}'"
+        if tag not in seen_labels:
+            seen_labels.add(tag)
+            labels.append((0 if type(hearts) is int else 1, hearts if type(hearts) is int else 0, tag))
+    labels.sort()
+    ordered = [item[2] for item in labels]
+    which = (f"the {ordered[0]} event" if len(ordered) == 1
+             else "the " + ", ".join(ordered) + " events")
     if subject is None:
         detail = f" · {count} draft{'' if count == 1 else 's'} until {'its event is' if count == 1 else 'their events are'} ready"
         subject = f"{count} {'is a draft' if count == 1 else 'are drafts'}"

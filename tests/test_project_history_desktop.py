@@ -28,7 +28,6 @@ class ProjectHistoryDesktopTests(QtTestCase):
         settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=settings))
         self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=settings))
-        self.enterContext(patch("meetcute.story_page.EventsPage.update_scene_preview"))
         self.window = MainWindow(auto_download_icons=False)
         self.errors = self.enterContext(patch.object(self.window, "show_error"))
         self.controller = self.window.project_history
@@ -142,16 +141,16 @@ class ProjectHistoryDesktopTests(QtTestCase):
     def test_removal_controls_stay_hidden_and_edit_menu_is_single_pair(self):
         window = self.window
         window.open_section("story")
-        window.story.milestones.buttons[8].click()
-        window.story.add_scene_button.click()
-        identity = window.events.records[window.events.current]["id"]
-        window.events.remove()
-        self.assertTrue(window.events.undo_button.isHidden())
+        window.story.select_heart(8)
+        added = window.story.create_blank_event(8)
+        self.assertIsNotNone(added)
+        identity = added.id
+        window.story.delete_current_event()
+        self.assertNotIn(identity, [event.id for event in window.story.events()])
         self.controller.undo()
-        self.assertTrue(window.events.undo_button.isHidden())
         self.assertEqual(window.story.selected_hearts, 8)
-        self.assertIn(identity, [event["id"] for event in window.events.records])
-        self.assertEqual(window.story.parts.count(), 2)
+        self.assertIn(identity, [event.id for event in window.story.events()])
+        self.assertEqual(window.story.top_bar.part_combo.count(), 2)
         edit = next(action.menu() for action in window.menuBar().actions() if action.text() == "&Edit")
         self.assertEqual([action.text() for action in edit.actions()], ["&Undo", "&Redo"])
         file = next(action.menu() for action in window.menuBar().actions() if action.text() == "&File")
@@ -174,49 +173,38 @@ class ProjectHistoryDesktopTests(QtTestCase):
     def test_undo_restores_the_only_scene_at_a_milestone_and_redo_keeps_it_empty(self):
         window = self.window
         window.open_section("story")
-        window.story.milestones.buttons[8].click()
-        event_id = window.events.records[window.events.current]["id"]
+        window.story.select_heart(8)
+        event_id = window.story.current_event().id
         before = window.project_snapshot()
-        window.events.remove()
+        window.story.delete_current_event()
         self.assertEqual(window.story.selected_hearts, 8)
-        self.assertEqual(window.events.current, -1)
+        self.assertIsNone(window.story.current_event())
+        self.assertIs(window.story.main_stack.currentWidget(), window.story.empty_gallery)
         self.assertTrue(self.controller.undo())
         self.assertEqual(window.project_snapshot(), before)
         self.assertEqual(window.story.selected_hearts, 8)
-        self.assertGreaterEqual(window.events.current, 0)
-        self.assertEqual(window.events.records[window.events.current]["id"], event_id)
-        self.assertFalse(window.story.empty.isVisible())
+        self.assertIsNotNone(window.story.current_event())
+        self.assertEqual(window.story.current_event().id, event_id)
+        self.assertIs(window.story.main_stack.currentWidget(), window.story.workspace_stack)
         self.assertTrue(self.controller.redo())
         self.assertEqual(window.story.selected_hearts, 8)
-        self.assertEqual(window.events.current, -1)
-        self.assertNotIn(event_id, [record["id"] for record in window.events.records])
+        self.assertIsNone(window.story.current_event())
+        self.assertNotIn(event_id, [event.id for event in window.story.events()])
 
-    def test_live_staging_dialog_refreshes_after_undo(self):
-        from meetcute.stage_canvas import StageCanvas
+    def test_live_stage_actor_move_refreshes_after_undo(self):
         window = self.window
         window.open_section("story")
-        window.story.milestones.buttons[10].click()
-        window.story.add_scene_button.click()
-        event_id = window.events.records[window.events.current]["id"]
-        actors = window.events.actors
-        actors.add()
-        original = deepcopy(actors.records)
-
-        def exercise(dialog):
-            dialog.show()
-            canvas = dialog.findChild(StageCanvas)
-            actors.move_actor(0, 12, 15)
-            canvas.dragging = True
-            actors.canvas.dragging = True
-            self.controller.undo()
-            self.assertEqual(actors.records, original)
-            self.assertEqual(canvas.actors, original)
-            self.assertFalse(canvas.dragging)
-            self.assertFalse(actors.canvas.dragging)
-            self.assertEqual(window.story.selected_hearts, 10)
-            self.assertEqual(window.events.records[window.events.current]["id"], event_id)
-            dialog.accept()
-            return QDialog.DialogCode.Accepted
-
-        with patch.object(QDialog, "exec", exercise):
-            actors.open_staging()
+        window.story.select_heart(10)
+        event_id = window.story.current_event().id
+        actor = window.story.current_event().scenes[0].actors[0]
+        orig_pos = (actor.x, actor.y)
+        window.story.canvas.gestureStarted.emit()
+        window.story.canvas.actorMovedById.emit(actor.actor_id, orig_pos[0] + 3, orig_pos[1] + 2)
+        window.story.canvas.gestureFinished.emit()
+        moved = window.story.current_event().scenes[0].actors[0]
+        self.assertEqual((moved.x, moved.y), (orig_pos[0] + 3, orig_pos[1] + 2))
+        self.assertTrue(self.controller.undo())
+        restored = window.story.current_event().scenes[0].actors[0]
+        self.assertEqual((restored.x, restored.y), orig_pos)
+        self.assertEqual(window.story.selected_hearts, 10)
+        self.assertEqual(window.story.current_event().id, event_id)

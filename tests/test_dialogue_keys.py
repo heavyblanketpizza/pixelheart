@@ -13,6 +13,8 @@ class DialogueKeyTests(unittest.TestCase):
 
     def test_first_meeting(self):
         self.roundtrip("Introduction", {"occasion": "introduction"})
+        self.roundtrip("Resort", {"occasion": "resort"})
+        self.assertEqual(describe_trigger("Resort"), "At the island resort")
 
     def test_days_of_the_week_with_season_and_hearts(self):
         self.roundtrip("Mon", {"occasion": "weekday", "day": "Mon", "season": "", "hearts": 0})

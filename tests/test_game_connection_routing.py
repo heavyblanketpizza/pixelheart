@@ -28,35 +28,35 @@ class RoutingTests(QtTestCase):
         self.game = fake_game(self.folder / "Stardew Valley", smapi=True)
 
     def test_scene_locator_opens_the_shared_dialog(self):
-        from meetcute.story_page import CastEditor
-        editor = CastEditor()
-        self.addCleanup(editor.deleteLater)
-        with patch("meetcute.game_connection.open_find_game", return_value=True) as opener:
-            editor.choose_game_artwork()
-        opener.assert_called_once()
+        from meetcute.app import MainWindow
+        window = MainWindow(auto_download_icons=False, preload_story=False)
+        self.addCleanup(window.deleteLater)
+        with patch("meetcute.app.open_find_game", return_value=True) as opener:
+            window.find_game()
+        opener.assert_called_once_with(window)
+        window.dirty = False
+        window.close()
 
     def test_scene_preview_uses_connection_folder_without_scanning(self):
         game_connection().set_folder(self.game)
         from meetcute.app import MainWindow
-        window = MainWindow()
-        self.addCleanup(window.deleteLater)
-        with patch("meetcute_core.game_scene_assets.discover_game_root", side_effect=AssertionError("no scan")), \
-             patch.object(scene_preview, "resolve_scene_preview", wraps=scene_preview.resolve_scene_preview) as resolver:
+        with patch("meetcute_core.game_scene_assets.discover_game_root", side_effect=AssertionError("no scan")):
+            window = MainWindow(auto_download_icons=False)
+            self.addCleanup(window.deleteLater)
             window.open_section("story")
-            window.events.update_preview()
-        self.assertEqual(resolver.call_args.kwargs["game_root"], str(self.game.resolve()))
+            self.assertEqual(window.story._game_root, self.game.resolve())
         window.dirty = False
         window.close()
 
     def test_scene_preview_without_a_game_does_not_scan(self):
+        from meetcute.game_connection import reset_game_connection
+        reset_game_connection()
         from meetcute.app import MainWindow
-        window = MainWindow()
-        self.addCleanup(window.deleteLater)
-        with patch("meetcute_core.game_scene_assets.discover_game_root", side_effect=AssertionError("no scan")), \
-             patch.object(scene_preview, "resolve_scene_preview", wraps=scene_preview.resolve_scene_preview) as resolver:
+        with patch("meetcute_core.game_scene_assets.discover_game_root", side_effect=AssertionError("no scan")):
+            window = MainWindow(auto_download_icons=False)
+            self.addCleanup(window.deleteLater)
             window.open_section("story")
-            window.events.update_preview()
-        self.assertIsNone(resolver.call_args.kwargs["game_root"])
+            self.assertIsNone(window.story._game_root)
         window.dirty = False
         window.close()
 

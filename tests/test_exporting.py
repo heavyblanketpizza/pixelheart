@@ -204,6 +204,42 @@ class ExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ExportValidationError, "up to 2000"):
             build_mod_archive(self.data, self.portrait, self.sprite)
 
+    def test_beach_respects_author_dialogue_opt_out_and_missing_outfit(self):
+        beach = {"beach": {"portrait": self.portrait}}
+        for enabled, looks, authored, expected in [(True, beach, True, "TRUE"), (False, beach, False, "FALSE"),
+                                                    (True, {}, False, "FALSE")]:
+            data = copy.deepcopy(self.data)
+            data["island_visits"] = enabled
+            if authored:
+                data["dialogues"].append({"id": "holiday", "trigger": "Resort", "text": "I like the waves."})
+            with zipfile.ZipFile(io.BytesIO(build_mod_archive(data, self.portrait, self.sprite, appearances=looks))) as archive:
+                changes = json.loads(archive.read("[CP] Mira/content.json"))["Changes"]
+                entry = next(c for c in changes if c["Target"] == "Data/Characters")
+                npc = next(iter(entry["Entries"].values()))
+                self.assertEqual(npc["CanVisitIsland"], expected)
+                lines = json.loads(archive.read("[CP] Mira/assets/dialogue.json"))
+                self.assertEqual(lines.get("Resort"), "I like the waves." if authored else None)
+
+    def test_romance_custom_mapping_does_not_require_a_kiss_on_beach(self):
+        beach = Path(self.temporary.name) / "beach.png"
+        Image.new("RGBA", (64, 160), "blue").save(beach)
+        Image.new("RGBA", (64, 480), "green").save(self.sprite)
+        self.data.update(romanceable=True, kiss_sprite_index=35, kiss_sprite_facing_right=False)
+        variants = {"beach": {"sprite": beach}}
+        blob = build_mod_archive(self.data, self.portrait, self.sprite, appearances=variants)
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            changes = json.loads(archive.read("[CP] Mira/content.json"))["Changes"]
+            npc = next(iter(next(c for c in changes if c["Target"] == "Data/Characters")["Entries"].values()))
+            self.assertEqual(npc["KissSpriteIndex"], 35)
+            self.assertIs(npc["KissSpriteFacingRight"], False)
+            self.assertEqual(npc["CanVisitIsland"], "TRUE")
+        winter = Path(self.temporary.name) / "winter.png"
+        Image.new("RGBA", (64, 416), "blue").save(winter)
+        variants["winter"] = {"sprite": winter}
+        self.data["kiss_sprite_index"] = 52
+        issues = validate_character(self.data, self.portrait, self.sprite, appearances=variants)
+        self.assertEqual([i["field"] for i in issues if i["level"] == "error"], ["appearances.winter.sprite"])
+
     def test_appearance_assets_preserve_bytes_and_have_resolvable_game_entries(self):
         winter_portrait = Path(self.temporary.name) / "winter-portrait.png"
         beach_sprite = Path(self.temporary.name) / "beach-sprite.png"
@@ -222,7 +258,8 @@ class ExportTests(unittest.TestCase):
             changes = content["Changes"]
             npc_id, npc = next(iter(next(patch for patch in changes if patch["Target"] == "Data/Characters")["Entries"].items()))
             self.assertEqual(npc["TextureName"], npc_id)
-            self.assertEqual(npc["CanVisitIsland"], "FALSE")
+            self.assertEqual(npc["CanVisitIsland"], "TRUE")
+            self.assertIn("Resort", json.loads(archive.read(root + "assets/dialogue.json")))
             self.assertEqual(npc["Appearance"], [
                 {"Id": "winter", "Season": "winter", "Portrait": f"Portraits/{npc_id}_winter", "Sprite": f"Characters/{npc_id}_winter"},
                 {"Id": "beach", "IsIslandAttire": True, "Sprite": f"Characters/{npc_id}_beach"},
@@ -236,7 +273,7 @@ class ExportTests(unittest.TestCase):
                     self.assertEqual(loads[appearance[kind.title()]], filename)
                     self.assertEqual(archive.read(root + filename), path.read_bytes())
             issues = json.loads(archive.read(root + "validation.json"))
-            self.assertTrue(any(issue["field"] == "appearances.beach" and "remain disabled" in issue["message"] for issue in issues))
+            self.assertTrue(any(issue["field"] == "appearances.beach" and "resort opens" in issue["message"] for issue in issues))
             project = json.loads(archive.read(root + "project.json"))
             self.assertEqual(project["character"], self.data)
             self.assertEqual(project["artwork"], {

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 _TEXT_FIELDS = {"provider": 80, "source_name": 240, "attribution": 500,
                 "creator": 160, "template": 80}
-_FIELDS = set(_TEXT_FIELDS) | {"asset", "sha256", "source_url", "url", "modified_game_possible"}
+_FIELDS = set(_TEXT_FIELDS) | {"asset", "sha256", "game_sha256", "source_url", "url", "modified_game_possible"}
 
 
 def validate_source(value) -> dict:
@@ -21,7 +21,7 @@ def validate_source(value) -> dict:
         if field == "modified_game_possible":
             if type(item) is not bool:
                 raise ValueError("Source modified-game status must be true or false.")
-        elif field == "sha256":
+        elif field in ("sha256", "game_sha256"):
             if not isinstance(item, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", item):
                 raise ValueError("Source SHA-256 must contain 64 hexadecimal characters.")
             item = item.lower()
@@ -63,3 +63,17 @@ def source_metadata(record) -> dict:
             raise ValueError("Source history must be a list of at most 100 portable source records.")
         result["source_history"] = [validate_source(source) for source in history]
     return result
+
+
+def artwork_source_metadata(record) -> dict:
+    """An uploaded template's credit belongs to that version, even when AI art is selected."""
+    metadata = source_metadata(record)
+    selected = record.get("selected")
+    if selected == "generated" or (selected == "painted" and record.get("painted_from_generated")):
+        if "source" in metadata:
+            history = metadata.setdefault("source_history", [])
+            if metadata["source"] not in history:
+                history.append(metadata["source"])
+        metadata["source"] = {"provider": "ai-designer", "source_name": "MEETC#TE AI designer",
+                              "attribution": "AI-generated artwork, possibly edited by the creator."}
+    return metadata

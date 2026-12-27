@@ -309,7 +309,7 @@ class StoryTests(unittest.TestCase):
         npc = exported_npc_id(self.character)
         self.assertIn(f"/setSkipActions AddFriendshipPoints {npc} 25#AddFriendshipPoints {npc} -10/skippable/", script)
         self.assertIn(f"/beginSimultaneousCommand/friendship {npc} 25/setSkipActions AddFriendshipPoints {npc} -10/endSimultaneousCommand/", script)
-        self.assertIn(f"/beginSimultaneousCommand/friendship {npc} -10/setSkipActions/endSimultaneousCommand/end", script)
+        self.assertIn(f"/beginSimultaneousCommand/friendship {npc} -10/setSkipActions Null/endSimultaneousCommand/end", script)
 
     def test_typed_structural_bounds_reject_malformed_nested_data_during_save(self):
         cases = [

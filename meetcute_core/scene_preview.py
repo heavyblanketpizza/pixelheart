@@ -20,11 +20,15 @@ from PIL import Image
 from .artwork import MAX_ARTWORK_BYTES, MAX_ARTWORK_PIXELS
 from .local_templates import LocalTemplateError, _asset_path, _read_bounded, _safe_path, resolve_export_folder
 from .locations import location_name
-from .game_scene_assets import clear_game_cache, content_root, load_texture, load_game_map, load_farmer
+from .game_scene_assets import (
+    clear_game_cache, content_root, load_texture, load_game_map, load_farmer,
+    render_farmer_pose_preview,
+)
 from .projects import project_path, resolve_artwork
-from .story import exported_npc_id
-from .world import (MAX_ASSET_BYTES, MAX_BUNDLE_BYTES, asset_path, cast_actor_id,
-                    exported_location_id, map_bundle, relative_path, render_map_preview)
+from .story import exported_mod_id, exported_npc_id
+from .tmx_preview import TmxPreviewError, inspect_tmx_dependencies, render_tmx_preview
+from .world import (MAX_ASSET_BYTES, asset_path, cast_actor_id,
+                    exported_location_id, relative_path)
 
 
 _ASSET_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,191}\Z")
@@ -111,6 +115,40 @@ def crop_sprite_frame(sheet, facing=2, frame=0):
     return sheet.crop((x, y, x + width, y + height)).convert("RGBA")
 
 
+def crop_sprite_frame_index(sheet_image, frame_index, *, frame_w=None, frame_h=None):
+    """Crop any zero-based frame index across unlimited rows or custom frame sizes.
+
+    When ``frame_w`` and ``frame_h`` are omitted, infers Stardew's 4-column NPC
+    sprite grid (16×32 or proportional HD multiple) across unlimited rows so
+    event pose rows 4+ (frame indices 16+) crop cleanly. When ``frame_w`` and
+    ``frame_h`` are both given, supports arbitrary ``PropAsset`` and
+    ``TempActorSheet`` frame dimensions.
+    """
+    if (not isinstance(sheet_image, Image.Image) or type(frame_index) is not int or frame_index < 0
+            or sheet_image.width * sheet_image.height > MAX_ARTWORK_PIXELS):
+        return None
+    if frame_w is None and frame_h is None:
+        if sheet_image.width < 64 or sheet_image.width % 4:
+            return None
+        fw = sheet_image.width // 4
+        fh = fw * 2
+        if sheet_image.height < fh or sheet_image.height % fh:
+            return None
+    else:
+        if type(frame_w) is not int or type(frame_h) is not int or frame_w <= 0 or frame_h <= 0:
+            return None
+        fw, fh = frame_w, frame_h
+        if fw > sheet_image.width or fh > sheet_image.height:
+            return None
+    columns = sheet_image.width // fw
+    rows = sheet_image.height // fh
+    if columns < 1 or rows < 1 or frame_index >= columns * rows:
+        return None
+    x = (frame_index % columns) * fw
+    y = (frame_index // columns) * fh
+    return sheet_image.crop((x, y, x + fw, y + fh)).convert("RGBA")
+
+
 def crop_portrait_frame(sheet, expression=0):
     """Crop a portrait by its zero-based expression index, or return None."""
     if (not isinstance(sheet, Image.Image) or type(expression) is not int or expression < 0
@@ -131,6 +169,26 @@ def _rows(value):
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
+def _cutscene_map_entry(document, location):
+    character = _dict(document.get("character"))
+    try:
+        mod_id = exported_mod_id(character)
+    except (ValueError, TypeError):
+        mod_id = ""
+    for cmap in _rows(_dict(document.get("event_assets")).get("cutscene_maps", [])):
+        slug = cmap.get("slug") if isinstance(cmap.get("slug"), str) else ""
+        cid = cmap.get("id") if isinstance(cmap.get("id"), str) else ""
+        aliases = {cid, slug}
+        if slug:
+            aliases.add("{{ModId}}_" + slug)
+            if mod_id:
+                aliases.add(f"{mod_id}_{slug}")
+        aliases.discard("")
+        if location in aliases:
+            return cmap
+    return None
+
+
 def _location_label(document, location):
     if not isinstance(location, str):
         return "Scene location"
@@ -140,6 +198,13 @@ def _location_label(document, location):
             continue
         if location in (place["internal_name"], exported_location_id(place, _dict(document.get("character")))):
             return place.get("name") if isinstance(place.get("name"), str) and place["name"].strip() else place["internal_name"]
+    cmap = _cutscene_map_entry(document, location)
+    if cmap is not None:
+        name = cmap.get("name")
+        if isinstance(name, str) and name.strip():
+            return name
+        if isinstance(cmap.get("slug"), str) and cmap["slug"].strip():
+            return cmap["slug"]
     return location_name(location)
 
 
@@ -278,72 +343,97 @@ def _dependency_key(root, path):
         return (str(path), "unavailable", str(exc))
 
 
-def _bounded_map_dependencies(root, path, observed=None):
-    """Preflight only referenced files, using bounded reads and no linked paths."""
-    observed = {} if observed is None else observed
-    pending, visited, total = [path], {}, 0
-    while pending:
-        current = pending.pop()
-        if current in visited:
-            continue
-        if len(visited) >= 128:
-            raise ValueError("A scene map can reference up to 128 local files.")
-        observed[current] = _dependency_key(root, current)
-        key = _stat_key(root, current)
-        payload = _read_bounded(root, current, MAX_ASSET_BYTES, None)
-        total += len(payload)
-        if total > MAX_BUNDLE_BYTES:
-            raise ValueError("The scene map bundle exceeds 64 MiB.")
-        visited[current] = key
-        if current.suffix.lower() in (".tmx", ".tsx"):
-            if b"<!DOCTYPE" in payload.upper() or b"<!ENTITY" in payload.upper():
-                raise ValueError("Map XML cannot contain document types or external entities.")
-            xml = ET.fromstring(payload)
-            for element in xml.iter():
-                if "source" not in element.attrib:
-                    continue
-                dependency = current.parent / relative_path(element.attrib["source"])
-                observed[dependency] = _dependency_key(root, dependency)
-                if dependency.suffix.lower() not in (".tsx", ".png"):
-                    raise ValueError("Map dependencies must be local TSX or PNG files.")
-                pending.append(dependency)
-    return tuple(sorted(visited.items(), key=lambda entry: str(entry[0])))
+def _game_file_stat(path):
+    try:
+        details = Path(path).stat()
+        return (str(path), details.st_size, details.st_mtime_ns, details.st_ctime_ns, details.st_ino)
+    except OSError as exc:
+        return (str(path), "unavailable", str(exc))
 
 
-def _read_map(root, path, maximum):
-    cache_id = (str(path), maximum)
+def _snapshot_tmx_dependencies(map_root, entries):
+    result = []
+    for kind, target in entries:
+        if kind == "game":
+            result.append((kind, target, _game_file_stat(target)))
+        else:
+            result.append((kind, target, _dependency_key(map_root, Path(target))))
+    return tuple(result)
+
+
+def _read_map(root, path, maximum, *, game_root=None, season="spring", allow_missing_tilesheets=False):
+    cache_id = (str(path), maximum, str(game_root) if game_root else "", season, bool(allow_missing_tilesheets))
+    map_root = path.parent.resolve()
     cached = _MAP_CACHE.get(cache_id)
     if cached is not None:
-        current = tuple((dependency, _dependency_key(root, dependency)) for dependency, _ in cached["dependencies"])
+        current = _snapshot_tmx_dependencies(map_root, cached["targets"])
         if current == cached["dependencies"]:
             _MAP_CACHE.move_to_end(cache_id)
             if cached.get("error"):
                 raise ValueError(cached["error"])
-            return cached["image"].copy(), cached["map_size"], (cache_id, current)
+            return (cached["image"].copy(), cached["foreground"].copy(), cached["collision_grid"],
+                    cached["map_size"], cached["warning"], (cache_id, current))
 
-    map_root = path.parent.resolve()
-    observed = {}
+    targets = []
+    dependencies = ()
     try:
-        dependencies = _bounded_map_dependencies(map_root, path, observed)
-        bundle = map_bundle(path)
-        image = render_map_preview(path, max_size=maximum).convert("RGBA")
-    except (OSError, ValueError, TypeError, RuntimeError, ET.ParseError, Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
-        if observed:
+        local_files, game_files, missing_sources = inspect_tmx_dependencies(
+            path, game_dir=game_root, season=season
+        )
+        for item in local_files:
+            targets.append(("local", str(item)))
+        for item in game_files:
+            targets.append(("game", str(item)))
+        for source in missing_sources:
+            try:
+                candidate = map_root / relative_path(source)
+                targets.append(("local", str(candidate)))
+                if not source.lower().endswith(".png"):
+                    targets.append(("local", str(map_root / relative_path(source + ".png"))))
+            except ValueError:
+                pass
+        targets = sorted(set(targets))
+        dependencies = _snapshot_tmx_dependencies(map_root, targets)
+        preview = render_tmx_preview(path, game_dir=game_root, season=season, max_size=maximum)
+        if preview.missing_tilesheets and not allow_missing_tilesheets:
+            raise ValueError(
+                "Missing tilesheet(s) for TMX preview: " + ", ".join(preview.missing_tilesheets)
+            )
+    except (OSError, ValueError, TypeError, RuntimeError, ET.ParseError, TmxPreviewError,
+            Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+        if targets:
             _keep(_MAP_CACHE, cache_id, {"image": None, "error": str(exc),
-                                        "dependencies": tuple(sorted(observed.items(), key=lambda entry: str(entry[0])))})
+                                         "targets": tuple(targets), "dependencies": dependencies})
         raise
-    current = tuple((dependency, _stat_key(map_root, dependency)) for dependency, _ in dependencies)
+
+    current = _snapshot_tmx_dependencies(map_root, targets)
     if current != dependencies:
-        image.close()
+        preview.image.close()
+        preview.foreground.close()
         raise ValueError("The map changed while loading. Retry after its export finishes.")
-    size = (bundle["width"], bundle["height"])
-    _keep(_MAP_CACHE, cache_id, {"image": image, "map_size": size, "dependencies": dependencies})
-    return image.copy(), size, (cache_id, dependencies)
+    size = (preview.width, preview.height)
+    warning = (
+        "Missing tilesheet(s): " + ", ".join(preview.missing_tilesheets)
+        if preview.missing_tilesheets else ""
+    )
+    _keep(_MAP_CACHE, cache_id, {
+        "image": preview.image,
+        "foreground": preview.foreground,
+        "collision_grid": preview.collision_grid,
+        "map_size": size,
+        "warning": warning,
+        "targets": tuple(targets),
+        "dependencies": dependencies,
+    })
+    return (preview.image.copy(), preview.foreground.copy(), preview.collision_grid,
+            size, warning, (cache_id, dependencies))
 
 
-def load_scene_map(document, project_file, location, *, export_root=None, game_root=None, max_map_size=4096, season="spring"):
+def load_scene_map(document, project_file, location, *, export_root=None, game_root=None, max_map_size=4096,
+                   season="spring", allow_missing_tilesheets=False):
     """Resolve the requested map only; an unavailable map is never substituted."""
-    result = {"image": None, "foreground": None, "path": None, "map_size": None, "source": "", "cache_key": (), "warning": "",
+    result = {"image": None, "foreground": None, "collision_grid": None, "path": None, "map_size": None,
+              "source": "", "cache_key": (), "warning": "",
               "location": location, "location_label": _location_label(document, location)}
     if type(max_map_size) is not int or not 1 <= max_map_size <= 4096:
         result["warning"] = "Map preview size must be from 1 to 4096 pixels."
@@ -352,6 +442,7 @@ def load_scene_map(document, project_file, location, *, export_root=None, game_r
         result["warning"] = "Choose a supported map ID for the scene preview."
         return result
     selected = None
+    cutscene_map = None
     try:
         character = _dict(document.get("character"))
         for place in _rows(_dict(document.get("world")).get("locations", [])):
@@ -360,6 +451,8 @@ def load_scene_map(document, project_file, location, *, export_root=None, game_r
             if location in (place["internal_name"], exported_location_id(place, character)):
                 selected = place
                 break
+        if selected is None:
+            cutscene_map = _cutscene_map_entry(document, location)
         if selected is not None:
             if not selected.get("map") and selected.get("interior") and project_file:
                 from .interiors import render_interior
@@ -383,6 +476,14 @@ def load_scene_map(document, project_file, location, *, export_root=None, game_r
             if _safe_path(root, path.relative_to(root)) is None:
                 raise ValueError("The project map is missing.")
             result["source"] = "Your supplied map"
+        elif cutscene_map is not None:
+            if not project_file or not cutscene_map.get("tmx_ref"):
+                raise ValueError("This cutscene set has no map file to preview yet.")
+            root = project_path(project_file).parent.resolve()
+            path = asset_path(cutscene_map["tmx_ref"], root)
+            if _safe_path(root, path.relative_to(root)) is None:
+                raise ValueError("The cutscene set map is missing.")
+            result["source"] = "Your cutscene set"
         else:
             root_choice = export_root or game_root
             if not root_choice:
@@ -399,7 +500,12 @@ def load_scene_map(document, project_file, location, *, export_root=None, game_r
             if path is None:
                 raise ValueError(f"No local Maps_{location}.tmx or Maps_{location}.png export is available.")
         if path.suffix.lower() == ".tmx":
-            image, size, key = _read_map(root, path, max_map_size)
+            image, foreground, collision_grid, size, warning, key = _read_map(
+                root, path, max_map_size, game_root=game_root, season=season,
+                allow_missing_tilesheets=allow_missing_tilesheets,
+            )
+            result.update(image=image, foreground=foreground, collision_grid=collision_grid,
+                          path=path, map_size=size, warning=warning, cache_key=key)
         elif path.suffix.lower() == ".png":
             image, key = _read_image(root, path, map_image=True)
             if image.width % 16 or image.height % 16 or image.width > 4096 or image.height > 4096:
@@ -408,11 +514,12 @@ def load_scene_map(document, project_file, location, *, export_root=None, game_r
             size = (image.width // 16, image.height // 16)
             image.thumbnail((max_map_size, max_map_size), Image.Resampling.NEAREST)
             key = (key, max_map_size)
+            result.update(image=image, path=path, map_size=size, cache_key=key)
         else:
             raise ValueError("Supply a TMX map or a PNG map image for the scene preview.")
-        result.update(image=image, path=path, map_size=size, cache_key=key)
-    except (OSError, ValueError, TypeError, RuntimeError, ET.ParseError, Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
-        if selected is None and game_root:
+    except (OSError, ValueError, TypeError, RuntimeError, ET.ParseError, TmxPreviewError,
+            Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+        if selected is None and cutscene_map is None and game_root:
             try:
                 result.update(load_game_map(game_root, location, season=season, maximum=max_map_size))
             except (OSError, ValueError, TypeError, RuntimeError) as game_exc:
@@ -465,7 +572,8 @@ def resolve_scene_preview(document, project_file, event, *, export_root=None, ga
     missing = [name for name, row in assets["actors"].items() if row["sprite"] is None]
     if missing:
         note += "; artwork unavailable for " + ", ".join("the farmer" if name == "farmer" else name for name in missing)
-    return {"background": scenery["image"], "foreground": scenery["foreground"], "map_size": scenery["map_size"],
+    return {"background": scenery["image"], "foreground": scenery["foreground"],
+            "collision_grid": scenery.get("collision_grid"), "map_size": scenery["map_size"],
             "sprites": {name: row["sprite"] for name, row in assets["actors"].items() if row["sprite"] is not None},
             "portraits": {name: row["portrait"] for name, row in assets["actors"].items() if row["portrait"] is not None},
             "location_label": scenery["location_label"], "source_note": note,

@@ -25,6 +25,7 @@ Pixelheart backups/
 *.tiled-session
 *.tmp
 !/meetcute_core/data/vanilla_items.json
+!/meetcute_core/data/object_description_keys.json
 !/meetcute_core/data/wiki_item_images.json
 !/runtime/MeetCute.Interiors/ArchitectureRecipes.json
 

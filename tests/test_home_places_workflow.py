@@ -72,10 +72,12 @@ class HomePlacesWorkflowTests(QtTestCase):
         self.window.schedule.load(route)
 
     def live_scene(self, location):
-        event = new_event(self.window.document["character"])
+        character = deepcopy(self.window.document["character"])
+        event = new_event(character)
         event.update(name="A quiet visit", location=location)
         event["story"]["actors"] = []
-        self.window.events.load([event])
+        character["events"] = [event]
+        self.window.story.load(character)
 
     def live_routine(self, location):
         character = deepcopy(self.window.document["character"])
@@ -182,11 +184,11 @@ class HomePlacesWorkflowTests(QtTestCase):
         new_game_id = exported_location_id(renamed, self.window.document["character"])
         self.assertEqual(self.window.identity.dump()["home_map"], "Workshop")
         self.assertEqual(self.window.schedule.dump()[0]["location"], "Workshop")
-        self.assertEqual(self.window.events.dump()[0]["location"], new_game_id)
+        self.assertEqual(self.window.story.dump()["events"][0]["trigger_location"], new_game_id)
         self.assertEqual(self.window.life.dump()["routines"][0]["stops"][0]["location"], "Workshop")
         self.assertEqual(self.page.dump()["locations"][1]["entrance"]["map"], "Workshop")
         self.assertEqual(self.window.document["character"]["tagline"], "Keep my unsaved prose")
-        self.assertEqual(self.window.document["character"]["events"][0]["location"], new_game_id)
+        self.assertEqual(self.window.document["character"]["events"][0]["trigger_location"], new_game_id)
         self.assertEqual(self.window.document["world"], self.page.dump())
         self.assertTrue(self.window.dirty)
 

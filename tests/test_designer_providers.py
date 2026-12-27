@@ -1,4 +1,4 @@
-"""Both providers' wire mapping, checked against fakes; nothing here touches the network."""
+"""Designer providers' wire mapping, checked against fakes; nothing here touches the network."""
 import io
 import json
 import sys
@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from meetcute_designer.anthropic_provider import AnthropicProvider, anthropic_error, anthropic_reply, anthropic_request
-from meetcute_designer.providers import (STREAM_RESET, LocalServerProvider, ProviderError, StreamCancelled, StreamRefused,
+from meetcute_designer.providers import (STREAM_RESET, LocalServerProvider, OpenRouterProvider, ProviderError, StreamCancelled, StreamRefused,
                                            Text, ToolCall, ToolResult, Turn, _ThinkStreamFilter, local_error, local_reply,
                                            local_request_body)
 from meetcute_designer.tools import tool_specs
@@ -56,6 +56,46 @@ def http_error(code, body=b"{}"):
 def answer(content):
     """A plain (non-streamed) reply that says ``content`` and nothing else."""
     return {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+
+
+class EffortRequestTests(unittest.TestCase):
+    def test_openrouter_streams_and_replays_tool_reasoning_without_displaying_it(self):
+        provider = OpenRouterProvider(model="vendor/new", api_key="router-key", thinking_level="EXTRA")
+        details = [{"type": "reasoning.encrypted", "data": "opaque", "index": 0}]
+        call = {"index": 0, "id": "c1", "function": {"name": "read_character", "arguments": "{}"}}
+        stream = FakeStream([chunk({"reasoning_details": details}), chunk({"tool_calls": [call]}, "tool_calls")])
+        heard = []
+        turns = [Turn("user", [Text("Please check")])]
+        with patch("meetcute_designer.providers.urlopen", side_effect=[stream, FakeResponse(answer("Done."))]) as opened:
+            reply = provider.complete(system="S", tools=tool_specs(), turns=turns, on_text=heard.append)
+            self.assertEqual(reply.raw["provider"], "openrouter")
+            self.assertEqual(reply.stop, "tool_use")
+            self.assertEqual(reply.content, [ToolCall("c1", "read_character", {})])
+            self.assertEqual("".join(heard), "")
+            turns.extend([Turn("assistant", reply.content, raw=reply.raw), Turn("user", [ToolResult("c1", "OK")])])
+            provider.thinking_level = "AUTO"
+            provider.complete(system="S", tools=tool_specs(), turns=turns)
+        first, second = [call.args[0] for call in opened.call_args_list]
+        self.assertEqual(first.full_url, "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(first.get_header("Authorization"), "Bearer router-key")
+        self.assertEqual(json.loads(first.data)["reasoning"], {"effort": "extra"})
+        follow_up = json.loads(second.data)
+        self.assertNotIn("reasoning", follow_up)
+        self.assertEqual(follow_up["messages"][-2]["reasoning_details"], details)
+        self.assertEqual(follow_up["messages"][-1]["tool_call_id"], "c1")
+
+    def test_local_effort_is_opt_in_and_survives_nonstreaming_retry(self):
+        provider = LocalServerProvider(base_url="http://localhost:8080/v1", model="local", thinking_level="LOW")
+        refused = http_error(400, b'{"error":{"message":"streaming unavailable"}}')
+        with patch("meetcute_designer.providers.urlopen", side_effect=[refused, FakeResponse(answer("Done."))]) as opened:
+            provider.complete(system="S", tools=[], turns=[])
+        for call in opened.call_args_list:
+            self.assertEqual(json.loads(call.args[0].data)["reasoning_effort"], "low")
+
+    def test_anthropic_auto_omits_effort_and_new_values_are_forwarded(self):
+        self.assertNotIn("output_config", anthropic_request("m", "S", [], [], thinking_level="AUTO"))
+        request = anthropic_request("m", "S", [], [], thinking_level="FUTURE")
+        self.assertEqual(request["output_config"], {"effort": "future"})
 
 
 class LocalProviderTests(unittest.TestCase):

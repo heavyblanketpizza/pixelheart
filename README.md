@@ -29,7 +29,7 @@ uv downloads the right Python and everything else MEETC#TE needs.
 
 1. **MEETC#TE finds your game.** It checks the usual Steam and GOG places, including Steam libraries on external drives. The welcome screen says what it found, for example *Stardew Valley 1.6.15 found on Just for Fun*, and whether SMAPI and Content Patcher are installed. If it can't find the game, choose **Find Stardew Valley…** and point it at the game folder. If your game lives on a drive that's unplugged, MEETC#TE waits patiently and draws its own hearts and headings until you plug it back in.
 2. **Choose New character** and type a name. That's it: MEETC#TE saves them in `Documents/MEETC#TE/<their name>/` for you, and keeps saving every change as you work.
-3. **Follow the hearts.** The **Overview** page shows your character's journey as eight hearts, one per step, with a *Next up* suggestion and anything that still needs fixing.
+3. **Follow the project checklist.** The **Overview** page shows completed steps, a *Next up* suggestion and anything that still needs fixing.
 
 MEETC#TE keeps to warm white and black pixel lines, so the portraits, sprites and rooms you make carry the color. The hearts and heading lettering come from your installed game. Long writing sessions are easier on the eyes with **View → Easier-to-read text**, which keeps the pixel frames but uses a plain font.
 
@@ -38,19 +38,29 @@ MEETC#TE keeps to warm white and black pixel lines, so the portraits, sprites an
 | Step | What you do there |
 | --- | --- |
 | **About them** | Name, birthday, personality, where they live, and whether they're open to romance |
-| **Conversations** | What they say day to day, how they react to your story, and married life |
+| **Conversations** | Everyday dialogue, reactions to your story and gifts, and married life |
 | **Daily routine** | Where they go each day, and how that changes with seasons, weather and marriage |
-| **Gifts** | The gifts they love, like, dislike and hate, picked from the game's items |
+| **Gifts** | What they love, like, feel neutral about, dislike and hate |
 | **Heart events** | The scenes at 2, 4, 6, 8, 10 and 14 hearts, staged on real maps from your game |
 | **Portraits & sprites** | Their portrait expressions, walking sprites, and seasonal outfits, uploaded or painted in layers |
 | **Home** *(optional)* | Their home before marriage, and their spouse room and patio after |
 | **Play in Stardew** | Check everything, put them in your game, and keep playtest notes |
 
-Each finished step earns a heart in the sidebar and on the Overview.
-
 ## Write their voice
 
-On **Conversations**, choose when a line is said in plain words: the first time you meet, on Mondays, on summer Thursdays once you're friends, on Summer 1, at the Saloon on Fridays, or when you give them a Poppy. The game's own key is shown underneath for modders. Put the cursor in a box and choose **Happy**, **Sad**, **Love** or another feeling to change their portrait; **New box** continues in the next dialogue box and **Farmer's name** greets the player by name. The preview shows each box the way the game's dialogue box does, with their portrait and name, one box at a time. Line breaks there are approximate, because the game measures its own font.
+On **Conversations**, choose when a line is said in plain words. It might be the first time you meet, on summer Thursdays once you're friends, or at the Saloon on Fridays. The game's own key is shown underneath for modders. Put the cursor in a box and choose **Happy**, **Sad**, **Love** or another feeling to change their portrait. **New box** continues in the next dialogue box and **Farmer's name** greets the player by name. The preview shows each box with their portrait and name. Line breaks are approximate because the game measures its own font.
+
+## Choose gift tastes and write replies
+
+Hover over a gift to read its description and see whether it comes from the base game or a mod. **View → Find Stardew Valley…** connects the local game for base descriptions. When importing a modded item list, run `patch export Data/Objects` and optionally `patch export Strings/Objects` in the SMAPI console. Keep the two JSON files together so the editor can resolve translated descriptions.
+
+In **Gifts**, search all groups or filter by item type. Each ordinary gift appears once. Acorn starts in **Dislike**. Drag it to **Love**, or select it and click **Love**. A sparkle marks your choice. **Neutral** sets a personal preference. **Reset to defaults** sends Acorn back to **Dislike**. **Presets** previews the changes and keeps your personal choices.
+
+Use Cmd-click on Mac or Ctrl-click on Windows and Linux to select several gifts. With the list focused, press **1** for Love, **2** for Like, **3** for Dislike, **4** for Hate, **0** for Neutral or **Delete** to reset.
+
+In **Conversations → Gift reactions**, pick a taste, a birthday reaction, or a specific item. For instance, write a general Love reply and give Acorn a line of its own. The Acorn line takes priority on ordinary days. Stardrop Tea has a fixed effect but can still have its own reply.
+
+**Add alternative** gives them another possible response. Stardew selects one whole reply for the week, so giving the same item twice that week can produce the same line. Birthday alternatives rotate each year. **New box** continues the current reply. Existing lines stay available in this tab, including imported game keys.
 
 ## Plan their day
 
@@ -61,23 +71,86 @@ On **Daily routine**, each stop has a time, a place and a spot to stand. Times r
 Stuck on a blank page? Borrow a starting point from any villager in your game:
 
 - **Conversations → Load dialogue template…** loads everything a villager says, like Haley's or Harvey's lines, so you can rewrite it in your character's voice.
-- **Portraits & sprites → From my game…** shows a villager's portraits and walking sprites as a reference, or as starting artwork to paint over.
+- **Portraits & sprites → Add art → From my game…** shows a villager's portraits and walking sprites as a reference, or as starting artwork to paint over.
 
 These read straight from your installed game. There are no console commands and no files to copy. (Want to start from a *modded* villager instead? Both windows have an **Advanced** option for Content Patcher exports.)
 
+## Design and check outfits
+
+Open **Portraits & sprites** and select an outfit. Each seasonal outfit and Beach can have its own portraits, sprites, or both. Unassigned artwork follows Default. Choose **Create outfit** to copy sheets from another look. Painting an inherited sheet creates an independent copy for the outfit you selected.
+
+- In **Gallery**, select a thumbnail or jump to a number or name. Use **Sheet** to see exact rows and columns, zoom in, and check pairs of adjacent frames. **Focus** folds the sidebars.
+- Select **Play** beside a walk or a known action. **Animations** lists sequences and their sources. You can assemble a temporary preview with custom timings. Previewing a sequence does not add it to the game.
+- Use **Compare** to see an outfit, another version, or a PNG beside the selection. Changing the export version opens a comparison first. Check the removed frames before accepting a shorter sheet.
+- **Looks good** and **Flag** track reviews in this project. **Review artwork** shows which files the six looks use, which checks failed, and what still needs a playtest. **More → Kiss pose and direction** lets you explicitly set the kiss mapping for romance outfits.
+
+Assigning artwork to **Beach** makes the character eligible for visits to the unlocked Ginger Island resort. Clear **Resort visits** to keep the art while disabling visits. Write a greeting in **Conversations → At the island resort**. When visits are enabled and there is no custom greeting, the pack includes a simple fallback. You can use a shorter Beach sprite sheet with just the sixteen walking frames.
+
 ## Paint your own pixels
 
-Choose **Paint…** on a portrait or sprite sheet to touch it up, recolor an outfit, or draw a new sheet from scratch. The pixel painter has layers with transparency, undo and redo, selections, mirror drawing, onion skin, a live game-size preview, and a faded reference layer you can trace. Only the finished, flattened PNG goes into the game; your layers stay in the project for next time. Your own map and Home tilesheets can be painted the same way.
+Select **Paint pose** or **Paint face** to open the selected cell, or choose **Add art → Draw new** for a blank sheet. The pixel painter has layers with transparency, undo and redo, selections, mirror drawing, onion skin, a live game-size preview, and a faded reference layer you can trace. Only the finished, flattened PNG goes into the game; your layers stay in the project for next time. Your own map and Home tilesheets can be painted the same way.
 
-MEETC#TE has no built-in AI artwork generation. If you want to use AI image tools, use them outside MEETC#TE and import the finished PNG like any other artwork. Use art you made or have permission to use.
+You can also [generate sheets in the AI designer](#generate-pixel-art-in-chat) or upload finished PNGs. Use art you made or have permission to use.
+
+### High-definition portraits
+
+Upload one PNG with two columns of square expressions and at least three complete rows. The standard expression size is 64 × 64 pixels. HD expressions can use whole multiples of 64, such as 128, 256 or 512 pixels per side. A 1024 × 2560 sheet contains ten 512 × 512 expressions. Each PNG must fit within 5 MiB and 4,194,304 pixels.
+
+Keep the original HD sheet selected in **Portraits & sprites**. MEETC#TE exports the selected PNG unchanged, detects the scale of each outfit independently and registers HD sheets with Content Patcher. A standard portrait sheet needs no extra portrait mod.
+
+For a pack with HD portraits, install [Scale Up Unofficial by Arborsm](https://www.nexusmods.com/stardewvalley/mods/36813) **2.7.0 or later** in your Stardew Valley `Mods` folder alongside Content Patcher. **Play in Stardew** checks the dependency. Anyone you share the pack with needs the same mod. Launch through SMAPI and check expressions in dialogue, including any seasonal and island looks. The mod maps each expression to the usual dialogue box at its original resolution.
 
 ## Design with AI (optional)
 
-MEETC#TE includes an AI designer to talk through a character with: who they are, what they say, their routine and the routines that replace it on rainy days, in a season, while dating or once married, gifts, heart events, and what they say after a chapter or a wedding. It defaults to **Google Gemini 4 Neon** with **highest thinking (XHigh)** over the Google Gemini API (using a key you paste in the AI designer panel or `GEMINI_API_KEY` / `GOOGLE_API_KEY` from your environment), and also supports Anthropic (Claude) or a local model server (llama.cpp's `llama-server` or MLX's `mlx_lm.server`) under **View → Set up AI designer…**. Nothing is sent until you connect a key or pick a server. Everything the designer writes is an ordinary edit you can undo, and the dialogue it writes is marked as AI-written in the project. Its words appear as it writes them: **Stop** interrupts a reply, and **New chat** clears the chat to start again. Portraits, sprites and homes stay yours to make.
+Open **View → Set up AI designer…** to choose a provider. The quick start in the designer panel uses Google Gemini 4 Neon with XHigh thinking.
+
+| Provider | Key or server |
+| --- | --- |
+| Google Gemini | `GEMINI_API_KEY` or `GOOGLE_API_KEY` |
+| Anthropic Claude | `ANTHROPIC_API_KEY` |
+| OpenAI Responses API | `OPENAI_API_KEY` |
+| OpenRouter | `OPENROUTER_API_KEY` |
+| Local model server | An OpenAI-compatible address such as `http://localhost:8080/v1` for llama.cpp or MLX |
+
+Leave the key field blank to use the environment variable. Keys you enter in the app are saved in plain text on this computer.
+
+Setup loads models from the selected provider when you open it with a key or saved server address. **Refresh models** checks again. Pick a model that supports tool calling, or type its ID if the list is unavailable. Refreshing sends no character text and keeps your current model selection.
+
+**Thinking** or **Reasoning** shows the selected model’s effort options. **Auto** lets the provider choose. You can change effort in the panel without clearing the chat.
+
+For direct OpenAI and Gemini connections, the provider’s own list determines which models appear. If that list omits effort levels, setup reads [OpenRouter’s public model catalog](https://openrouter.ai/api/v1/models) once per refresh and matches model IDs and dated versions locally. This lookup requires no OpenRouter account and sends no API key, selected model ID, or character text. Chat and tool calls still go directly to OpenAI or Google.
+
+OpenRouter’s levels are suggestions. The designer filters out known incompatible choices and gives the direct API’s metadata priority. If the public catalog is unavailable, the designer uses saved levels for the selected model or built-in defaults. Choose **Auto** if a provider rejects an effort.
+
+A new chat suggests ideas inside the empty message field based on the character and the page you’re editing. Press **Tab** or click **Use idea** to edit a suggestion before sending. Chat sends character text to the selected provider. The designer can help with identity, dialogue, routines, gifts, and heart events. You can undo its edits, and the project marks AI-written dialogue. **Stop** interrupts a reply and **New chat** clears the conversation.
+
+### Generate pixel art in chat
+
+With a direct OpenAI or Google connection, ask the designer to “Generate a portrait sheet and walking sprites for Mira, a tailor with round glasses and a green velvet coat.” For a seasonal outfit, ask for a winter sprite sheet or a beach portrait sheet.
+
+| Chat example | Default image model | Image setting |
+| --- | --- | --- |
+| GPT-6.3 Astra | `gpt-image-2.5-sunburst` | [Image quality](https://developers.openai.com/api/docs/guides/image-generation#size-and-quality-options) |
+| Gemini 4 Neon | `gemini-nano-banana-3` | [Image thinking](https://aistudio.google.com/docs/image-generation#thinking-levels) |
+
+**View → Set up AI designer…** lets you refresh the image model list or enter an ID. The **Images** row in chat changes the model and its quality or thinking level without clearing the conversation. **Auto** uses the image model’s default. Choose **Off** to disable images and keep chatting.
+
+Image requests use the same provider and API key as chat. Your account needs image access and may incur additional charges for each image, including regenerations. The image model receives a visual description and layout instructions. Your existing PNGs stay on your computer.
+
+MEETC#TE automatically pixelates each result on your computer before preview. It samples the artwork at game resolution, limits the image to 64 visible colors shared across all frames and makes each pixel fully solid or clear. Portraits use 64×64 pixels per expression and sprites use 16×32 per pose. Regeneration runs the same steps. Uploads and paintings stay unchanged.
+
+1. Choose **Review all frames** on a preview to inspect expressions, play the walk cycle and check alignment. For romanceable characters, check the kiss and wedding poses too. The app checks dimensions and required cells, but the artwork may still need corrections.
+2. **Regenerate** makes a fresh image from that description. **Edit prompt** puts the description in the message field for you to revise before sending.
+3. **Apply to character** saves the sheet to the chosen appearance and selects it for export. You can undo this or switch back to a previous upload or painting under **Portraits & sprites**. Use **Paint face** or **Paint pose** for pixel edits. Unapplied previews disappear when you clear the chat or change projects.
+
+For **Home**, try “Generate sage wallpaper and oak flooring, plus a matching decorative bookcase.” This requests two images. Use **Review pixel art** to inspect how the tiles repeat or how the furniture looks against transparency.
+
+- **Use finishes in Home** adds 16×48 wallpaper and 32×32 flooring under **Walls & floors**. A blank residence starts with both finishes. In a residence with an existing finish library, choose a swatch and click a room. Imported maps and custom painted tilesheets keep their own editing workflow.
+- **Add furniture to Home** puts a 32×32 decoration in **Furnish**. Click a clear 2×1 spot to place it in the residence or spouse room. Placed decorations export with the character. They have one view and no interactive behavior.
 
 ### For other AI agents
 
-The same designer tools can serve an AI agent outside MEETC#TE, such as Claude Code or Claude Desktop, through the Model Context Protocol (MCP). Close the character in MEETC#TE first: the app saves automatically and would overwrite what the agent writes. Then give the agent this command, run from the MEETC#TE folder, with the path to the character's folder or its `character.json`:
+The designer’s character editing tools can serve an AI agent outside MEETC#TE, such as Claude Code or Claude Desktop, through the Model Context Protocol (MCP). Image generation is available only in the app. Close the character in MEETC#TE first because the app saves automatically and would overwrite what the agent writes. Then give the agent this command, run from the MEETC#TE folder, with the path to the character's folder or its `character.json`.
 
 ```bash
 uv run --locked python -m meetcute_designer.mcp --project "$HOME/Documents/MEETC#TE/Mira"

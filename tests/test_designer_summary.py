@@ -15,7 +15,7 @@ class SummaryTests(unittest.TestCase):
         for expected in ("Name: Mira", "Tagline: Keeps bees", "Birthday: Summer 14", "Storyline brief",
                          "Conversations (1 line)", "Introduction: Hello! It's lovely to meet you.",
                          "Gifts: love: Acorn", "Daily routine (1 stop)", "600 Town",
-                         "Heart events (4)", "2 hearts · A shared interest · outline · Town",
+                         "Heart events (4)", "2 hearts · A shared interest · heart · draft (readiness: blocked) · Town",
                          "Places you designed: 0", "Artwork: portrait no · sprite no"):
             self.assertIn(expected, text)
 

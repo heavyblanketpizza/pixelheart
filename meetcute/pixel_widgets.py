@@ -474,7 +474,8 @@ class PortraitFrame(QFrame):
                             target_px,
                             target_px,
                             Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.FastTransformation,
+                            Qt.TransformationMode.SmoothTransformation if frame > max(64, target_px)
+                            else Qt.TransformationMode.FastTransformation,
                         )
                         scaled.setDevicePixelRatio(dpr)
                         if len(_PORTRAIT_CACHE) >= 64:

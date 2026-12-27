@@ -22,8 +22,11 @@ from meetcute.game_connection import game_connection, reset_game_connection
 from meetcute.new_character import NewCharacterDialog
 from meetcute.welcome_page import CharacterCard, MAX_CARDS
 from meetcute_core.life import new_life_record
-from meetcute_core.projects import load_project, new_project, save_project
+from meetcute_core.projects import new_project, save_project
+from meetcute_core.story import DialogueAnchor
 from meetcute_core.world import new_location
+from meetcute_designer.context import WorkspaceContext, build_story_anchor
+from tests.designer_support import ScriptedProvider, text_reply
 from tests.qt_support import QtTestCase
 from tests.test_game_install import fake_game
 
@@ -38,7 +41,6 @@ class ShellUpgradesTests(QtTestCase):
         self.settings = QSettings(str(self.folder / "settings.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=self.settings))
         self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=self.settings))
-        self.enterContext(patch("meetcute.story_page.EventsPage.update_scene_preview"))
         self.library = self.folder / "MEETC#TE"
         self.projects = self.folder / "projects"
         self.enterContext(patch.dict(os.environ, {
@@ -186,7 +188,7 @@ class ShellUpgradesTests(QtTestCase):
         self.assertEqual(fake.saves, 1)
         self.assertFalse(fake.dirty)
 
-    def test_undo_redo_refreshes_overview_and_sidebar_hearts_and_manual_save_keeps_history(self):
+    def test_undo_redo_refreshes_overview_and_sidebar_steps_and_manual_save_keeps_history(self):
         window = self.make_window()
         path = self.folder / "Mira" / "character.json"
         self.assertTrue(window.save_to(path))
@@ -199,8 +201,8 @@ class ShellUpgradesTests(QtTestCase):
         self.assertEqual(window.save_state.property("state"), "saving")
         window._progress_timer.timeout.emit()
         self.assertIs(window.navigation.item(SECTION_INDEX["identity"]).data(PROGRESS_ROLE), True)
-        self.assertEqual(window.overview.meter.filled(), 1)
-        self.assertEqual(window.sidebar_character_hearts.text(), "1/8 ♥")
+        self.assertIn("1 of 8 steps complete", window.overview.steps_text.text())
+        self.assertEqual(window.sidebar_progress.text(), "1/8 steps")
 
         # Manual Ctrl+S with default autosave saves and preserves undo history + shows status feedback
         self.assertTrue(window.save())
@@ -208,19 +210,19 @@ class ShellUpgradesTests(QtTestCase):
         self.assertIn("All changes saved", window.statusBar().currentMessage())
         self.assertTrue(window.project_history.history.can_undo)
 
-        # Undo immediately updates Overview and sidebar hearts back to 0
+        # Undo immediately updates Overview and sidebar steps back to 0
         self.assertTrue(window.project_history.undo())
         self.assertIs(window.navigation.item(SECTION_INDEX["identity"]).data(PROGRESS_ROLE), False)
-        self.assertEqual(window.overview.meter.filled(), 0)
-        self.assertEqual(window.sidebar_character_hearts.text(), "0/8 ♥")
+        self.assertIn("0 of 8 steps complete", window.overview.steps_text.text())
+        self.assertEqual(window.sidebar_progress.text(), "0/8 steps")
 
         # Redo brings them back immediately
         self.assertTrue(window.project_history.redo())
         self.assertIs(window.navigation.item(SECTION_INDEX["identity"]).data(PROGRESS_ROLE), True)
-        self.assertEqual(window.overview.meter.filled(), 1)
-        self.assertEqual(window.sidebar_character_hearts.text(), "1/8 ♥")
+        self.assertIn("1 of 8 steps complete", window.overview.steps_text.text())
+        self.assertEqual(window.sidebar_progress.text(), "1/8 steps")
 
-    def test_broken_artwork_does_not_earn_a_heart_and_overview_blockers_stay_visible(self):
+    def test_broken_artwork_does_not_complete_a_step_and_overview_blockers_stay_visible(self):
         window = self.make_window()
         path = self.folder / "ArtCheck" / "character.json"
         self.assertTrue(window.save_to(path))
@@ -408,13 +410,13 @@ class ShellUpgradesTests(QtTestCase):
         from PySide6.QtWidgets import QListWidgetItem
         window = self.make_window()
 
-        self.assertFalse(window.gifts.reactions_toggle.isChecked())
+        self.assertFalse(hasattr(window.gifts, "reactions_toggle"))
         item = QListWidgetItem()
         item.setData(Qt.ItemDataRole.UserRole, {"field": "gifts.reactions.love", "level": "error", "message": "Invalid slash"})
         window.export_page.open_issue(item)
-        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["gifts"])
-        self.assertTrue(window.gifts.reactions_toggle.isChecked())
-        self.assertFalse(window.gifts.reactions_panel.isHidden())
+        self.assertEqual(window.navigation.currentRow(), SECTION_INDEX["dialogue"])
+        self.assertEqual(window.dialogue_tabs.currentIndex(), window.gift_reactions_tab)
+        self.assertIn("Love", window.gift_reactions.title.text())
 
         game_dir = fake_game(self.folder / "OldCPGame", smapi=True, cp_version="1.0.0")
         game_connection().set_folder(game_dir)
@@ -428,7 +430,6 @@ class ShellUpgradesTests(QtTestCase):
     def test_zero_runtime_warnings_clean_show_home_and_close_lifecycle(self):
         import warnings
         from types import SimpleNamespace
-        from PySide6.QtCore import QEvent
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -572,6 +573,125 @@ class ShellUpgradesTests(QtTestCase):
             self.assertTrue(ctrl2.enabled)
             ctrl2.set_enabled(False)
             self.assertFalse(ctrl2.enabled)
+
+    def test_workspace_context_tracks_story_steps_and_all_sibling_sections(self):
+        window = self.make_window()
+
+        window.open_section("overview")
+        ctx = window.workspace_context()
+        self.assertIsInstance(ctx, WorkspaceContext)
+        self.assertEqual((ctx.section, ctx.subtab, ctx.game_connected), ("overview", "", False))
+
+        window.open_section("dialogue")
+        window.dialogue_tabs.setCurrentIndex(2)
+        self.assertEqual((window.workspace_context().section, window.workspace_context().subtab), ("dialogue", "marriage"))
+
+        window.open_section("schedule")
+        window.routine.set_mode("festivals")
+        self.assertEqual((window.workspace_context().section, window.workspace_context().subtab), ("schedule", "festivals"))
+        window.routine.set_mode("special")
+        self.assertEqual(window.workspace_context().subtab, "special")
+
+        window.open_section("artwork")
+        window.artwork.select_appearance("winter")
+        self.assertEqual((window.workspace_context().section, window.workspace_context().subtab), ("artwork", "winter"))
+
+        window.open_section("home")
+        window.world.room_switch.setCurrentIndex(1)
+        self.assertEqual((window.workspace_context().section, window.workspace_context().subtab), ("home", "spouse_room"))
+
+        window.open_section("export")
+        window.export_page.tabs.setCurrentIndex(1)
+        self.assertEqual((window.workspace_context().section, window.workspace_context().subtab), ("export", "playtest"))
+
+        # Story section delegates to HeartEventsStudioPage.workspace_context() and fills game_connected
+        window.open_section("story")
+        ev = window.story.events()[0]
+        window.story.open_event(ev.id)
+        for step_idx in range(5):
+            window.story.set_current_step(step_idx)
+            s_ctx = window.workspace_context()
+            self.assertEqual(s_ctx.section, "story")
+            self.assertEqual(s_ctx.view_mode, "studio")
+            self.assertEqual(s_ctx.event_id, ev.id)
+            self.assertEqual(s_ctx.current_step, step_idx + 1)
+            self.assertFalse(s_ctx.game_connected)
+
+        game_dir = fake_game(self.folder / "CtxGame")
+        game_connection().set_folder(game_dir)
+        self.assertTrue(window.workspace_context().game_connected)
+
+    def test_open_designer_with_prompt_and_zero_jank_refresh_from_external_edit(self):
+        window = self.make_window()
+        window.designer.inline = True
+        provider = ScriptedProvider([text_reply("Updated!")])
+        window.designer.set_provider(provider)
+
+        # open_designer_with_prompt(send=False) pre-fills without sending; send=True sends immediately
+        window.open_designer_with_prompt("Draft a rainy pier scene.", send=False)
+        self.assertFalse(window.designer.isHidden())
+        self.assertEqual(window.designer.input.toPlainText(), "Draft a rainy pier scene.")
+        self.assertEqual(len(provider.calls), 0)
+
+        window.open_designer_with_prompt("Polish line one.", send=True)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(window.designer.input.toPlainText(), "")
+
+        # Zero-jank external edit preserves current step, selected beat, map key, and skips fit_to_frame
+        window.open_section("story")
+        ev = window.story.events()[0]
+        window.story.open_event(ev.id)
+        window.story.set_current_step(3)  # Step 4: Action & animation
+        prev_map_key = window.story._loaded_map_key
+        self.assertIsNotNone(prev_map_key)
+        target_beat = ev.scenes[0].beats[0]
+
+        updated = deepcopy(window.project_snapshot())
+        edited_events = list(updated["character"]["events"])
+        target_ev_dict = next(e for e in edited_events if e.get("id") == ev.id)
+        target_ev_dict["scenes"][0]["beats"][0]["anchor"]["text"] = "Listen to the rain on the pier."
+        receipt = {
+            "section": "story",
+            "title": "Updated Heart events",
+            "detail": "Updated dialogue line",
+            "event_id": ev.id,
+            "beat_id": target_beat.id,
+            "step": 3,
+            "anchor": build_story_anchor(ev.id, step=3, cut_index=0, beat_id=target_beat.id),
+        }
+
+        before_undo = window.project_history.history.undo_count
+        with patch.object(window.story, "refresh_from_external_edit", wraps=window.story.refresh_from_external_edit) as spy_refresh, \
+             patch.object(window.story, "_load_studio_artwork", wraps=window.story._load_studio_artwork) as spy_art, \
+             patch.object(window.story.stage_canvas, "load_map_async") as spy_load_map_async, \
+             patch.object(window.story.stage_canvas, "fit_to_frame") as spy_fit:
+            window.apply_designer_change(updated, receipt)
+            spy_refresh.assert_called_once()
+            self.assertEqual(spy_refresh.call_args.kwargs.get("receipt"), receipt)
+            spy_art.assert_not_called()
+            spy_load_map_async.assert_not_called()
+            spy_fit.assert_not_called()
+
+        self.assertEqual(window.story._loaded_map_key, prev_map_key)
+
+        # Direct set_project(..., from_history=True) also skips disk artwork & map reloads on text-only edits
+        with patch.object(window.story, "_load_studio_artwork", wraps=window.story._load_studio_artwork) as spy_art_hist, \
+             patch.object(window.story.stage_canvas, "load_map_async") as spy_map_hist:
+            window.story.set_project(updated, from_history=True)
+            spy_art_hist.assert_not_called()
+            spy_map_hist.assert_not_called()
+
+        # Step was NOT yanked from Step 4, beat highlight pulsed, and Undo reverts in 1 step
+        self.assertEqual(window.story._current_step, 3)
+        self.assertEqual(window.story.storyboard._highlighted_beat_id, target_beat.id)
+        self.assertEqual(window.project_history.history.undo_count, before_undo + 1)
+        cur_ev = window.story.current_event()
+        self.assertIsInstance(cur_ev.scenes[0].beats[0].anchor, DialogueAnchor)
+        self.assertEqual(cur_ev.scenes[0].beats[0].anchor.text, "Listen to the rain on the pier.")
+
+        self.assertTrue(window.project_history.undo())
+        reverted_ev = window.story.current_event()
+        self.assertNotEqual(reverted_ev.scenes[0].beats[0].anchor.text, "Listen to the rain on the pier.")
 
 
 if __name__ == "__main__":

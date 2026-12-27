@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from meetcute.editors import IdentityPage, SchedulePage
 from meetcute.life_page import LifePage
-from meetcute.story_page import StoryPage
+from meetcute.romance_page import RomancePage
 from meetcute.world_page import WorldPage
 from meetcute_core.interiors import new_interior, floor_cells
 from meetcute_core.projects import new_project, save_project, load_project
@@ -346,16 +346,15 @@ class InteriorWorldPageTests(QtTestCase):
         self.window.life.window = self.window
         self.extra_widgets.extend(self.window.life.editors.values())
         self.window.life.load(character)
-        self.window.story = StoryPage(self.window)
+        self.window.story = RomancePage(self.window)
         self.extra_widgets.append(self.window.story)
-        self.window.events = self.window.story.events
         self.window.story.load(character)
 
-        self.assertNotEqual(self.window.document["character"]["events"], character["events"])
+        self.assertNotEqual(self.window.document["character"]["events"], self.window.story.dump()["events"])
         self.accept_design(design)
         for snapshot in (self.window.document["character"], {
                 "schedule": self.window.schedule.dump(), "life": self.window.life.dump(),
-                "events": self.window.events.dump()}):
+                "events": self.window.story.dump()["events"]}):
             self.assertEqual((snapshot["schedule"][0]["x"], snapshot["schedule"][0]["y"]), (9, 8))
             self.assertEqual(snapshot["schedule"][0]["custom"], "keep")
             self.assertEqual(snapshot["schedule"][1], character["schedule"][1])
@@ -363,11 +362,10 @@ class InteriorWorldPageTests(QtTestCase):
             self.assertEqual((stop["x"], stop["y"]), (9, 8))
             self.assertEqual(snapshot["life"]["routines"][0]["custom"], "keep")
             scene = snapshot["events"][0]
-            self.assertEqual((scene["story"]["actors"][0]["x"], scene["story"]["actors"][0]["y"]), (10, 9))
-            self.assertEqual(scene["story"]["actors"][0]["custom"], "keep")
-            self.assertEqual(scene["story"]["beats"], [beat])
-            self.assertEqual(scene["story"]["stage"], "ready")
-            self.assertEqual(scene["custom"], "keep")
+            self.assertEqual(scene["schema_version"], 2)
+            self.assertEqual((scene["scenes"][0]["actors"][0]["x"], scene["scenes"][0]["actors"][0]["y"]), (10, 9))
+            self.assertEqual(scene["status"], "ready")
+            self.assertEqual(scene["extra"]["top_extensions"]["custom"], "keep")
         self.assertIn("Room moved: review scene blocking and walking routes.", self.page.interior_notice.text())
         self.assertFalse(self.page.interior_notice.isHidden())
 

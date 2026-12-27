@@ -10,7 +10,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, Qt
-from PySide6.QtTest import QSignalSpy
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
 
 from meetcute.app import MainWindow
@@ -52,7 +52,7 @@ class GiftDefaultsDesktopTests(QtTestCase):
 
     def ids(self, taste, page=None):
         page = page or self.page
-        target = page.lists[taste]
+        target = page.groups[taste]
         return [page.key(target.item(row).data(Qt.ItemDataRole.UserRole))
                 for row in range(target.count())]
 
@@ -66,7 +66,10 @@ class GiftDefaultsDesktopTests(QtTestCase):
         page = window.gifts
         before = deepcopy(window.document)
         changes = QSignalSpy(page.changed)
-        self.assertTrue(page.show_game_defaults.isChecked())
+        self.assertEqual({key: group.count() for key, group in page.groups.items()},
+                         {"love": 5, "like": 151, "neutral": 82, "dislike": 307, "hate": 91})
+        self.assertCountEqual([key for taste in page.groups for key in self.ids(taste, page)],
+                              list(page.game_defaults))
         self.assert_baseline(page)
         self.assertEqual(page.dump(), {taste: [] for taste in TASTES})
         self.assertFalse(window.dirty)
@@ -83,7 +86,8 @@ class GiftDefaultsDesktopTests(QtTestCase):
         for taste in TASTES:
             with self.subTest(taste=taste):
                 self.assertFalse(excluded & set(self.ids(taste)))
-        self.assertTrue({"791", "MysteryBox", "GoldenMysteryBox", "Book_Horse", "StardropTea"} <= library_ids)
+        self.assertTrue({"791", "MysteryBox", "GoldenMysteryBox", "Book_Horse"} <= self.page.effective_memberships().keys())
+        self.assertNotIn("StardropTea", library_ids)
         self.assertIn("791", self.ids("hate"))
         self.assertFalse(self.page.assign_items(["(O)930"], "love"))
         self.assertEqual(self.page.dump(), {taste: [] for taste in TASTES})
@@ -122,17 +126,81 @@ class GiftDefaultsDesktopTests(QtTestCase):
         self.assertEqual(self.page.dump(), {taste: [] for taste in TASTES})
         self.assertEqual(changes.count(), 2)
 
-    def test_show_defaults_toggle_preserves_personal_items_metadata_and_clean_state(self):
-        self.page.load({"love": ["Coffee"], "extension": {"keep": [1, 2]}})
-        before = deepcopy(self.page.dump())
-        changes = QSignalSpy(self.page.changed)
-        self.page.show_game_defaults.setChecked(False)
+    def test_acorn_has_exactly_one_home_across_moves_reset_undo_and_filters(self):
+        page = self.page
+
+        def assert_home(taste):
+            self.assertEqual([t for t in page.groups if "309" in self.ids(t)], [taste])
+            self.assertEqual(page.effective_memberships()["309"], taste)
+            self.assertIs(page.active_list, page.groups[taste])
+            self.assertEqual(page.active_list.selected_values(), ["(O)309"])
+
+        page.search.setText("Acorn")
+        assert_home("dislike")
+        self.assertTrue(page.reset_button.isHidden())
+        page.taste_buttons["love"].click()
+        assert_home("love")
+        self.assertEqual(page.reset_button.text(), "Reset to Dislike")
+        QTest.keyClick(page.lists["love"], Qt.Key.Key_0)
+        assert_home("neutral")
+        self.assertEqual(page.dump()["neutral"], ["(O)309"])
+        page.reset_button.click()
+        assert_home("dislike")
+        self.assertNotIn("neutral", page.dump())
+        page.undo_button.click()
+        assert_home("neutral")
+        page.search.clear()
+        assert_home("neutral")
+        self.assertEqual(sum(group.count() for group in page.groups.values()), 636)
+
+    def test_special_item_is_searchable_but_cannot_be_assigned(self):
+        page = self.page
+        page.search.setText("Stardrop Tea")
+        self.assertIn("Stardrop Tea", page.special_notice.text())
+        self.assertFalse(page.special_notice.isHidden())
+        self.assertFalse(any(group.count() for group in page.groups.values()))
+        self.assertFalse(page.assign_items(["StardropTea", "309"], "love"))
+        self.assertEqual(page.memberships(), {})
+        page.load({"love": ["(O)StardropTea"]})
+        self.assertEqual(page.dump()["love"], ["(O)StardropTea"])
+        self.assertTrue(page.special_notice.isHidden())
+        self.assertFalse(page.assign_items(["StardropTea"], "like"))
+        self.assertTrue(page.assign_items(["StardropTea"], None))
+        self.assertFalse(page.special_notice.isHidden())
+
+    def test_new_project_resets_search_selection_zoom_and_preset_without_editing(self):
+        page = self.page
+        page.search.setText("Acorn")
+        page.filter.setCurrentIndex(page.filter.findText("Seeds"))
+        page.expand_group("dislike")
+        page.show_presets()
+        page.preset_picker.setCurrentIndex(page.preset_picker.findData("miner"))
+        changes = QSignalSpy(page.changed)
+        page.reset_view()
+        self.assertIs(page.pages.currentWidget(), page.board)
+        self.assertEqual(page.search.text(), "")
+        self.assertEqual(page.filter.currentIndex(), 0)
+        self.assertIsNone(page.expanded)
+        self.assertIsNone(page.active_list)
+        self.assertEqual(page.preset_picker.currentData(), "everyday")
+        self.assertEqual(sum(group.count() for group in page.groups.values()), 636)
+        self.assertEqual(changes.count(), 0)
+
+    def test_search_selects_exactly_one_match_and_clears_stale_selections(self):
+        page = self.page
+        page.load({"love": ["Coffee"], "extension": {"keep": [1, 2]}})
+        before = deepcopy(page.dump())
+        changes = QSignalSpy(page.changed)
+        page.search.setText("395")
         self.assertEqual(self.ids("love"), ["395"])
-        self.assertTrue(all(not self.ids(taste) for taste in TASTES if taste != "love"))
-        self.page.show_game_defaults.setChecked(True)
-        self.assertIn("74", self.ids("love"))
-        self.assertNotIn("395", self.ids("like"))
-        self.assertEqual(self.page.dump(), before)
+        self.assertIs(page.active_list, page.lists["love"])
+        page.search.setText("missing gift")
+        self.assertIsNone(page.active_list)
+        self.assertTrue(all(not choice.isEnabled() for choice in page.taste_buttons.values()))
+        page.search.setText("Bait")
+        self.assertEqual(page.title("685"), "Bait")
+        self.assertEqual(page.title("SpecificBait"), "Targeted Bait")
+        self.assertEqual(page.dump(), before)
         self.assertEqual(changes.count(), 0)
 
     def test_preset_changes_inherited_tastes_but_keeps_authored_choices_and_undo(self):
@@ -143,7 +211,7 @@ class GiftDefaultsDesktopTests(QtTestCase):
         self.assertNotIn("395", self.ids("like"))
         self.assertIn("72", self.ids("hate"))
         self.assertNotIn("72", self.ids("love"))
-        self.page.undo_preset()
+        self.page.undo()
         self.assertEqual(self.page.dump(), before)
         self.assertIn("395", self.ids("like"))
         self.assertIn("72", self.ids("hate"))

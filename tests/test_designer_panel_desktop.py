@@ -10,22 +10,32 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, Qt, QUrl
 from PySide6.QtGui import QKeyEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QGridLayout, QLabel, QLineEdit
 
 from meetcute.app import MainWindow, SECTION_INDEX
 from meetcute.designer_config import PANEL_VISIBLE_KEY, load_designer_config, save_designer_config
-from meetcute.designer_panel import WindowDocumentPort, render_markdown
+from meetcute.designer_panel import (
+    TOOL_ACTIVITY,
+    WindowDocumentPort,
+    _receipt_html,
+    contextual_prompt_chips,
+    render_markdown,
+)
 from meetcute.game_import import game_import_settings
 from meetcute import designer_setup
 from meetcute.designer_setup import DesignerSetupDialog
+from meetcute_core.event_assets import EventAssetPack, EventOutfit, serialize_event_assets
 from meetcute_core.projects import new_project
 from meetcute.skin import set_easy_read
 from meetcute.theme import apply_theme
 from meetcute_designer.config import DesignerConfig
+from meetcute_designer.context import WorkspaceContext
 from meetcute_designer.google_provider import GoogleProvider
 from meetcute_designer.providers import STREAM_RESET, ProviderError, Reply, ToolCall
 from meetcute_designer.session import PortClosed
 from tests.designer_support import NULL_IDENTITY, ScriptedProvider, text_reply, tool_reply
+from tests.test_designer_artwork_session import scripted_images
 from tests.qt_support import QtTestCase
 
 
@@ -37,7 +47,7 @@ class SetupDialogTests(QtTestCase):
     def test_values_follow_fields_and_url_rules(self):
         dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({}), inline=True)
         dialog.provider_buttons["local"].setChecked(True)
-        dialog.local_model.setText("qwen")
+        dialog.forms["local"].model.setCurrentText("qwen")
         dialog.local_url.setText("http://192.168.1.5:11434/v1/")
         self.assertEqual(dialog.values()["designer/provider"], "local")
         self.assertEqual(dialog.values()["designer/local_base_url"], "http://192.168.1.5:11434/v1")
@@ -46,7 +56,7 @@ class SetupDialogTests(QtTestCase):
         dialog.local_url.setText("ftp://x")
         dialog.accept()
         self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
-        self.assertEqual(dialog.anthropic_key.echoMode(), QLineEdit.EchoMode.Password)
+        self.assertEqual(dialog.forms["anthropic"].key.echoMode(), QLineEdit.EchoMode.Password)
 
     def test_local_copy_points_at_llama_cpp_and_mlx(self):
         dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({}), inline=True)
@@ -60,11 +70,11 @@ class SetupDialogTests(QtTestCase):
     def test_closing_the_dialog_mid_check_lets_the_check_finish(self):
         dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({"designer/provider": "local", "designer/local_model": "qwen"}))
 
-        def slow_check():
+        def slow_check(_config):
             time.sleep(0.4)
-            return "ok"
+            return {"qwen": None}
 
-        with patch("meetcute.designer_setup.make_provider", return_value=SimpleNamespace(check=slow_check)):
+        with patch("meetcute.designer_setup.discover_models", side_effect=slow_check):
             dialog.run_check()
             dialog.done(0)
             dialog.deleteLater()
@@ -76,11 +86,11 @@ class SetupDialogTests(QtTestCase):
 
     def test_check_reports_provider_result(self):
         dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({"designer/provider": "local", "designer/local_model": "qwen"}), inline=True)
-        with patch("meetcute.designer_setup.make_provider", return_value=SimpleNamespace(check=lambda: "Connected · 2 models available")):
+        with patch("meetcute.designer_setup.discover_models", return_value={"qwen": None, "llama": None}):
             dialog.run_check()
-        self.assertEqual(dialog.check_result.text(), "Connected · 2 models available")
+        self.assertEqual(dialog.check_result.text(), "2 models available")
         self.assertEqual(dialog.check_result.property("tone"), "success")
-        with patch("meetcute.designer_setup.make_provider", side_effect=ProviderError("not_running", "Nothing is answering")):
+        with patch("meetcute.designer_setup.discover_models", side_effect=ProviderError("not_running", "Nothing is answering")):
             dialog.run_check()
         self.assertEqual(dialog.check_result.text(), "Nothing is answering")
         self.assertEqual(dialog.check_result.property("tone"), "error")
@@ -90,8 +100,8 @@ class SetupDialogTests(QtTestCase):
             dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({}), inline=True)
             # Google Gemini 4 Neon (XHIGH) is selected by default
             self.assertEqual(dialog.selected_provider(), "google")
-            self.assertEqual(dialog.google_model.currentText(), "gemini-4-neon")
-            self.assertEqual(dialog.google_thinking.currentData(), "XHIGH")
+            self.assertEqual(dialog.forms["google"].model.currentText(), "gemini-4-neon")
+            self.assertEqual(dialog.forms["google"].thinking.currentData(), "XHIGH")
             self.assertFalse(dialog.notice.isHidden())
             self.assertFalse(dialog.check_row.isHidden())
             # Blank Google key refuses Save with a clear error when env var is absent
@@ -104,7 +114,7 @@ class SetupDialogTests(QtTestCase):
             self.assertTrue(dialog.check_row.isHidden())
             off_height = dialog.sizeHint().height()
 
-            # Local with blank model refuses Save, but allows Test connection to discover & populate models
+            # Local with blank model refuses Save, but Refresh models can populate it.
             dialog.provider_buttons["local"].setChecked(True)
             self.assertFalse(dialog.notice.isHidden())
             self.assertFalse(dialog.check_row.isHidden())
@@ -113,16 +123,16 @@ class SetupDialogTests(QtTestCase):
             self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
             self.assertFalse(dialog.url_notice.isHidden())
 
-            with patch("meetcute.designer_setup.LocalServerProvider.check_details",
-                       return_value=("Connected · 2 models available", ["qwen-7b", "llama-8b"])):
+            with patch("meetcute.designer_setup.discover_models",
+                       return_value={"qwen-7b": None, "llama-8b": None}):
                 dialog.run_check()
             self.assertEqual(dialog.check_result.property("tone"), "success")
-            self.assertEqual(dialog.local_model.text(), "qwen-7b")
-            self.assertFalse(dialog.discovered_models.isHidden())
-            self.assertEqual([dialog.discovered_models.itemText(i) for i in range(dialog.discovered_models.count())],
+            self.assertEqual(dialog.forms["local"].model.currentText(), "qwen-7b")
+            self.assertFalse(dialog.forms["local"].model.isHidden())
+            self.assertEqual([dialog.forms["local"].model.itemText(i) for i in range(dialog.forms["local"].model.count())],
                              ["qwen-7b", "llama-8b"])
-            dialog.discovered_models.setCurrentIndex(1)
-            self.assertEqual(dialog.local_model.text(), "llama-8b")
+            dialog.forms["local"].model.setCurrentIndex(1)
+            self.assertEqual(dialog.forms["local"].model.currentText(), "llama-8b")
 
             # Stale check result from earlier provider is ignored
             stale_gen = dialog._check_generation
@@ -131,18 +141,18 @@ class SetupDialogTests(QtTestCase):
             self.assertEqual(dialog.check_result.text(), "")
 
             # Show/Hide toggle reveals and hides API key
-            self.assertEqual(dialog.anthropic_key.echoMode(), QLineEdit.EchoMode.Password)
-            dialog.anthropic_key_toggle.click()
-            self.assertEqual(dialog.anthropic_key.echoMode(), QLineEdit.EchoMode.Normal)
-            dialog.anthropic_key_toggle.click()
-            self.assertEqual(dialog.anthropic_key.echoMode(), QLineEdit.EchoMode.Password)
+            self.assertEqual(dialog.forms["anthropic"].key.echoMode(), QLineEdit.EchoMode.Password)
+            dialog.forms["anthropic"].toggle.click()
+            self.assertEqual(dialog.forms["anthropic"].key.echoMode(), QLineEdit.EchoMode.Normal)
+            dialog.forms["anthropic"].toggle.click()
+            self.assertEqual(dialog.forms["anthropic"].key.echoMode(), QLineEdit.EchoMode.Password)
 
     def test_google_env_var_detection_and_default_accept(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "AIza-env-test"}, clear=True):
             dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({}), inline=True)
             self.assertEqual(dialog.selected_provider(), "google")
-            self.assertIn("GEMINI_API_KEY", dialog.google_env_hint.text())
-            self.assertEqual(dialog.google_env_hint.property("tone"), "success")
+            self.assertIn("GEMINI_API_KEY", dialog.forms["google"].env_hint.text())
+            self.assertEqual(dialog.forms["google"].env_hint.property("tone"), "success")
             self.assertEqual(dialog.values()["designer/google_model"], "gemini-4-neon")
             self.assertEqual(dialog.values()["designer/google_thinking_level"], "XHIGH")
             dialog.accept()
@@ -151,10 +161,104 @@ class SetupDialogTests(QtTestCase):
     def test_anthropic_env_var_detection(self):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test-key"}):
             dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({"designer/provider": "anthropic"}), inline=True)
-            self.assertIn("detected", dialog.anthropic_env_hint.text().lower())
-            self.assertEqual(dialog.anthropic_env_hint.property("tone"), "success")
+            self.assertIn("detected", dialog.forms["anthropic"].env_hint.text().lower())
+            self.assertEqual(dialog.forms["anthropic"].env_hint.property("tone"), "success")
 
-    def test_provider_radios_use_2x2_grid_and_page_dict_without_easy_read_overflow(self):
+    def test_model_refresh_on_show_and_key_change_preserves_selection_and_rejects_old_results(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "from-env"}, clear=True), patch(
+            "meetcute.designer_setup.discover_models", return_value={"new-model": ("AUTO", "NEW"), "plain": ("AUTO",)}
+        ) as discover:
+            dialog = DesignerSetupDialog(None, DesignerConfig(provider="openai", openai_model="private-id"))
+            self.addCleanup(dialog.close)
+            self.assertIn("OPENAI_API_KEY", dialog.forms["openai"].env_hint.text())
+            self.assertEqual(dialog.values()["designer/openai_api_key"], "")
+            dialog.show()
+            form = dialog.forms["openai"]
+            self.wait_until(lambda: form.model.count() == 2 and dialog.check_button.isEnabled())
+            self.assertEqual(discover.call_count, 1)
+            self.assertEqual(form.model.currentText(), "private-id")
+            self.assertIn("isn’t listed", dialog.check_result.text())
+            form.model.setCurrentIndex(0)
+            self.assertNotIn("isn’t listed", dialog.check_result.text())
+            self.assertEqual(form.thinking.currentData(), "AUTO")
+            self.assertEqual(form.thinking.itemData(1), "NEW")
+            form.thinking.setCurrentIndex(1)
+            form.model.setCurrentIndex(1)
+            self.assertTrue(form.thinking.isHidden())
+            self.assertEqual(dialog.values()["designer/openai_thinking_level"], "AUTO")
+            form.model.setCurrentIndex(0)
+            self.assertEqual(form.thinking.currentData(), "NEW")
+
+            old = dialog._check_generation
+            form.key.setText("key-part")
+            form.key.setText("key-replacement")
+            dialog._on_check_result(old, "Old models", True, {"wrong-account": ("AUTO",)})
+            self.assertEqual(form.model.count(), 0)
+            discover.return_value = {"new-model": ("AUTO", "OTHER")}
+            self.wait_until(lambda: form.model.count() == 1 and dialog.check_button.isEnabled())
+            self.assertEqual(discover.call_count, 2)
+            self.assertEqual(discover.call_args.args[0].api_key, "key-replacement")
+            self.assertEqual(form.model.currentText(), "new-model")
+            self.assertEqual(form.thinking.currentData(), "AUTO")
+            self.assertEqual(form.thinking.itemData(1), "OTHER")
+            dialog.close()
+
+    def test_new_cloud_providers_require_their_own_keys_and_keep_manual_ids_on_failure(self):
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "meetcute.designer_setup.discover_models", side_effect=ProviderError("offline", "Offline")
+        ):
+            dialog = DesignerSetupDialog(None, DesignerConfig(google_api_key="unrelated"), inline=True)
+            for provider in ("openai", "openrouter"):
+                dialog.provider_buttons[provider].setChecked(True)
+                form = dialog.forms[provider]
+                self.assertFalse(form.key.text())
+                self.assertEqual(form.key.echoMode(), QLineEdit.EchoMode.Password)
+                dialog.accept()
+                self.assertIn("API key", dialog.url_notice.text())
+                form.key.setText(provider + "-key")
+                dialog.accept()
+                self.assertIn("model", dialog.url_notice.text())
+                form.model.setCurrentText("private/name")
+                dialog.run_check()
+                self.assertEqual(dialog.check_result.text(), "Offline")
+                self.assertEqual(dialog.values()[f"designer/{provider}_model"], "private/name")
+            dialog.accept()
+            self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+            self.assertEqual(dialog.values()["designer/openai_api_key"], "openai-key")
+            self.assertEqual(dialog.values()["designer/openrouter_api_key"], "openrouter-key")
+
+    def test_model_metadata_takes_precedence_and_round_trips_only_for_the_selected_id(self):
+        dialog = DesignerSetupDialog(None, DesignerConfig(google_api_key="fake"), inline=True)
+        google = dialog.forms["google"]
+        with patch("meetcute.designer_setup.discover_models", return_value={
+                "gemini-4-neon": ("AUTO", "FUTURE"), "gemini-new": ("AUTO",)}):
+            dialog.run_check()
+        self.assertEqual(google.thinking.currentData(), "AUTO")
+        google.thinking.setCurrentIndex(1)
+        saved = DesignerConfig.from_mapping(dialog.values())
+        self.assertEqual(saved.google_thinking_level, "FUTURE")
+        self.assertEqual(saved.thinking_options, ("AUTO", "FUTURE"))
+        google.model.setCurrentText("gemini-new")
+        self.assertTrue(google.thinking.isHidden())
+        google.model.setCurrentText("manual")
+        self.assertEqual(dialog.values()["designer/google_thinking_options"], "")
+        self.assertEqual(dialog.values()["designer/google_thinking_level"], "AUTO")
+        dialog.reject()
+
+    def test_no_automatic_lookup_for_off_missing_key_or_changed_server_address(self):
+        with patch.dict(os.environ, {}, clear=True):
+            dialog = DesignerSetupDialog(None, DesignerConfig(provider="off", local_api_key="saved"))
+            dialog.show()
+            self.assertFalse(dialog._refresh_timer.isActive())
+            dialog.provider_buttons["openai"].setChecked(True)
+            self.assertFalse(dialog._refresh_timer.isActive())
+            dialog.provider_buttons["local"].setChecked(True)
+            self.assertTrue(dialog._refresh_timer.isActive())
+            dialog.local_url.setText("https://new-host.example/v1")
+            self.assertFalse(dialog._refresh_timer.isActive())
+            dialog.close()
+
+    def test_provider_radios_use_3x2_grid_and_page_dict_without_easy_read_overflow(self):
         set_easy_read(True)
         apply_theme(self.application)
         try:
@@ -163,12 +267,14 @@ class SetupDialogTests(QtTestCase):
             self.application.processEvents()
             grids = [item.layout() for i in range(dialog.layout().count())
                      if (item := dialog.layout().itemAt(i)) is not None and isinstance(item.layout(), QGridLayout)]
-            self.assertTrue(grids, "expected 2x2 QGridLayout for provider radios")
+            self.assertTrue(grids, "expected 3x2 QGridLayout for provider radios")
             grid = grids[0]
             self.assertIs(grid.itemAtPosition(0, 0).widget(), dialog.provider_buttons["google"])
             self.assertIs(grid.itemAtPosition(0, 1).widget(), dialog.provider_buttons["anthropic"])
-            self.assertIs(grid.itemAtPosition(1, 0).widget(), dialog.provider_buttons["local"])
-            self.assertIs(grid.itemAtPosition(1, 1).widget(), dialog.provider_buttons["off"])
+            self.assertIs(grid.itemAtPosition(1, 0).widget(), dialog.provider_buttons["openai"])
+            self.assertIs(grid.itemAtPosition(1, 1).widget(), dialog.provider_buttons["openrouter"])
+            self.assertIs(grid.itemAtPosition(2, 0).widget(), dialog.provider_buttons["local"])
+            self.assertIs(grid.itemAtPosition(2, 1).widget(), dialog.provider_buttons["off"])
             for key, radio in dialog.provider_buttons.items():
                 radio.setChecked(True)
                 self.application.processEvents()
@@ -182,11 +288,11 @@ class SetupDialogTests(QtTestCase):
     def test_wait_for_checks_uses_single_shared_deadline_and_deleted_dialog_slots_are_safe(self):
         dialog = DesignerSetupDialog(None, DesignerConfig.from_mapping({"designer/provider": "local", "designer/local_model": "qwen"}))
 
-        def slow_check():
+        def slow_check(_config):
             time.sleep(0.55)
-            return "ok"
+            return {"qwen": None}
 
-        with patch("meetcute.designer_setup.make_provider", return_value=SimpleNamespace(check=slow_check)):
+        with patch("meetcute.designer_setup.discover_models", side_effect=slow_check):
             dialog.run_check()
             dialog.run_check()
             dialog.done(0)
@@ -466,14 +572,70 @@ class PanelTests(QtTestCase):
         self.assertNotIn("**Mira**", self.panel.transcript.toPlainText())
         self.assertIn("<b>Mira</b>", render_markdown("Hello **Mira**!"))
 
-    def test_starters_onboarding_stack_receipt_navigation_and_closing_latch(self):
+    def test_starters_rotate_in_empty_composer_and_follow_the_active_editor(self):
+        provider = ScriptedProvider([])
+        self.panel.set_provider(provider)
+        self.window.show()
+        self.panel.show()
+        self.application.processEvents()
+        composer = self.panel.input
+        self.assertTrue(self.panel._starter_timer.isActive())
+        self.assertIn("from scratch", composer.placeholderText())
+        self.panel._starter_timer.timeout.emit()
+        self.assertIn("dialogue", composer.placeholderText())
+        self.assertEqual(composer.toPlainText(), "")
+        QTest.keyClick(composer, Qt.Key.Key_Return)
+        self.assertFalse(provider.calls)
+
+        self.window.identity.fields["name"].setText("Mira")
+        self.window.open_section("gifts")
+        self.assertIn("Mira", composer.placeholderText())
+        self.assertIn("gifts", composer.placeholderText())
+        self.window.open_life_editor("spouse_dialogue")
+        self.assertIn("marriage", composer.placeholderText())
+        self.window.dialogue_tabs.setCurrentIndex(1)
+        self.assertIn("heart event", composer.placeholderText())
+        self.window.identity.fields["name"].setText("Jules")
+        self.assertIn("Jules", composer.placeholderText())
+        self.panel.hide()
+        self.assertFalse(self.panel._starter_timer.isActive())
+
+    def test_accepting_a_starter_is_editable_and_never_overwrites_a_draft(self):
+        provider = ScriptedProvider([text_reply("Let's build them!")])
+        self.panel.set_provider(provider)
+        composer = self.panel.input
+        idea = composer.placeholderText()
+        QTest.keyClick(composer, Qt.Key.Key_Tab)
+        self.assertEqual(composer.toPlainText(), idea)
+        self.assertFalse(provider.calls)
+        self.assertTrue(self.panel.use_idea_button.isHidden())
+        self.assertFalse(self.panel._starter_timer.isActive())
+        QTest.keyClick(composer, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+        composer.insertPlainText("Make them a beekeeper.")
+        self.window.open_section("schedule")
+        self.panel._use_starter()
+        self.assertEqual(composer.toPlainText(), idea + "\nMake them a beekeeper.")
+        self.assertFalse(provider.calls)
+        composer.clear()
+        self.assertIn("routine", composer.placeholderText())
+        self.panel.use_idea_button.click()
+        self.assertIn("routine", composer.toPlainText())
+        self.assertFalse(provider.calls)
+        QTest.keyClick(composer, Qt.Key.Key_Return)
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(composer.toPlainText(), "")
+        self.assertIn("follow-up", composer.placeholderText())
+        self.assertTrue(self.panel.use_idea_button.isHidden())
+        self.panel.new_conversation()
+        self.assertIn("routine", composer.placeholderText())
+        self.assertFalse(self.panel.use_idea_button.isHidden())
+
+    def test_onboarding_stack_receipt_navigation_and_closing_latch(self):
         # Onboarding view is active when off
         self.assertIs(self.panel.pages.currentWidget(), self.panel.onboarding_page)
         self.panel.set_provider(ScriptedProvider([text_reply("Let's build them!")]))
         self.assertIs(self.panel.pages.currentWidget(), self.panel.chat_page)
-        self.assertFalse(self.panel.starter_bar.isHidden())
-        self.panel.starter_buttons[0].click()
-        self.assertTrue(self.panel.starter_bar.isHidden())
+        self.panel.send("Help me design a new NPC.")
 
         # Life receipt routes to open_life_editor exact tab
         self.panel._anchor_clicked(QUrl("life:spouse_dialogue"))
@@ -590,7 +752,7 @@ class PanelTests(QtTestCase):
         self.assertFalse(self.panel.thinking_bar.isHidden())
         self.assertEqual(
             [self.panel.thinking_combo.itemText(i) for i in range(self.panel.thinking_combo.count())],
-            ["XHigh", "High", "Medium", "Low"],
+            ["Auto", "XHigh", "High", "Medium", "Low"],
         )
         self.assertEqual(self.panel.thinking_combo.currentData(), "XHIGH")
         self.assertIn("gemini-4-neon", self.panel.provider_badge.toolTip())
@@ -617,6 +779,29 @@ class PanelTests(QtTestCase):
         self.assertEqual(self.panel.provider_badge.text(), long_name)
         self.assertEqual(self.panel.provider_badge.toolTip(), long_name)
         self.assertTrue(self.panel.provider_badge.displayed_text().endswith("…"))
+
+    def test_discovered_efforts_switch_in_place_in_chat_and_survive_restart(self):
+        for name in ("openai", "openrouter", "anthropic", "local"):
+            with self.subTest(provider=name):
+                save_designer_config({
+                    "designer/provider": name, f"designer/{name}_model": "test-model",
+                    f"designer/{name}_api_key": "key", f"designer/{name}_thinking_options": "AUTO,LOW,FUTURE",
+                })
+                self.panel.refresh_from_settings()
+                session = self.panel.session
+                self.assertFalse(self.panel.thinking_bar.isHidden())
+                self.assertTrue(self.panel.thinking_combo.isEnabled())
+                self.assertEqual(self.panel.thinking_combo.currentData(), "AUTO")
+                self.panel.thinking_combo.setCurrentIndex(2)
+                self.assertIs(self.panel.session, session)
+                self.assertEqual(session.provider.thinking_level, "FUTURE")
+                self.assertEqual(self.panel.provider_badge.text(), "test-model (Future)")
+                self.assertEqual(load_designer_config().google_thinking_level, "XHIGH")
+                self.panel.refresh_from_settings()
+                self.assertIs(self.panel.session, session)
+                self.assertEqual(self.panel.thinking_combo.currentData(), "FUTURE")
+                self.assertEqual(self.panel.session.provider.thinking_level, "FUTURE")
+                self.assertTrue(self.panel.status.isHidden())
 
     def test_thinking_elapsed_timer_ticks_and_stops_cleanly(self):
         provider = ScriptedProvider([text_reply("Done.")], label="gemini-4-neon (XHigh)")
@@ -748,18 +933,336 @@ class PanelTests(QtTestCase):
         self._drain()
         self.assertEqual(self.panel.status.text(), "test-model")
 
-    def test_story_receipt_anchor_falls_back_to_select_heart_when_open_event_returns_false(self):
-        with patch.object(self.window.story, "open_event", return_value=False) as open_ev, \
+    def test_story_receipt_anchor_routes_to_focus_receipt_and_beat_highlight(self):
+        ev = self.window.story.events()[2]  # 6-heart preloaded event
+        beat_id = ev.scenes[0].beats[0].id
+        self.panel._anchor_clicked(QUrl(f"story:6:{ev.id}:{beat_id}"))
+        self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["story"])
+        self.assertEqual(self.window.story.current_event().id, ev.id)
+        self.assertEqual(self.window.story.selected_hearts, 6)
+        self.assertEqual(self.window.story.beat_strip._highlighted_beat_id, beat_id)
+
+        with patch.object(self.window.story, "focus_receipt", return_value=False) as focus_rcpt, \
+             patch.object(self.window.story, "open_event", return_value=False) as open_ev, \
              patch.object(self.window.story, "select_heart") as select_heart:
             self.panel._anchor_clicked(QUrl("story:6:missing-id"))
+            focus_rcpt.assert_called_once_with("story:6:missing-id")
             open_ev.assert_called_once_with("missing-id")
             select_heart.assert_called_once_with(6)
 
-        with patch.object(self.window.story, "open_event", return_value=True) as open_ev, \
-             patch.object(self.window.story, "select_heart") as select_heart:
-            self.panel._anchor_clicked(QUrl("story:6:existing-id"))
-            open_ev.assert_called_once_with("existing-id")
-            select_heart.assert_not_called()
+    def test_window_document_port_workspace_context_paths_and_retire_guards(self):
+        port = WindowDocumentPort(self.window)
+        self.window.open_section("story")
+        ev = self.window.story.events()[0]
+        self.window.story.open_event(ev.id)
+        self.window.story.set_current_step(2)
+
+        ctx = port.workspace_context()
+        self.assertIsInstance(ctx, WorkspaceContext)
+        self.assertEqual(ctx.section, "story")
+        self.assertEqual(ctx.event_id, ev.id)
+        self.assertEqual(ctx.current_step, 3)
+
+        paths = port.tool_context_paths()
+        self.assertEqual(paths, (self.window.project_file, self.window._connected_game_root()))
+
+        # Threaded turn reads workspace_context safely on the GUI thread and injects <active workspace>
+        self.panel.inline = False
+        provider = ScriptedProvider([text_reply("Saw Step 3.")])
+        self.panel.set_provider(provider)
+        self.panel.send("Check my scene")
+        self._drain()
+        self.assertEqual(len(provider.calls), 1)
+        sent_context = provider.calls[0][2][0].content[0].text
+        self.assertIn("<active workspace>", sent_context)
+        self.assertIn(f"id: {ev.id}", sent_context)
+        self.assertIn("Step: 3", sent_context)
+
+        # Retired port rejects both workspace_context and tool_context_paths
+        port.retire()
+        with self.assertRaises(PortClosed):
+            port.workspace_context()
+        with self.assertRaises(PortClosed):
+            port.tool_context_paths()
+        ctx_holder = {}
+        port._do_workspace_context(ctx_holder)
+        self.assertTrue(ctx_holder.get("closed"))
+        path_holder = {}
+        port._do_tool_context_paths(path_holder)
+        self.assertTrue(path_holder.get("closed"))
+
+    def test_tool_activity_labels_cover_all_seven_heart_event_tools(self):
+        expected = {
+            "inspect_heart_event": "Inspecting Heart event…",
+            "inspect_scene_map": "Checking map walkability…",
+            "manage_heart_event": "Updating Heart event…",
+            "edit_event_stage": "Staging Heart event scene…",
+            "edit_event_script": "Editing Heart event script…",
+            "direct_event_beat": "Directing Heart event action…",
+            "manage_event_asset": "Updating Event assets…",
+        }
+        self.panel.set_provider(ScriptedProvider([text_reply("Ok")]))
+        for tool_name, label_text in expected.items():
+            self.assertEqual(TOOL_ACTIVITY.get(tool_name), label_text)
+            self.panel._event("tool_start", tool_name)
+            self.assertEqual(self.panel.status.text(), label_text)
+
+    def test_step_aware_collapsible_quick_prompt_chips_update_and_persist_after_first_message(self):
+        provider = ScriptedProvider([text_reply("First reply."), text_reply("Shift reply.")])
+        self.panel.set_provider(provider)
+        self.window.identity.fields["name"].setText("Mira")
+        self.window.open_section("story")
+        ev = self.window.story.events()[0]
+
+        # Gallery mode chips (pure + UI)
+        gallery_header, gallery_chips = contextual_prompt_chips(
+            WorkspaceContext(section="story", view_mode="gallery", milestone_hearts=4),
+            "Mira",
+        )
+        self.assertIn("4-heart", gallery_header)
+        self.assertEqual(
+            [lbl for lbl, _ in gallery_chips],
+            ["Design a 4-heart event", "Brainstorm 3 ideas", "Plan a 2–10 heart arc"],
+        )
+
+        # Open event and walk Steps 1 -> 5 checking live chip strip updates (escaped && prevents Qt mnemonics!)
+        self.window.story.open_event(ev.id)
+        self.window.story.set_current_step(0)
+        self.assertFalse(self.panel.chip_strip.isHidden())
+        self.assertEqual(self.panel.chip_toggle.text(), "Ideas · Step 1 ▾")
+        self.assertEqual(
+            [btn.text() for btn in self.panel._chip_buttons],
+            ["Draft from story notes", "Tune triggers && weather", "Add a private cutscene set"],
+        )
+        self.assertEqual(
+            [btn.accessibleName() for btn in self.panel._chip_buttons],
+            ["Draft from story notes", "Tune triggers & weather", "Add a private cutscene set"],
+        )
+
+        self.window.story.set_current_step(1)
+        self.assertEqual(self.panel.chip_toggle.text(), "Ideas · Step 2 ▾")
+        self.assertEqual(
+            [btn.text() for btn in self.panel._chip_buttons],
+            ["Stage cast on walkable tiles", "Set music && lighting mood", "Propose an event outfit"],
+        )
+
+        # Step 3 short (0-1 beats) vs long (>=2 beats)
+        _, s3_short = contextual_prompt_chips(
+            WorkspaceContext(section="story", view_mode="studio", event_id=ev.id, current_step=3),
+            "Mira",
+            beat_count=1,
+        )
+        self.assertEqual(
+            [lbl for lbl, _ in s3_short],
+            ["Draft full dialogue & choice", "Add a 3-option quick reply"],
+        )
+        _, s3_long = contextual_prompt_chips(
+            WorkspaceContext(section="story", view_mode="studio", event_id=ev.id, current_step=3),
+            "Mira",
+            beat_count=4,
+        )
+        self.assertEqual(
+            [lbl for lbl, _ in s3_long],
+            ["Polish selected line", "Add a branching choice here", "Split into a new scene here"],
+        )
+
+        self.window.story.set_current_step(3)
+        self.assertEqual(self.panel.chip_toggle.text(), "Ideas · Step 4 ▾")
+        self.assertEqual(
+            [btn.text() for btn in self.panel._chip_buttons],
+            ["Choreograph walks && emotes", "Create custom animation clip", "Add camera pan", "Add kiss moment"],
+        )
+
+        # Step 5 readiness chip shows exact issue count when readiness_count > 0
+        _, s5_issues = contextual_prompt_chips(
+            WorkspaceContext(section="story", view_mode="studio", event_id=ev.id, current_step=5, readiness_count=2),
+            "Mira",
+        )
+        self.assertEqual(s5_issues[0][0], "Fix 2 readiness issues")
+        _, s5_clean = contextual_prompt_chips(
+            WorkspaceContext(section="story", view_mode="studio", event_id=ev.id, current_step=5, readiness_count=0),
+            "Mira",
+        )
+        self.assertEqual(s5_clean[0][0], "Write ending & rewards")
+
+        # Chips persist AFTER message #1 (unlike use_idea_button) when composer is empty and idle
+        self.panel.send("First turn message")
+        self.assertTrue(self.panel.use_idea_button.isHidden())
+        self.assertFalse(self.panel.chip_strip.isHidden())
+
+        # Clicking a chip pre-fills composer (hiding strip while typing) without sending
+        self.panel._chip_buttons[0].click()
+        self.assertTrue(self.panel.input.toPlainText().strip())
+        self.assertEqual(len(provider.calls), 1)
+        self.assertTrue(self.panel.chip_strip.isHidden())
+
+        # Clearing composer restores chip strip; collapse toggle hides/shows scroll row
+        self.panel.input.clear()
+        self.assertFalse(self.panel.chip_strip.isHidden())
+        self.panel.chip_toggle.click()
+        self.assertTrue(self.panel.chip_scroll.isHidden())
+        self.assertTrue(self.panel.chip_toggle.text().endswith("▸"))
+        self.panel.chip_toggle.click()
+        self.assertFalse(self.panel.chip_scroll.isHidden())
+        self.assertTrue(self.panel.chip_toggle.text().endswith("▾"))
+
+        # Shift+Click sends immediately
+        with patch.object(QApplication, "keyboardModifiers", return_value=Qt.KeyboardModifier.ShiftModifier):
+            self.panel._chip_buttons[0].click()
+        self.assertEqual(len(provider.calls), 2)
+
+    def test_quick_prompt_chips_escape_ampersands_wrap_without_scrollbars_at_340px(self):
+        import re
+        from PySide6.QtWidgets import QPushButton, QScrollBar
+
+        self.panel.set_provider(ScriptedProvider([]))
+        self.window.identity.fields["name"].setText("Maren")
+        self.window.resize(1280, 860)
+        self.window.show()
+        self.window.open_designer()
+        self.window.open_section("story")
+        ev = self.window.story.events()[0]
+        self.window.story.open_event(ev.id)
+        self.application.processEvents()
+
+        # Verify across all 5 steps at ~340px dock width: 0 unescaped '&', 0 scrollbars, 0 ghost pills, 0 clipping/overlap
+        for step_idx in range(5):
+            self.window.story.set_current_step(step_idx)
+            self.application.processEvents()
+            self.assertFalse(self.panel.chip_strip.isHidden())
+            self.assertEqual(self.panel.chip_strip.findChildren(QScrollBar), [])
+            btns = self.panel._chip_buttons
+            self.assertGreaterEqual(len(btns), 2)
+            self.assertEqual(len(self.panel.chip_container.findChildren(QPushButton)), len(btns))
+            wrap_rect = self.panel.chip_container.rect()
+            for i, btn in enumerate(btns):
+                self.assertIsNone(
+                    re.search(r"(?<!&)&(?!&)", btn.text()),
+                    f"Unescaped ampersand mnemonic on Step {step_idx + 1} chip: {btn.text()!r}",
+                )
+                geom = btn.geometry()
+                self.assertGreaterEqual(geom.height(), 22)
+                self.assertLessEqual(geom.right(), wrap_rect.right() + 2)
+                self.assertLessEqual(geom.bottom(), wrap_rect.bottom() + 2)
+                for other in btns[i + 1:]:
+                    self.assertFalse(
+                        geom.intersects(other.geometry()),
+                        f"Overlapping chips on Step {step_idx + 1}: {btn.text()!r} vs {other.text()!r}",
+                    )
+
+    def test_rich_receipt_html_and_canonical_story_anchor_dispatch(self):
+        # Event edit receipt shows Step N · View ->
+        ev_receipt = {
+            "section": "story",
+            "title": "Updated Heart events",
+            "detail": "Added 3 dialogue beats",
+            "step": 3,
+            "anchor": "story:event:ev-pier:step:3:scene:0:beat:b1",
+        }
+        ev_html = _receipt_html(ev_receipt)
+        self.assertIn("Step 3 · View →", ev_html)
+        self.assertIn("story:event:ev-pier:step:3:scene:0:beat:b1", ev_html)
+
+        # Placeholder cutscene_map -> Build set + View
+        map_html = _receipt_html({
+            "section": "story",
+            "title": "Updated Event assets",
+            "detail": "Created placeholder cutscene_map · Starlit Cliff",
+            "asset_kind": "cutscene_map",
+            "asset_id": "map_cliff",
+            "placeholder": True,
+            "can_generate_art": False,
+            "anchor": "story:asset:cutscene_map:map_cliff",
+        }, artwork_on=True)
+        self.assertIn("story:asset-fix:cutscene_map:map_cliff", map_html)
+        self.assertIn("Build set", map_html)
+        self.assertIn("story:asset:cutscene_map:map_cliff", map_html)
+        self.assertNotIn("Generate with AI", map_html)
+
+        # Placeholder clip -> Paint frames + View
+        clip_html = _receipt_html({
+            "section": "story",
+            "title": "Updated Event assets",
+            "detail": "Created placeholder clip · Acoustic Guitar",
+            "asset_kind": "clip",
+            "asset_id": "clip_guitar",
+            "placeholder": True,
+            "can_generate_art": False,
+            "anchor": "story:asset:clip:clip_guitar",
+        }, artwork_on=True)
+        self.assertIn("story:asset-fix:clip:clip_guitar", clip_html)
+        self.assertIn("Paint frames", clip_html)
+        self.assertNotIn("Generate with AI", clip_html)
+
+        # Placeholder outfit -> Paint + Generate with AI (ONLY when artwork_on=True) + View
+        outfit_receipt = {
+            "section": "story",
+            "title": "Updated Event assets",
+            "detail": "Created placeholder outfit · Concert Coat",
+            "asset_kind": "outfit",
+            "asset_id": "outfit_coat",
+            "placeholder": True,
+            "can_generate_art": True,
+            "anchor": "story:asset:outfit:outfit_coat",
+        }
+        outfit_with_ai = _receipt_html(outfit_receipt, artwork_on=True)
+        self.assertIn("story:asset-fix:outfit:outfit_coat", outfit_with_ai)
+        self.assertIn("story:asset-gen:outfit:outfit_coat", outfit_with_ai)
+        self.assertIn("Generate with AI", outfit_with_ai)
+        self.assertIn("story:asset:outfit:outfit_coat", outfit_with_ai)
+
+        outfit_no_ai = _receipt_html(outfit_receipt, artwork_on=False)
+        self.assertIn("story:asset-fix:outfit:outfit_coat", outfit_no_ai)
+        self.assertNotIn("story:asset-gen:", outfit_no_ai)
+        self.assertNotIn("Generate with AI", outfit_no_ai)
+
+        # Ready asset -> View -> only
+        ready_html = _receipt_html({
+            "section": "story",
+            "title": "Updated Event assets",
+            "detail": "Created ready clip · Harp Solo",
+            "asset_kind": "clip",
+            "asset_id": "clip_harp",
+            "placeholder": False,
+            "can_generate_art": False,
+            "anchor": "story:asset:clip:clip_harp",
+        }, artwork_on=True)
+        self.assertIn("View →", ready_html)
+        self.assertNotIn("Paint frames", ready_html)
+
+        # Clicking story:asset-gen:... with artwork enabled pre-fills designer composer
+        doc = new_project()
+        doc["character"]["name"] = "Mira"
+        doc["event_assets"] = serialize_event_assets(EventAssetPack(
+            outfits=(EventOutfit(id="outfit_coat", name="Concert Coat", suffix="coat", placeholder=True,
+                                 placeholder_description="Dark velvet coat with brass buttons"),),
+        ))
+        self.window.load_document(doc)
+        self.panel.set_provider(scripted_images())
+        self.panel._anchor_clicked(QUrl("story:asset-gen:outfit:outfit_coat"))
+        self.assertEqual(self.window.navigation.currentRow(), SECTION_INDEX["story"])
+        self.assertIn("event_outfit_sprite", self.panel.input.toPlainText())
+        self.assertIn("outfit_coat", self.panel.input.toPlainText())
+        self.assertIn("Dark velvet coat", self.panel.input.toPlainText())
+
+        # Clicking story:asset-gen:... with artwork OFF falls back to story:asset-fix:...
+        self.panel.input.clear()
+        self.panel.set_provider(ScriptedProvider([]))
+        with patch.object(self.window.story, "focus_receipt", return_value=True) as focus_mock:
+            self.panel._anchor_clicked(QUrl("story:asset-gen:outfit:outfit_coat"))
+            focus_mock.assert_called_once_with("story:asset-fix:outfit:outfit_coat")
+
+    def test_story_artwork_enabled_syncs_when_provider_or_image_model_changes(self):
+        self.assertFalse(self.window.story._artwork_enabled)
+        provider = scripted_images()
+        self.panel.set_provider(provider)
+        self.assertTrue(self.window.story._artwork_enabled)
+        self.panel._image_settings_changed("", "AUTO")
+        self.assertFalse(self.window.story._artwork_enabled)
+        self.panel._image_settings_changed("gemini-nano-banana-3", "AUTO")
+        self.assertTrue(self.window.story._artwork_enabled)
+        self.panel.set_provider(ScriptedProvider([]))
+        self.assertFalse(self.window.story._artwork_enabled)
 
 
 class IntegrationTests(QtTestCase):

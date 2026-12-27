@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import os
 from pathlib import Path
@@ -27,14 +28,17 @@ from .pixel_sheets import KINDS, MAX_CANVAS_PIXELS, SheetError, open_png, sheet_
 
 
 LAYER_FOLDER = "artwork/layers"
+MCLAYERS_SUFFIX = ".mclayers.json"
 NAMESPACE = "urn:pixelheart:layers:1"
 MIMETYPE = b"image/openraster"
 MAX_ORA_BYTES = 128 * 1024 * 1024
 MAX_ENTRY_BYTES = 64 * 1024 * 1024
 MAX_STACK_BYTES = 1024 * 1024
+MAX_META_BYTES = 1024 * 1024
 MAX_ENTRIES = 256
 MAX_COPY_SCAN = 20_000
 _FIXED_TIME = (1980, 1, 1, 0, 0, 0)
+_CUSTOM_FRAME_KINDS = {"prop", "temp_actor"}
 
 ET.register_namespace("meetcute", NAMESPACE)
 
@@ -236,10 +240,103 @@ def _write_atomic(path, payload):
             temporary.unlink(missing_ok=True)
 
 
-def save_layers(project_root, document, png_bytes):
+def mclayers_path(png_path):
+    """Sidecar ``.mclayers.json`` path for a painted sheet PNG."""
+    path = Path(png_path)
+    if path.name.endswith(MCLAYERS_SUFFIX):
+        return path
+    return path.with_suffix(MCLAYERS_SUFFIX) if path.suffix else Path(str(path) + MCLAYERS_SUFFIX)
+
+
+def _valid_frame_pair(frame_width, frame_height, width=None, height=None):
+    if type(frame_width) is not int or type(frame_height) is not int or frame_width < 1 or frame_height < 1:
+        return None
+    if width is not None and height is not None:
+        if frame_width > width or frame_height > height:
+            return None
+    return frame_width, frame_height
+
+
+def load_mclayers_json(path):
+    """Read a ``.mclayers.json`` sidecar cleanly; tolerates legacy files without frame dimensions."""
+    target = Path(path)
+    if not target.is_file() or target.is_symlink():
+        return None
+    try:
+        if target.stat().st_size > MAX_META_BYTES:
+            raise LayerFileError("The layer metadata file is too large.")
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except LayerFileError:
+        raise
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise LayerFileError(f"The layer metadata file could not be read: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise LayerFileError("The layer metadata file must contain a JSON object.")
+    return raw
+
+
+def extract_mclayers_frame_size(metadata, width=None, height=None):
+    """Return ``(frame_width, frame_height)`` from loaded ``.mclayers.json`` data, or None."""
+    if not isinstance(metadata, dict):
+        return None
+    return _valid_frame_pair(metadata.get("frame_width"), metadata.get("frame_height"), width, height)
+
+
+def save_mclayers_json(path, document, *, kind=None, extra=None):
+    """Persist ``frame_width`` and ``frame_height`` into a ``.mclayers.json`` file.
+
+    Preserves any existing keys in an existing ``.mclayers.json`` file so older
+    sidecars upgrade cleanly without losing metadata.
+    """
+    target = Path(path)
+    if target.is_symlink():
+        raise LayerFileError("Refusing to write layer metadata through a symlink.")
+    existing = {}
+    if target.is_file():
+        try:
+            loaded = load_mclayers_json(target)
+            if isinstance(loaded, dict):
+                existing = dict(loaded)
+        except LayerFileError:
+            existing = {}
+    existing.setdefault("version", 1)
+    existing["width"] = document.width
+    existing["height"] = document.height
+    existing["frame_width"] = document.frame_size[0]
+    existing["frame_height"] = document.frame_size[1]
+    if kind is not None:
+        existing["kind"] = kind
+    existing["layers"] = [
+        {
+            "id": layer.id,
+            "name": layer.name,
+            "visible": layer.visible,
+            "locked": layer.locked,
+            "opacity": layer.opacity,
+            "reference": layer.reference,
+        }
+        for layer in document.layers
+    ]
+    if isinstance(extra, dict):
+        existing.update(extra)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _write_atomic(target, payload)
+    return target
+
+
+def save_layers(project_root, document, png_bytes, *, metadata_path=None, kind=None):
     """Store the document's layers beside the flattened PNG they produce."""
     reference = layer_reference(png_bytes)
     _write_atomic(_contained(project_root, reference, create=True), write_ora(document))
+    if metadata_path is not None:
+        meta = Path(metadata_path)
+        if not meta.is_absolute():
+            meta = _contained(project_root, meta, create=True)
+        else:
+            rel = meta.resolve().relative_to(Path(project_root).resolve())
+            meta = _contained(project_root, rel, create=True)
+        save_mclayers_json(meta, document, kind=kind)
     return reference
 
 
@@ -285,22 +382,37 @@ def copy_layer_files(source_root, destination_root):
     return copied
 
 
-def open_painting(png_bytes, kind, *, project_root=None):
+def open_painting(png_bytes, kind, *, project_root=None, frame_size=None, metadata_path=None):
     """A document for a sheet and whether its saved layers came back.
 
-    Frames always follow the sheet kind, so a layer file saved for another
-    grid still lines up with this sheet.
+    For standard kinds, frames follow the sheet kind. For custom-frame kinds
+    (``prop`` and ``temp_actor``), explicit ``frame_size``, persisted
+    ``.mclayers.json`` dimensions, or saved OpenRaster ``frame-width`` /
+    ``frame-height`` attributes restore the exact custom grid geometry.
     """
     with open_png(png_bytes) as image:
-        spec = sheet_spec(kind, image.width, image.height)
-        frame = spec.frame_width, spec.frame_height
+        resolved_frame = frame_size
+        if resolved_frame is None and metadata_path is not None:
+            try:
+                resolved_frame = extract_mclayers_frame_size(
+                    load_mclayers_json(metadata_path), image.width, image.height
+                )
+            except LayerFileError:
+                resolved_frame = None
         if project_root is not None:
-            document = load_layers(project_root, png_bytes, frame=frame)
-            if document is not None:
-                return document, True
-        return PixelDocument.from_image(image, frame=frame, name=KINDS[kind]), False
+            if kind in _CUSTOM_FRAME_KINDS and resolved_frame is None:
+                document = load_layers(project_root, png_bytes, frame=None)
+                if document is not None:
+                    return document, True
+            else:
+                spec = sheet_spec(kind, image.width, image.height, frame_size=resolved_frame)
+                document = load_layers(project_root, png_bytes, frame=(spec.frame_width, spec.frame_height))
+                if document is not None:
+                    return document, True
+        spec = sheet_spec(kind, image.width, image.height, frame_size=resolved_frame)
+        return PixelDocument.from_image(image, frame=(spec.frame_width, spec.frame_height), name=KINDS[kind]), False
 
 
-def blank_painting(kind, width, height):
-    spec = sheet_spec(kind, width, height)
+def blank_painting(kind, width, height, *, frame_size=None):
+    spec = sheet_spec(kind, width, height, frame_size=frame_size)
     return PixelDocument.blank(width, height, frame=(spec.frame_width, spec.frame_height))

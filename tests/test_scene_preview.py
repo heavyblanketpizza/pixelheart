@@ -9,7 +9,7 @@ from PIL import Image
 
 from meetcute_core.projects import new_project
 from meetcute_core.scene_preview import (
-    clear_preview_cache, crop_portrait_frame, crop_sprite_frame,
+    clear_preview_cache, crop_portrait_frame, crop_sprite_frame, crop_sprite_frame_index,
     load_actor_artwork, load_scene_assets, load_scene_map, resolve_scene_preview,
 )
 from meetcute_core.story import new_event, exported_npc_id
@@ -109,6 +109,27 @@ class ScenePreviewTests(unittest.TestCase):
         self.assertIsNone(crop_sprite_frame(Image.new("RGBA", (63, 128))))
         self.assertIsNone(crop_sprite_frame(Image.new("RGBA", (64, 64))))
 
+    def test_crop_sprite_frame_index_supports_unlimited_rows_and_custom_dimensions(self):
+        # 6-row NPC sprite sheet (frames 0..23, including event rows 16..23)
+        npc_sheet = Image.new("RGBA", (64, 192))
+        npc_sheet.paste((10, 200, 30, 255), (32, 160, 48, 192))  # row 5, col 2 = frame 22
+        frame22 = crop_sprite_frame_index(npc_sheet, 22)
+        self.assertEqual(frame22.size, (16, 32))
+        self.assertEqual(frame22.getpixel((0, 0)), (10, 200, 30, 255))
+        self.assertIsNone(crop_sprite_frame_index(npc_sheet, 24))
+        self.assertIsNone(crop_sprite_frame_index(npc_sheet, -1))
+        self.assertIsNone(crop_sprite_frame_index(npc_sheet, True))
+
+        # Custom TempActorSheet (35x42 frames, 4 columns x 2 rows = 8 frames)
+        actor_sheet = Image.new("RGBA", (140, 84))
+        actor_sheet.paste((240, 120, 40, 255), (70, 42, 105, 84))  # frame 6
+        custom = crop_sprite_frame_index(actor_sheet, 6, frame_w=35, frame_h=42)
+        self.assertEqual(custom.size, (35, 42))
+        self.assertEqual(custom.getpixel((0, 0)), (240, 120, 40, 255))
+        self.assertIsNone(crop_sprite_frame_index(actor_sheet, 8, frame_w=35, frame_h=42))
+        self.assertIsNone(crop_sprite_frame_index(actor_sheet, 0, frame_w=35, frame_h=None))
+        self.assertIsNone(crop_sprite_frame_index(actor_sheet, 0, frame_w=0, frame_h=42))
+
     def test_portrait_expression_crop_and_unavailable_frame(self):
         sheet = Image.new("RGBA", (128, 192), "red")
         sheet.paste("blue", (64, 64, 128, 128))
@@ -127,18 +148,21 @@ class ScenePreviewTests(unittest.TestCase):
             self.assertEqual(result["base_path"], path)
             self.assertIn("clothing", result["warning"])
 
-    def test_project_tmx_aliases_and_dependency_cache_invalidation(self):
+    def test_project_tmx_aliases_foreground_collision_and_dependency_cache_invalidation(self):
         path = self.tmx()
         place = {"id": "place", "name": "Mira's refuge", "internal_name": "Refuge", "map": "maps/room.tmx"}
         self.document["world"] = {"locations": [place]}
-        from meetcute_core.scene_preview import render_map_preview
-        with patch("meetcute_core.scene_preview.render_map_preview", wraps=render_map_preview) as renderer:
+        from meetcute_core.scene_preview import render_tmx_preview
+        with patch("meetcute_core.scene_preview.render_tmx_preview", wraps=render_tmx_preview) as renderer:
             first = load_scene_map(self.document, self.file, "Refuge")
             again = load_scene_map(self.document, self.file, exported_location_id(place, self.document["character"]))
             self.assertEqual(first["map_size"], (2, 2))
             self.assertEqual(first["location_label"], "Mira's refuge")
             self.assertEqual(first["path"], path)
             self.assertEqual(first["image"].size, (32, 32))
+            self.assertIsNotNone(first["foreground"])
+            self.assertEqual(first["foreground"].size, (32, 32))
+            self.assertEqual(first["collision_grid"], bytes([0, 0, 0, 0]))
             self.assertEqual(renderer.call_count, 1)
             self.assertEqual(first["cache_key"], again["cache_key"])
             self.png("maps/tiles.png", (16, 16), "blue")
@@ -146,6 +170,34 @@ class ScenePreviewTests(unittest.TestCase):
             self.assertEqual(renderer.call_count, 2)
             self.assertNotEqual(first["cache_key"], changed["cache_key"])
             self.assertEqual(changed["image"].getpixel((0, 0)), (0, 0, 255, 255))
+
+    def test_cutscene_map_delegates_to_tmx_preview_with_foreground_and_collision(self):
+        path = self.root / "event_assets/maps/cliff/map.tmx"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.png("event_assets/maps/cliff/tiles.png", (32, 16), (30, 120, 40, 255))
+        path.write_text(
+            '<map width="2" height="1" tilewidth="16" tileheight="16" orientation="orthogonal">'
+            '<tileset firstgid="1" tilewidth="16" tileheight="16" columns="2"><image source="tiles.png"/></tileset>'
+            '<layer name="Back" width="2" height="1"><data encoding="csv">1,1</data></layer>'
+            '<layer name="Buildings" width="2" height="1"><data encoding="csv">0,1</data></layer>'
+            '<layer name="Front" width="2" height="1"><data encoding="csv">1,0</data></layer>'
+            "</map>",
+            encoding="utf-8",
+        )
+        self.document["event_assets"] = {
+            "cutscene_maps": [{
+                "id": "cm-cliff",
+                "slug": "starlit_cliff",
+                "name": "Starlit Cliff",
+                "tmx_ref": "event_assets/maps/cliff/map.tmx",
+            }]
+        }
+        loaded = load_scene_map(self.document, self.file, "starlit_cliff")
+        self.assertEqual(loaded["source"], "Your cutscene set")
+        self.assertEqual(loaded["location_label"], "Starlit Cliff")
+        self.assertEqual(loaded["collision_grid"], bytes([0, 1]))
+        self.assertEqual(loaded["foreground"].getpixel((0, 0)), (30, 120, 40, 255))
+        self.assertEqual(loaded["foreground"].getpixel((16, 0))[3], 0)
 
     def test_exported_tmx_and_flat_png_preserve_tile_size_when_downscaled(self):
         self.tmx("exports/Maps/Town.tmx")
@@ -163,8 +215,8 @@ class ScenePreviewTests(unittest.TestCase):
         self.tmx("exports/Maps_Town.tmx")
         texture = self.root / "exports/tiles.png"
         texture.unlink()
-        from meetcute_core.scene_preview import _bounded_map_dependencies
-        with patch("meetcute_core.scene_preview._bounded_map_dependencies", wraps=_bounded_map_dependencies) as reader:
+        from meetcute_core.scene_preview import inspect_tmx_dependencies
+        with patch("meetcute_core.scene_preview.inspect_tmx_dependencies", wraps=inspect_tmx_dependencies) as reader:
             first = load_scene_map(self.document, self.file, "Town", export_root=self.root / "exports")
             second = load_scene_map(self.document, self.file, "Town", export_root=self.root / "exports")
             self.assertIsNone(first["image"])

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from meetcute_core.birthdays import SEASONS, birthdays_for_season, birthdays_on, festivals_for_season
 from meetcute_core.exporting import validate_character
-from meetcute_core.progress import hearts_earned, next_step, project_progress
+from meetcute_core.progress import completed_steps, next_step, project_progress
 
 from ..providers import ToolSpec
 from ..summary import DETAIL_SECTIONS, summarize, summarize_detail
@@ -15,7 +15,8 @@ SPEC = ToolSpec(
     "read_character",
     "Read the character. Pass null or 'summary' for the compact overview (already in your context at turn start), "
     "'full' for everything un-truncated, or one section ('identity', 'dialogue', 'gifts', 'routine', 'events', 'life') "
-    "to inspect full lines, complete heart event scripts, custom gift reactions and routines before revising.",
+    "to inspect full lines, heart event overview, custom gift reactions and routines before revising. "
+    "For lossless detail on a single Heart Event (all triggers, cues, sub-beats, sprite frames, readiness), use inspect_heart_event.",
     {
         "type": "object",
         "properties": {
@@ -31,7 +32,7 @@ SPEC = ToolSpec(
 )
 CHECK_SPEC = ToolSpec(
     "check_character",
-    "Check the character's progress (hearts earned and next step), export blockers and warnings, and available "
+    "Check project progress (completed steps and next step), export blockers and warnings, and available "
     "open (non-vanilla) birthdays in a season. Use this to verify everything is complete and export-ready.",
     {
         "type": "object",
@@ -68,9 +69,8 @@ def check_character(document, input, context):
         season = "spring"
 
     steps = project_progress(document)
-    earned = hearts_earned(steps)
     nxt = next_step(steps)
-    lines = [f"Progress: {earned}/{len(steps)} hearts earned"]
+    lines = [f"Project checklist · {completed_steps(steps)} of {len(steps)} steps complete"]
     for step in steps:
         mark = "done" if step["done"] else ("optional" if step["optional"] else "todo")
         tail = "" if step["done"] else f" — {step['next_action']}"

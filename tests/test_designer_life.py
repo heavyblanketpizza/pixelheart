@@ -9,8 +9,8 @@ from meetcute_designer.tools import ToolContext, ToolError, run_tool, tool_specs
 
 
 NULL_WHEN = {"season": None, "weather": None, "weekday": None, "min_hearts": None, "relationship": None,
-             "after_event_hearts": None, "min_house_upgrade": None}
-NULL_HOME_WHEN = {"season": None, "weekday": None, "min_hearts": None, "after_event_hearts": None, "min_house_upgrade": None}
+             "after_event_id": None, "after_event_hearts": None, "min_house_upgrade": None}
+NULL_HOME_WHEN = {"season": None, "weekday": None, "min_hearts": None, "after_event_id": None, "after_event_hearts": None, "min_house_upgrade": None}
 ATTRIBUTION = "Written by an AI model from the creator's own description in MEETC#TE. Review before sharing."
 
 
@@ -31,9 +31,23 @@ def routine(*stops, **when):
 
 
 class RegistryTests(unittest.TestCase):
-    def test_life_tools_follow_the_heart_event_tool(self):
+    def test_life_tools_follow_the_heart_event_tools(self):
         names = [spec.name for spec in tool_specs()]
-        self.assertEqual(names[names.index("write_heart_event") + 1:], ["write_married_life", "write_conditional_lines", "plan_conditional_routine"])
+        self.assertEqual(
+            names[names.index("inspect_heart_event"):],
+            [
+                "inspect_heart_event",
+                "inspect_scene_map",
+                "manage_heart_event",
+                "edit_event_stage",
+                "edit_event_script",
+                "direct_event_beat",
+                "manage_event_asset",
+                "write_married_life",
+                "write_conditional_lines",
+                "plan_conditional_routine",
+            ],
+        )
 
     def test_prompt_offers_the_life_tools_and_no_longer_disowns_them(self):
         self.assertIn("write_married_life", SYSTEM_PROMPT)
@@ -121,7 +135,31 @@ class MarriedLifeTests(unittest.TestCase):
     def test_unknown_event_level_is_rejected(self):
         with self.assertRaises(ToolError) as caught:
             run_tool("write_married_life", new_project(), {"lines": married_lines(("evening", "Hm."), when={**NULL_HOME_WHEN, "after_event_hearts": 12})})
-        self.assertEqual(str(caught.exception), "There is no heart event at 12 hearts. Write it first with write_heart_event.")
+        self.assertEqual(str(caught.exception), "There is no heart event at 12 hearts. Create it first with manage_heart_event.")
+
+    def test_after_event_id_targets_exact_v2_event_even_with_shared_hearts(self):
+        doc = new_project()
+        ev1 = run_tool("manage_heart_event", doc, {"action": "create", "hearts": 4, "name": "Part 1", "trigger_location": "Beach"}).document
+        ev2 = run_tool("manage_heart_event", ev1, {"action": "create", "hearts": 4, "name": "Part 2", "trigger_location": "Mountain"}).document
+        id1 = ev2["character"]["events"][0]["id"]
+        id2 = ev2["character"]["events"][1]["id"]
+        # Mark Part 2 ready while Part 1 remains draft
+        ev2["character"]["events"][1]["status"] = "ready"
+
+        # Ambiguous after_event_hearts is rejected cleanly
+        with self.assertRaises(ToolError) as caught:
+            run_tool("write_conditional_lines", ev2, {"rules": [rule("Ambiguous", "Hi.", after_event_hearts=4)]})
+        self.assertIn("Multiple 4-heart events exist", str(caught.exception))
+        self.assertIn("after_event_id", str(caught.exception))
+
+        # Exact after_event_id picks Part 1 (draft) vs Part 2 (ready) accurately
+        draft_out = run_tool("write_conditional_lines", ev2, {"rules": [rule("After Part 1", "Remember the beach?", after_event_id=id1)]})
+        self.assertFalse(draft_out.document["character"]["life"]["dialogues"][0]["enabled"])
+        self.assertEqual(draft_out.document["character"]["life"]["dialogues"][0]["conditions"]["after_event_id"], id1)
+
+        ready_out = run_tool("write_conditional_lines", ev2, {"rules": [rule("After Part 2", "Remember the mountain?", after_event_id=id2)]})
+        self.assertTrue(ready_out.document["character"]["life"]["dialogues"][0]["enabled"])
+        self.assertEqual(ready_out.document["character"]["life"]["dialogues"][0]["conditions"]["after_event_id"], id2)
 
 
 class ConditionalLinesTests(unittest.TestCase):

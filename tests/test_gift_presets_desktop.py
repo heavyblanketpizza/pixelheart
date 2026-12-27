@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from meetcute.app import MainWindow, SECTION_INDEX
 from meetcute.gifts_page import GiftsPage, TASTES
@@ -63,9 +63,9 @@ class GiftPresetDesktopTests(QtTestCase):
         self.assertGreaterEqual(index, 0, f"Missing gift preset {preset_id}")
         page.preset_picker.setCurrentIndex(index)
 
-    @staticmethod
-    def expected(preset):
-        return {taste: ["(O)" + item_id for item_id in preset.gifts[taste]] for taste in TASTES}
+    def expected(self, preset):
+        return {taste: ["(O)" + item_id for item_id in preset.gifts[taste]
+                        if self.page.game_defaults.get(item_id) != taste] for taste in TASTES}
 
     def restricted_catalog(self, item_ids):
         snapshot = deepcopy(self.page.base_catalog)
@@ -81,19 +81,24 @@ class GiftPresetDesktopTests(QtTestCase):
         changed = QSignalSpy(page.changed)
         self.assertEqual(page.preset_picker.currentData(), RECOMMENDED_GIFT_PRESET_ID)
         self.assertTrue(page.apply_preset_button.isEnabled())
-        self.assertFalse(page.undo_preset_button.isEnabled())
+        self.assertFalse(page.undo_button.isEnabled())
         page.preset_preview_button.click()
         self.assertFalse(page.preset_preview.isHidden())
         for preset in GIFT_PRESETS:
             self.select_preset(preset.id, page)
             self.assertEqual(page.preset_description.text(), preset.description)
+            labels = [page.preview_grid.itemAt(i).widget().findChildren(QLabel)
+                      for i in range(page.preview_grid.count())]
+            shown = " ".join(field.text() for row in labels for field in row) + page.preset_notes.text()
             for taste in TASTES:
                 for item_id in preset.gifts[taste]:
-                    self.assertIn(page.items[item_id]["name"], page.preset_preview_labels[taste].text())
-        page.preset_preview_button.click()
+                    self.assertIn(page.title(item_id), shown)
+            if preset.id == "miner":
+                self.assertEqual(page.preset_plan_label.text(), "6 changes · 5 already match")
+                self.assertEqual(page.apply_preset_button.text(), "Apply 6 changes")
+        page.back_button.click()
         self.assertTrue(page.preset_preview.isHidden())
         page.search.setText("Coffee")
-        page.unassigned_only.setChecked(True)
         self.assertEqual(page.dump(), {taste: [] for taste in TASTES})
         self.assertEqual(changed.count(), 0)
         self.assertFalse(window.dirty)
@@ -105,6 +110,7 @@ class GiftPresetDesktopTests(QtTestCase):
         for preset in GIFT_PRESETS:
             with self.subTest(preset=preset.id):
                 self.page.load({taste: [] for taste in TASTES})
+                self.page.show_presets()
                 self.select_preset(preset.id)
                 changed = QSignalSpy(self.page.changed)
                 QTest.mouseClick(self.page.apply_preset_button, Qt.MouseButton.LeftButton)
@@ -113,12 +119,12 @@ class GiftPresetDesktopTests(QtTestCase):
                 self.assertEqual(len(all_values), len(set(all_values)))
                 self.assertTrue(all(value.startswith("(O)") and value[3:] in self.page.items for value in all_values))
                 self.assertEqual(changed.count(), 1)
-                self.assertTrue(self.page.undo_preset_button.isEnabled())
+                self.assertTrue(self.page.undo_button.isEnabled())
                 self.page.apply_preset()
                 self.assertEqual(changed.count(), 1)
                 self.assertEqual(self.page.dump(), self.expected(preset))
-                self.assertTrue(self.page.undo_preset_button.isEnabled())
-                self.page.undo_preset()
+                self.assertTrue(self.page.undo_button.isEnabled())
+                self.page.undo()
                 self.assertEqual(changed.count(), 2)
                 self.assertEqual(self.page.dump(), {taste: [] for taste in TASTES})
 
@@ -131,21 +137,22 @@ class GiftPresetDesktopTests(QtTestCase):
         self.page.apply_preset()
         result = self.page.dump()
         self.assertIn("id:Example.Mod_Flower", result["love"])
-        self.assertIn("(O)395", result["hate"])
+        self.assertIn("Coffee", result["hate"])
         self.assertIn("Coffee", self.page.assignments["hate"])
         self.assertNotIn("(O)395", result["love"])
-        self.assertEqual(sum("(O)395" in result[taste] for taste in TASTES), 1)
+        self.assertEqual(sum(self.page.key(v) == "395" for taste in TASTES for v in result[taste]), 1)
         self.assertEqual(result["extension"], metadata)
         self.assertEqual(self.page.original, original)
         self.assertEqual(changed.count(), 1)
 
     def test_partial_catalog_adds_available_items_and_explains_skips(self):
         self.page.load_catalog_snapshot(self.restricted_catalog({"395"}))
+        self.page.show_presets()
+        self.assertIn("10 unavailable", self.page.preset_plan_label.text())
         changed = QSignalSpy(self.page.changed)
         self.page.apply_preset()
         self.assertEqual(self.page.dump(), {"love": ["(O)395"], "like": [], "dislike": [], "hate": []})
         self.assertEqual(changed.count(), 1)
-        self.assertIn("Skipped 10", self.page.preset_status.text())
 
     def test_catalog_without_any_preset_items_does_not_change_the_project(self):
         self.page.load_catalog_snapshot(self.restricted_catalog({"66"}))
@@ -154,7 +161,7 @@ class GiftPresetDesktopTests(QtTestCase):
         self.page.apply_preset()
         self.assertEqual(self.page.dump(), before)
         self.assertEqual(changed.count(), 0)
-        self.assertFalse(self.page.undo_preset_button.isEnabled())
+        self.assertFalse(self.page.undo_button.isEnabled())
         self.assertIn("11 unavailable", self.page.preset_plan_label.text())
         self.assertFalse(self.page.apply_preset_button.isEnabled())
 
@@ -169,8 +176,8 @@ class GiftPresetDesktopTests(QtTestCase):
         self.assertEqual(self.page.assignments, before)
         self.assertEqual(self.page.original, original)
         self.assertEqual(changed.count(), 0)
-        self.assertFalse(self.page.undo_preset_button.isEnabled())
-        self.assertIn("exceed 2", self.page.preset_status.text())
+        self.assertFalse(self.page.undo_button.isEnabled())
+        self.assertIn("exceed 2", self.page.preset_plan_label.text())
 
     def test_undo_restores_exact_legacy_assignments_and_metadata_once(self):
         gifts = {"love": ["id:66", "(O)Example.Mod_Flower"], "like": [],
@@ -180,13 +187,13 @@ class GiftPresetDesktopTests(QtTestCase):
         changed = QSignalSpy(self.page.changed)
         self.page.apply_preset()
         self.assertNotEqual(self.page.assignments, before)
-        QTest.mouseClick(self.page.undo_preset_button, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(self.page.undo_button, Qt.MouseButton.LeftButton)
         self.assertEqual(self.page.assignments, before)
         self.assertEqual(self.page.original, gifts)
         self.assertEqual(self.page.dump()["extension"], gifts["extension"])
         self.assertEqual(changed.count(), 2)
-        self.assertFalse(self.page.undo_preset_button.isEnabled())
-        self.page.undo_preset()
+        self.assertFalse(self.page.undo_button.isEnabled())
+        self.page.undo()
         self.assertEqual(changed.count(), 2)
         self.assertEqual(self.page.assignments, before)
 
@@ -195,25 +202,27 @@ class GiftPresetDesktopTests(QtTestCase):
         self.page.apply_preset()
         changed = QSignalSpy(self.page.changed)
         self.page.search.setText("Coffee")
-        self.page.unassigned_only.setChecked(True)
         self.page.preset_preview_button.click()
         self.select_preset("artist")
         self.page.refresh_wiki_icons()
-        self.assertTrue(self.page.undo_preset_button.isEnabled())
+        self.assertTrue(self.page.undo_button.isEnabled())
         self.assertEqual(changed.count(), 0)
-        self.page.undo_preset()
+        self.page.undo()
         self.assertEqual(self.page.assignments, before)
         self.assertEqual(changed.count(), 1)
 
-    def test_manual_edit_invalidates_undo_so_later_work_cannot_be_lost(self):
+    def test_manual_and_preset_edits_undo_in_reverse_order(self):
+        before = deepcopy(self.page.assignments)
         self.page.apply_preset()
+        preset = deepcopy(self.page.assignments)
         self.assertTrue(self.page.assign_items(["395"], "hate"))
-        edited = deepcopy(self.page.assignments)
         changed = QSignalSpy(self.page.changed)
-        self.assertFalse(self.page.undo_preset_button.isEnabled())
-        self.page.undo_preset()
-        self.assertEqual(self.page.assignments, edited)
-        self.assertEqual(changed.count(), 0)
+        self.assertTrue(self.page.undo_button.isEnabled())
+        self.page.undo()
+        self.assertEqual(self.page.assignments, preset)
+        self.page.undo()
+        self.assertEqual(self.page.assignments, before)
+        self.assertEqual(changed.count(), 2)
 
     def test_loading_a_document_or_catalog_invalidates_undo(self):
         for action in ("document", "catalog"):
@@ -226,8 +235,8 @@ class GiftPresetDesktopTests(QtTestCase):
                     self.page.load_catalog_snapshot(self.restricted_catalog({"395", "66"}))
                 current = deepcopy(self.page.assignments)
                 changed = QSignalSpy(self.page.changed)
-                self.assertFalse(self.page.undo_preset_button.isEnabled())
-                self.page.undo_preset()
+                self.assertFalse(self.page.undo_button.isEnabled())
+                self.page.undo()
                 self.assertEqual(self.page.assignments, current)
                 self.assertEqual(changed.count(), 0)
 
@@ -250,7 +259,7 @@ class GiftPresetDesktopTests(QtTestCase):
             self.assertTrue(reopened.open_path(project_path))
             self.assertEqual(reopened.gifts.dump(), expected)
             self.assertFalse(reopened.dirty)
-            self.assertFalse(reopened.gifts.undo_preset_button.isEnabled())
+            self.assertFalse(reopened.gifts.undo_button.isEnabled())
             for kind, dimensions in (("portrait", (128, 192)), ("sprite", (64, 416))):
                 source = self.root / (kind + ".png")
                 Image.new("RGBA", dimensions, (120, 160, 90, 255)).save(source)
@@ -266,7 +275,7 @@ class GiftPresetDesktopTests(QtTestCase):
             gift_patch = next(change for change in content["Changes"] if change["Target"] == "Data/NPCGiftTastes")
             fields = next(iter(gift_patch["Entries"].values())).split("/")
             for index, taste in enumerate(TASTES):
-                self.assertEqual(fields[index * 2 + 1].split(), list(preset.gifts[taste]))
+                self.assertEqual(fields[index * 2 + 1].split(), [value[3:] for value in expected[taste]])
             backup = json.loads(archive.read("[CP] NewCharacter/project.json"))
             self.assertEqual(backup["character"]["gifts"], expected)
 

@@ -33,12 +33,13 @@ class CatalogTests(unittest.TestCase):
             "warnings": [],
         }
 
-    def test_import_preserves_numeric_non_numeric_and_mod_ids_without_extra_data(self):
+    def test_import_preserves_ids_and_plain_descriptions_without_unrelated_data(self):
         source = {
-            "395": self.object(Description="Do not retain this", Texture="secret/path"),
+            "395": self.object(Description="Roasted this morning.", Texture="secret/path"),
             "Book_Horse": self.object("Horse: The Book", Category=-102),
-            "123author.Mod_Coffee-2": self.object("Mod Coffee", DisplayName="커피", Category=-1234),
-            "_PrivateObject": self.object("Hidden Name", ContextTags=None),
+            "123author.Mod_Coffee-2": self.object("Mod Coffee", DisplayName="커피", Category=-1234,
+                                                  Description="봄 커피.\r\nSweet & fresh."),
+            "_PrivateObject": self.object("Hidden Name", ContextTags=None, Description=None),
         }
         result = load_catalog(self.write(source))
         self.assertEqual(result["source"], "content-patcher-export")
@@ -48,10 +49,79 @@ class CatalogTests(unittest.TestCase):
         by_id = {item["id"]: item for item in result["items"]}
         self.assertEqual(by_id["123author.Mod_Coffee-2"]["name"], "커피")
         self.assertEqual(by_id["123author.Mod_Coffee-2"]["category_name"], "Category -1234")
-        self.assertEqual(set(by_id["395"]), {"id", "name", "category", "category_name"})
+        self.assertEqual(by_id["395"]["description"], "Roasted this morning.")
+        self.assertEqual(by_id["123author.Mod_Coffee-2"]["description"], "봄 커피.\nSweet & fresh.")
+        self.assertEqual(set(by_id["_PrivateObject"]), {"id", "name", "category", "category_name"})
         self.assertNotIn("Texture", json.dumps(result))
         self.assertIn("snapshot", result["warnings"][0])
-        self.assertEqual(load_catalog(self.file), result)
+        self.assertEqual(validate_catalog(result), result)
+
+    def test_resolves_description_keys_only_from_adjacent_object_strings(self):
+        self.write({
+            "395": self.object(Description=r"[LocalizedText Strings\Objects:Coffee_Description]"),
+            "Mod.Coffee": self.object(Description="[LocalizedText Strings/Objects:Mod.Coffee-1_Description]"),
+            "Plain": self.object(Description="Freshly ground."),
+            "Other": self.object(Description=r"[LocalizedText Mods\Other:SomeKey]"),
+            "Token": self.object(Description="{{i18n:coffee.description}}"),
+            "Broken": self.object(Description="[LocalizedText Strings/Objects:../../not-a-key]"),
+        })
+        before = {item["id"]: item for item in load_catalog(self.file)["items"]}
+        self.assertEqual(before["395"]["description_key"], "Coffee_Description")
+        self.assertEqual(before["Mod.Coffee"]["description_key"], "Mod.Coffee-1_Description")
+        for item_id in ("Other", "Token", "Broken"):
+            self.assertNotIn("description_key", before[item_id])
+            self.assertNotIn("description", before[item_id])
+        strings = self.file.with_name("Strings_Objects.json")
+        strings.write_text(json.dumps({
+            "Mod.Coffee-1_Description": "Made with love.", "Unused": "Not a matching item.",
+            "Coffee_Description": "[LocalizedText Strings/Objects:Unused]",
+        }), encoding="utf-8-sig")
+        snapshot = load_catalog(self.file)
+        by_id = {item["id"]: item for item in snapshot["items"]}
+        self.assertEqual(by_id["Mod.Coffee"]["description"], "Made with love.")
+        self.assertNotIn("description_key", by_id["Mod.Coffee"])
+        self.assertEqual(by_id["395"], before["395"])
+        self.assertEqual(by_id["Plain"], before["Plain"])
+        self.assertNotIn("Not a matching item.", json.dumps(snapshot))
+        strings.unlink()
+        self.assertEqual(validate_catalog(snapshot), snapshot)
+
+    def test_invalid_or_linked_companion_never_replaces_a_valid_key(self):
+        self.write({"395": self.object(Description="[LocalizedText Strings/Objects:Coffee_Description]")})
+        strings = self.file.with_name("Strings_Objects.json")
+        expected = load_catalog(self.file)["items"]
+        for raw in ('not json', '[]', '{"Coffee_Description":"One","Coffee_Description":"Two"}'):
+            strings.write_text(raw)
+            self.assertEqual(load_catalog(self.file)["items"], expected)
+        strings.write_text(json.dumps({"Coffee_Description": "Should not be read."}))
+        with patch("meetcute_core.catalog.MAX_STRINGS_BYTES", 10):
+            self.assertEqual(load_catalog(self.file)["items"], expected)
+        other = strings.rename(self.file.with_name("other.json"))
+        try:
+            strings.symlink_to(other)
+        except OSError:
+            self.skipTest("No permission to create symbolic links on this system.")
+        self.assertEqual(load_catalog(self.file)["items"], expected)
+
+    def test_description_metadata_and_resolved_size_are_bounded(self):
+        for value in (None, 8, " ", "\x00", "\ud800", "a" * 4097, "{{i18n:missing}}"):
+            snapshot = self.snapshot()
+            snapshot["items"][0]["description"] = value
+            with self.subTest(value=repr(value)[:20]), self.assertRaises(CatalogValidationError):
+                validate_catalog(snapshot)
+        for key in (None, "", "too long " * 40, "../bad", "Mods/Name:key", "A:B", "a" * 241):
+            snapshot = self.snapshot()
+            snapshot["items"][0]["description_key"] = key
+            with self.subTest(key=key), self.assertRaises(CatalogValidationError):
+                validate_catalog(snapshot)
+        snapshot = self.snapshot()
+        snapshot["items"][0].update(description_key="Key", description="Conflicting text")
+        with self.assertRaises(CatalogValidationError):
+            validate_catalog(snapshot)
+        self.write({i: self.object(Description="[LocalizedText Strings/Objects:Shared]") for i in ("A", "B")})
+        self.file.with_name("Strings_Objects.json").write_text('{"Shared": "123456"}')
+        with patch("meetcute_core.catalog.MAX_DESCRIPTION_BYTES", 10), self.assertRaises(CatalogValidationError):
+            load_catalog(self.file)
 
     def test_explicit_gift_exclusions_and_default_true_are_respected(self):
         result = load_catalog(self.write({
@@ -150,6 +220,7 @@ class CatalogTests(unittest.TestCase):
         malformed = [None, [], "Coffee/395", {}, {"Name": "Invalid"}, self.object(Category=True),
                      self.object(Category="-7"), self.object(Category=None), self.object(Category=2 ** 32),
                      self.object(Name=None), self.object(DisplayName=4), self.object(Type=4), self.object(Type=None),
+                     self.object(Description=5), self.object(Description="a" * 4097),
                      self.object(CanBeGivenAsGift=None), self.object(CanBeGivenAsGift="false"),
                      self.object(ContextTags="not_giftable"), self.object(ContextTags=[None]),
                      self.object(CanBeGivenAsGift=False, Name=None)]

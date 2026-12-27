@@ -93,7 +93,7 @@ class GiftDragTests(QtTestCase):
     def test_mouse_gesture_starts_tulip_drag_and_cancel_preserves_assignments(self):
         self.page.search.setText("Tulip")
         self.app.processEvents()
-        library = self.page.library
+        library = self.page.lists["like"]
         tulip = next(library.item(row) for row in range(library.count())
                      if library.item(row).data(Qt.ItemDataRole.UserRole) == TULIP)
         before = self.page.dump()
@@ -133,21 +133,25 @@ class GiftDragTests(QtTestCase):
         self.assertFalse(captured["pixmap"].isNull())
         self.assertEqual(self.page.dump(), before)
         self.assertEqual(changes.count(), 0)
-        for target in [library, *self.page.lists.values()]:
+        for target in self.page.groups.values():
             self.assert_highlight(target, False)
 
     def test_native_drops_move_tulip_between_tastes_and_restore_default(self):
         for panel in (False, True):
             with self.subTest(surface="panel" if panel else "viewport"):
                 changes = QSignalSpy(self.page.changed)
-                self.drop(self.page.library, self.page.lists["love"], panel=panel)
+                self.drop(self.page.lists["like"], self.page.lists["love"], panel=panel)
                 self.assertEqual(self.page.dump()["love"], [TULIP])
                 self.drop(self.page.lists["love"], self.page.lists["hate"], panel=panel)
                 self.assertEqual(self.page.dump()["love"], [])
                 self.assertEqual(self.page.dump()["hate"], [TULIP])
                 self.drop(self.page.lists["hate"], self.page.library, panel=panel)
+                self.assertEqual(self.page.dump()["neutral"], [TULIP])
+                self.assertEqual(self.page.library.selected_values(), [TULIP])
+                self.page.reset_button.click()
+                self.assertEqual(self.page.lists["like"].selected_values(), [TULIP])
                 self.assertTrue(all(not values for values in self.page.dump().values()))
-                self.assertEqual(changes.count(), 3)
+                self.assertEqual(changes.count(), 4)
 
     def test_native_drag_leave_clears_feedback_without_assigning(self):
         before = self.page.dump()
@@ -177,6 +181,16 @@ class GiftDragTests(QtTestCase):
                     self.assertFalse(event.isAccepted())
                 self.assert_highlight(target, False)
                 self.assertEqual(self.page.dump(), before)
+
+    def test_inherited_taste_is_not_starred_by_same_bucket_drop_or_shortcut(self):
+        self.page.search.setText("Acorn")
+        group = self.page.lists["dislike"]
+        changed = QSignalSpy(self.page.changed)
+        event = self.dispatch(QDropEvent, group.viewport(), group, self.mime(["(O)309"]))
+        self.assertFalse(event.isAccepted())
+        QTest.keyClick(group, Qt.Key.Key_3)
+        self.assertEqual(self.page.memberships(), {})
+        self.assertEqual(changed.count(), 0)
 
     def test_same_taste_drop_is_ignored_without_dirtying_or_reordering(self):
         self.page.assign_items([TULIP, "(O)66"], "love")

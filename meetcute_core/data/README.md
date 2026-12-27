@@ -6,9 +6,21 @@ independently published extractions containing the same **807 object IDs**.
 It is not a claim that every row can be obtained and gifted in every game state.
 
 Only factual identifiers, short English item names, category numbers, sprite
-asset keys/indexes, and MEETC#TE's category filter labels are bundled. No sprites, descriptions,
+asset keys/indexes, localization keys, and MEETC#TE's category filter labels are bundled. No sprites, descriptions,
 dialogue, textures, or game implementation are redistributed in this catalog.
 The application does not contact these sources at runtime.
+
+### Gift descriptions
+
+`object_description_keys.json` maps all 807 base object IDs in 1.6.15 to
+their localization keys, including objects a mod can make giftable. The desktop
+reads the actual text from the connected game's `Strings/Objects.xnb` in memory.
+The optional Content Patcher import retains descriptions supplied in the user's
+export. To regenerate the key index from a local 1.6.15 installation, run
+
+```sh
+uv run --locked python -m scripts.build_object_description_keys "/path/to/Content" > meetcute_core/data/object_description_keys.json
+```
 
 ## Pinned input sources
 

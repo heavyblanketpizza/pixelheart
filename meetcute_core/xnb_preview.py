@@ -250,7 +250,7 @@ def _lz4(payload, expected):
     return bytes(result)
 
 
-def _xnb_object(payload):
+def _xnb_object(payload, *, max_readers=32):
     """Return (reader type name, bounded primary object payload)."""
     if len(payload) > MAX_PACKED:
         raise XnbError("The game asset exceeds the compressed size limit.")
@@ -269,7 +269,7 @@ def _xnb_object(payload):
         packed = reader.take(len(payload) - reader.pos)
         reader = Reader(_lzx(packed, expected) if flags & 0x80 else _lz4(packed, expected))
     count = reader.seven()
-    if not 1 <= count <= 32:
+    if not 1 <= count <= max_readers:
         raise XnbError("The XNB reader table is invalid.")
     types = []
     for _ in range(count):

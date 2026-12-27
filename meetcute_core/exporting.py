@@ -18,14 +18,31 @@ from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 
+from .artwork import PORTRAIT_REQUIREMENTS, portrait_scale, sprite_dimensions_valid
 from .birthdays import birthdays_on
-from .story import compile_story, event_game_id, exported_mod_id, exported_npc_id, normalize_event, story_issues, story_repeat_events
+from .event_assets import parse_event_assets, serialize_event_assets
+from .story import (
+    compile_story,
+    event_game_id,
+    exported_mod_id,
+    exported_npc_id,
+    is_v2_event,
+    normalize_event,
+    story_issues,
+    story_repeat_events,
+)
+from .story_compiler import compile_event_pack, validate_event_pack
+from .routine import is_v2_routine, parse_routine
+from .routine_compiler import compile_routine_pack
+from .routine_sim import validate_routine_pack
 from .life import compile_life, life_issues
 from .world import WorldError, world_character, world_issues, compile_world, exported_location_id
 from .validation import GENDERS
 from .dialogue_templates import MAX_DIALOGUES
+from .gift_reactions import birthday_patches, dialogue_lines, is_gift_dialogue, reaction_lines
+from .hd_portraits import register_portraits, SCALE_UP_MIN_VERSION, SCALE_UP_URL
 from .installation import _compare_semver, _parse_semver
-from .provenance import source_metadata
+from .provenance import artwork_source_metadata, source_metadata
 
 
 CONTENT_PATCHER_FORMAT = "2.9.0"
@@ -34,6 +51,25 @@ _EVENT_REPEATER_MIN_SEMVER = _parse_semver(EVENT_REPEATER_MIN_VERSION)
 MAX_ARTWORK_BYTES = 5 * 1024 * 1024
 SEASONS = {"spring", "summer", "fall", "winter"}
 APPEARANCE_VARIANTS = ("spring", "summer", "fall", "winter", "beach")
+RESORT_GREETING = "It's a lovely day to be by the water."
+
+
+def island_visits_enabled(character, appearances):
+    """An assigned resort outfit opts into visits unless the author turned them off."""
+    beach = appearances.get("beach") if isinstance(appearances, Mapping) else None
+    return bool(isinstance(beach, Mapping) and (beach.get("portrait") or beach.get("sprite"))
+                and character.get("island_visits", True) is True)
+
+
+def _check_kiss(data, size, field, add):
+    index = data.get("kiss_sprite_index", 28)
+    if type(index) is not int or index < 0:
+        if field == "sprite":
+            add("error", field, "Choose a nonnegative kiss frame number.")
+    elif size and index >= size[1] // 32 * 4:
+        add("error", field, f"Kiss frame #{index} is outside this sprite sheet. Choose another frame or restore the missing row.")
+
+
 ENUMS = {
     "age": {"adult"},
     "manners": {"polite", "neutral", "rude"},
@@ -152,11 +188,15 @@ def _artwork_size(path, kind, romanceable, add):
         return None
     width, height = size
     if kind == "portrait":
-        valid = width == 128 and height >= 192 and height % 64 == 0
-        expected = "128 px wide and at least 192 px high, in rows of 64 px (six 64×64 expressions)"
+        valid = portrait_scale(width, height)
+        expected = PORTRAIT_REQUIREMENTS
+        if valid > 1:
+            add("success", kind, f"HD portraits · {width // 2} × {width // 2} per expression ({valid}×). "
+                f"Full resolution retained. Requires Scale Up Unofficial {SCALE_UP_MIN_VERSION}+.")
+            return size
     else:
         minimum = 416 if romanceable else 128
-        valid = width == 64 and height >= minimum and height % 32 == 0
+        valid = sprite_dimensions_valid(width, height, romanceable)
         expected = f"64 px wide and at least {minimum} px high, in rows of 32 px"
         if romanceable:
             expected += "; romance needs the kiss and wedding frames through frame 50"
@@ -197,34 +237,83 @@ def _appearance_sheets(appearances, add):
 def _invalid_portrait_labels(text, frame_count):
     """Yield bounded labels for numeric portrait selections outside the sheet."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#$b#")
-    for number in re.findall(r"\$(\d+)(?=#|\Z)", normalized):
+    for number in re.findall(r"\$(\d+)(?=#|\|\||\Z)", normalized):
         significant = number.lstrip("0") or "0"
 
         if len(significant) > len(str(frame_count - 1)) or int(significant) >= frame_count:
             yield number if len(number) <= 16 else number[:12] + "…"
 
 
+def _portrait_count(size):
+    """A sheet has two expressions per row regardless of its scale."""
+    width, height = size
+    return 2 * (height // (width // 2))
+
+
 def _validate_portrait_indices(dialogues, size, add, appearance=None):
     if not size:
         return
-    frame_count = size[0] // 64 * (size[1] // 64)
+    frame_count = _portrait_count(size)
     for index, entry in enumerate(dialogues):
-        if isinstance(entry, dict):
-
-            for label in _invalid_portrait_labels(_text(entry.get("text")), frame_count):
+        if not isinstance(entry, dict):
+            continue
+        for reply, line in enumerate(dialogue_lines(entry)):
+            for label in _invalid_portrait_labels(_text(line), frame_count):
                 field = f"appearances.{appearance}.portrait" if appearance else f"dialogues.{index}"
                 detail = f"{appearance.title()} appearance, dialogue {index + 1}: " if appearance else ""
-                add("error", field, f"{detail}Portrait ${label} is outside your {frame_count}-frame portrait sheet.")
+                if reply:
+                    detail += f"Reply {reply + 1} · "
+                message = f"{detail}Portrait ${label} is outside your {frame_count}-frame portrait sheet."
+                if reply and not appearance:
+                    add("error", field, message, reply=reply)
+                else:
+                    add("error", field, message)
 
 
 def _validate_story_portrait_indices(data, size, add, appearance=None):
-    """Check only speech that will use the authored NPC's portrait in-game."""
+    """Check only speech that will use the authored NPC's portrait in-game (v1 & v2)."""
     if not size or not isinstance(data.get("events"), list):
         return
-    frame_count = size[0] // 64 * (size[1] // 64)
+    frame_count = _portrait_count(size)
     own_actors = {"$npc", _text(data.get("internal_name")), exported_npc_id(data)}
+    detail = f"{appearance.title()} appearance: " if appearance else ""
     for index, event in enumerate(data["events"]):
-        if not isinstance(event, dict) or not isinstance(event.get("story"), dict):
+        if not isinstance(event, dict):
+            continue
+        if is_v2_event(event):
+            if event.get("status") != "ready":
+                continue
+            def _scan_v2_beats(beats, path_prefix):
+                for b_idx, beat in enumerate(beats if isinstance(beats, list) else []):
+                    if not isinstance(beat, dict):
+                        continue
+                    anchor = beat.get("anchor")
+                    if not isinstance(anchor, dict):
+                        continue
+                    if anchor.get("kind") == "dialogue" and _text(anchor.get("actor")) in own_actors:
+                        texts = [_text(anchor.get("text"))] + [
+                            _text(t) for t in (anchor.get("split_texts") or []) if isinstance(t, str)
+                        ]
+                        joined = "#".join(texts).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#$b#")
+                        for label in _invalid_portrait_labels(joined, frame_count):
+                            add("error", f"{path_prefix}.{b_idx}", f"{detail}Scene dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.")
+                    elif anchor.get("kind") == "choice":
+                        for o_idx, opt in enumerate(anchor.get("quick_options") or []):
+                            if isinstance(opt, dict):
+                                _scan_v2_beats(opt.get("beats"), f"{path_prefix}.{b_idx}.quick_options.{o_idx}.beats")
+            for s_idx, cut in enumerate(event.get("scenes") or []):
+                if isinstance(cut, dict):
+                    _scan_v2_beats(cut.get("beats"), f"events.{index}.scenes.{s_idx}.beats")
+            for bid, br in (event.get("branches") or {}).items() if isinstance(event.get("branches"), dict) else []:
+                if isinstance(br, dict):
+                    segs = br.get("segments") or []
+                    for seg_idx, seg in enumerate(segs):
+                        if isinstance(seg, dict) and (seg.get("segment_kind") == "scene_cut" or "map_ref" in seg):
+                            _scan_v2_beats(seg.get("beats"), f"events.{index}.branches.{bid}.segments.{seg_idx}.beats")
+                        elif isinstance(seg, dict):
+                            _scan_v2_beats([seg], f"events.{index}.branches.{bid}.segments")
+            continue
+        if not isinstance(event.get("story"), dict):
             continue
         story = normalize_event(event)["story"]
         if story.get("stage") != "ready" or not isinstance(story.get("beats"), list):
@@ -238,7 +327,6 @@ def _validate_story_portrait_indices(data, size, add, appearance=None):
             text = "#".join(texts).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "#$b#")
             for label in _invalid_portrait_labels(text, frame_count):
                 field = f"events.{index}.story.beats.{beat_index}"
-                detail = f"{appearance.title()} appearance: " if appearance else ""
                 add("error", field, f"{detail}Scene dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.")
 
 
@@ -300,16 +388,20 @@ def _engagement_lines(data, add=None):
 def _validate_extra_portrait_indices(data, size, add, appearance=None):
     if not size:
         return
-    frame_count = size[0] // 64 * (size[1] // 64)
+    frame_count = _portrait_count(size)
     detail = f"{appearance.title()} appearance: " if appearance else ""
     gifts = data.get("gifts", {})
     reactions = gifts.get("reactions") if isinstance(gifts, Mapping) else None
     if isinstance(reactions, Mapping):
-        for taste, line in reactions.items():
-            if taste in DEFAULT_GIFT_REACTIONS and isinstance(line, str):
+        for taste, value in reactions.items():
+            if taste not in DEFAULT_GIFT_REACTIONS:
+                continue
+            for reply, line in enumerate(reaction_lines(value)):
                 for label in _invalid_portrait_labels(_text(line), frame_count):
+                    prefix = f"Reply {reply + 1} · " if reply else ""
                     add("error", f"gifts.reactions.{taste}",
-                        f"{detail}Gift reaction portrait ${label} is outside your {frame_count}-frame portrait sheet.")
+                        f"{detail}{prefix}Gift reaction portrait ${label} is outside your {frame_count}-frame portrait sheet.",
+                        reply=reply)
     if data.get("romanceable") and data.get("engagement_dialogue") is not None:
         for slot, line in enumerate(_engagement_lines(data)):
             for label in _invalid_portrait_labels(line, frame_count):
@@ -317,12 +409,15 @@ def _validate_extra_portrait_indices(data, size, add, appearance=None):
                     f"{detail}Engagement dialogue portrait ${label} is outside your {frame_count}-frame portrait sheet.")
 
 
-def validate_character(data, portrait_path=None, sprite_path=None, *, appearances=None, world=None, project_root=None):
+def validate_character(data, portrait_path=None, sprite_path=None, *, appearances=None, world=None, project_root=None, event_assets=None):
     """Return issues for default and optional appearance sheets without mutation."""
     issues = []
 
-    def add(level, field, message):
-        issues.append({"level": level, "field": field, "message": message})
+    def add(level, field, message, *, reply=0):
+        issue = {"level": level, "field": field, "message": message}
+        if reply:
+            issue["reply"] = reply
+        issues.append(issue)
 
     if not isinstance(data, dict):
         add("error", "project", "Character data must be an object.")
@@ -406,47 +501,64 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
             add("error", field, "Dialogue text cannot be empty.")
         if "{{" in line:
             add("error", field, "Content Patcher {{tokens}} are not supported in authored dialogue; use game dialogue commands instead.")
+        if is_gift_dialogue(entry) and "alternatives" in entry:
+            if not isinstance(entry["alternatives"], list):
+                add("error", field, "Alternatives must be a list of replies for a gift occasion.")
+            else:
+                for number, reply in enumerate(entry["alternatives"], 2):
+                    if not _text(reply) or "\x00" in reply or len(reply) > 8000:
+                        add("error", field, f"Gift reply {number} needs 1 to 8000 characters. Fill it in or remove it.",
+                            reply=number - 1)
+                    elif "{{" in reply:
+                        add("error", field, f"Remove Content Patcher tokens from gift reply {number}.", reply=number - 1)
     if dialogues and "Introduction" not in seen:
         add("warning", "dialogues", "Add an Introduction dialogue for the first meeting.")
     if dialogues and any(day not in seen for day in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
         add("warning", "dialogues", "Some weekdays lack fallback dialogue; the game may use a generic greeting.")
 
-    schedule = data.get("schedule", [])
-    if not isinstance(schedule, list) or not schedule:
-        add("error", "schedule", "Add at least one stop for the default daily schedule.")
-        schedule = []
-    previous = -1
-    for index, stop in enumerate(schedule):
-        field = f"schedule.{index}"
-        if not isinstance(stop, dict):
-            add("error", field, "Each schedule stop must specify a time, map, and tile coordinates.")
-            continue
-        try:
-            time = _time(stop.get("time"))
-            if time <= previous:
-                add("error", field, "Schedule times must increase, with no duplicate times.")
-            previous = time
-        except ValueError:
-            add("error", field, "Use a valid ten-minute time from 06:00 to 26:00, such as 09:30.")
-        if not MAP_NAME.fullmatch(_text(stop.get("location"))):
-            add("error", field, "Schedule locations must be internal map names, such as Town.")
-        for axis in ("x", "y"):
+    has_v2_routine = is_v2_routine(data.get("routine"))
+    if has_v2_routine:
+        rpack = parse_routine(data.get("routine"))
+        has_any_stop = any(r.enabled and r.stops for r in rpack.rules)
+        if not has_any_stop:
+            add("error", "routine", "Add at least one stop to an enabled daily schedule.")
+    else:
+        schedule = data.get("schedule", [])
+        if not isinstance(schedule, list) or not schedule:
+            add("error", "schedule", "Add at least one stop for the default daily schedule.")
+            schedule = []
+        previous = -1
+        for index, stop in enumerate(schedule):
+            field = f"schedule.{index}"
+            if not isinstance(stop, dict):
+                add("error", field, "Each schedule stop must specify a time, map, and tile coordinates.")
+                continue
             try:
-                if not 0 <= _integer(stop.get(axis)) <= 4095:
-                    raise ValueError
+                time = _time(stop.get("time"))
+                if time <= previous:
+                    add("error", field, "Schedule times must increase, with no duplicate times.")
+                previous = time
             except ValueError:
-                add("error", field, f"Schedule {axis.upper()} must be a whole tile coordinate from 0 to 4095.")
-        try:
-            _facing(stop.get("facing", "down"))
-        except ValueError:
-            add("error", field, "Facing must be up, right, down, left, or 0–3.")
-    if any(isinstance(stop, dict) and stop.get("activity") for stop in schedule):
-        add("warning", "schedule", "Activity descriptions are saved as author notes. Exported stops set position and facing, without custom animations.")
-    add("warning", "schedule", "Map names, walkable tiles, and routes require in-game testing. One daily route is used for all seasons and weather.")
+                add("error", field, "Use a valid ten-minute time from 06:00 to 26:00, such as 09:30.")
+            if not MAP_NAME.fullmatch(_text(stop.get("location"))):
+                add("error", field, "Schedule locations must be internal map names, such as Town.")
+            for axis in ("x", "y"):
+                try:
+                    if not 0 <= _integer(stop.get(axis)) <= 4095:
+                        raise ValueError
+                except ValueError:
+                    add("error", field, f"Schedule {axis.upper()} must be a whole tile coordinate from 0 to 4095.")
+            try:
+                _facing(stop.get("facing", "down"))
+            except ValueError:
+                add("error", field, "Facing must be up, right, down, left, or 0–3.")
+        if any(isinstance(stop, dict) and stop.get("activity") for stop in schedule):
+            add("warning", "schedule", "Activity descriptions are saved as author notes. Exported stops set position and facing, without custom animations.")
+        add("warning", "schedule", "Map names, walkable tiles, and routes require in-game testing. One daily route is used for all seasons and weather.")
 
     gifts = data.get("gifts", {})
     if not isinstance(gifts, dict):
-        add("error", "gifts", "Gift tastes must be grouped into love, like, dislike, and hate.")
+        add("error", "gifts", "Group gifts by love, like, neutral, dislike or hate.")
         gifts = {}
     gift_tastes = {}
     for taste in ALL_GIFT_TASTES:
@@ -468,16 +580,24 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
         if not isinstance(reactions, Mapping):
             add("error", "gifts.reactions", "Gift reactions must map love, like, dislike, hate, or neutral to dialogue text.")
         else:
-            for taste, line in reactions.items():
+            for taste, value in reactions.items():
                 field = f"gifts.reactions.{taste}"
                 if taste not in DEFAULT_GIFT_REACTIONS:
                     add("error", field, "Use love, like, dislike, hate, or neutral for gift reactions.")
-                elif not isinstance(line, str) or "\x00" in line:
-                    add("error", field, "Gift reaction must be plain text.")
-                elif "/" in line:
-                    add("error", field, "Remove '/' from this gift reaction (Stardew uses '/' to separate gift tastes).")
-                elif "{{" in line:
-                    add("error", field, "Content Patcher {{tokens}} are not supported in gift reactions; use game dialogue commands instead.")
+                    continue
+                lines = reaction_lines(value)
+                if not lines:
+                    add("error", field, "Provide a gift reply or use the default.")
+                for number, line in enumerate(lines, 1):
+                    if not isinstance(line, str) or "\x00" in line or len(line) > 2000:
+                        add("error", field, f"Gift reply {number} must be text of at most 2000 characters.", reply=number - 1)
+                    elif len(lines) > 1 and not line.strip():
+                        add("error", field, f"Gift reply {number} is empty. Fill it in or remove it.", reply=number - 1)
+                    elif "/" in line:
+                        add("error", field, f"Remove '/' from gift reply {number} (Stardew uses '/' to separate gift tastes).",
+                            reply=number - 1)
+                    elif "{{" in line:
+                        add("error", field, f"Remove Content Patcher tokens from gift reply {number}.", reply=number - 1)
     if not gift_tastes:
         add("warning", "gifts", "No personal gift tastes are set; the game will use universal tastes.")
     if data.get("engagement_dialogue") is not None:
@@ -501,7 +621,11 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
                             add("error", f"life.{kind}.{index}.source", str(exc))
 
     portrait_size = _artwork_size(portrait_path, "portrait", romanceable, add)
-    _artwork_size(sprite_path, "sprite", romanceable, add)
+    sprite_size = _artwork_size(sprite_path, "sprite", romanceable, add)
+    if romanceable:
+        _check_kiss(data, sprite_size, "sprite", add)
+        if type(data.get("kiss_sprite_facing_right", True)) is not bool:
+            add("error", "sprite", "Choose a left or right facing direction for the kiss.")
     _validate_portrait_indices(dialogues, portrait_size, add)
     _validate_story_portrait_indices(data, portrait_size, add)
     _validate_life_portrait_indices(data, portrait_size, add)
@@ -513,13 +637,23 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
 
         for kind, path in sheets.items():
             size = _artwork_size(path, kind, romanceable and variant != "beach", add_appearance)
+            if kind == "sprite" and romanceable and variant != "beach":
+                _check_kiss(data, size, f"appearances.{variant}.sprite", add)
             if kind == "portrait":
                 _validate_portrait_indices(dialogues, size, add, variant)
                 _validate_story_portrait_indices(data, size, add, variant)
                 _validate_life_portrait_indices(data, size, add, variant)
                 _validate_extra_portrait_indices(data, size, add, variant)
     if "beach" in appearance_sheets:
-        add("warning", "appearances.beach", "Beach artwork is exported as island attire. Island visits remain disabled; resort participation needs separate setup and in-game testing.")
+        if type(data.get("island_visits", True)) is not bool:
+            add("error", "appearances.beach", "Choose whether to enable visits to the island resort.")
+        elif island_visits_enabled(data, appearance_sheets):
+            note = "Beach art is island attire. Visits are eligible when the resort opens. Check the outfit and return route in game."
+            if not any(isinstance(row, dict) and _text(row.get("trigger")).strip() == "Resort" for row in dialogues):
+                note += f" The pack includes a fallback Resort line “{RESORT_GREETING}” Write your own in Conversations → At the island resort."
+            add("warning", "appearances.beach", note)
+        else:
+            add("warning", "appearances.beach", "Beach artwork is included. Island visits are switched off in Portraits & sprites.")
     if romanceable:
         life = data.get("life", {})
         has_spouse_lines = isinstance(life, dict) and any(
@@ -534,9 +668,39 @@ def validate_character(data, portrait_path=None, sprite_path=None, *, appearance
         room_note = "the supplied spouse-room section" if has_spouse_room else "the game's default spouse room"
         has_patio = isinstance(world, dict) and world.get("spouse_patio") is not None
         room_note += ", with their own patio" if has_patio else ", with no patio outside"
-        add("warning", "romanceable", f"Romance uses {dialogue_note} and {room_note}. Test courtship, marriage, home routines, and kiss frame 28 in-game. Festival participation remains disabled.")
-    issues.extend(story_issues(data))
-    issues.extend(life_issues(data))
+        fest_tail = "" if has_v2_routine else " Festival participation remains disabled."
+        add("warning", "romanceable", f"Romance uses {dialogue_note} and {room_note}. Test courtship, marriage, home routines, and kiss frame {data.get('kiss_sprite_index', 28)} in-game.{fest_tail}")
+    if has_v2_routine:
+        outfit_counts: dict[str, int] = {}
+        if sprite_size:
+            outfit_counts["default"] = (sprite_size[1] // 32) * 4
+        for variant, sheets in appearance_sheets.items():
+            sp = sheets.get("sprite")
+            if sp is not None:
+                try:
+                    with Image.open(sp) as im:
+                        outfit_counts[variant] = (im.height // 32) * 4
+                except (OSError, UnidentifiedImageError):
+                    pass
+        parsed_assets = parse_event_assets(event_assets) if event_assets is not None else None
+        issues.extend(
+            validate_routine_pack(
+                parse_routine(data.get("routine")),
+                event_assets=parsed_assets,
+                character=data,
+                outfit_frame_counts=outfit_counts or None,
+            )
+        )
+    if event_assets is not None:
+        issues.extend(
+            validate_event_pack(data, event_assets, world=world, project_root=project_root)
+        )
+    issues.extend(story_issues(data, event_assets=event_assets))
+    if has_v2_routine and isinstance(data.get("life"), dict):
+        life_only_data = {**data, "life": {**data["life"], "routines": []}}
+        issues.extend(life_issues(life_only_data))
+    else:
+        issues.extend(life_issues(data))
     if not any(issue["level"] == "error" for issue in issues):
         add("success", "export", "Structural checks passed. This NPC pack still needs to be tested in Stardew Valley.")
     return issues
@@ -551,7 +715,9 @@ def _story_test_guide(data, patches, mod_id, npc_id):
     """Describe the exact compiled events, resolving CP tokens for game testing."""
     entries = {
         key.split("/", 1)[0]: (patch["Target"], key, script)
-        for patch in patches for key, script in patch["Entries"].items()
+        for patch in patches
+        if patch.get("Action") == "EditData" and isinstance(patch.get("Entries"), dict)
+        for key, script in patch["Entries"].items()
     }
     events = [normalize_event(event) for event in data.get("events", [])
               if isinstance(event, dict) and event_game_id(event, data) in entries]
@@ -559,13 +725,18 @@ def _story_test_guide(data, patches, mod_id, npc_id):
     relationships = {entry["id"]: entry for entry in data.get("relationships", [])
                      if isinstance(entry, dict) and isinstance(entry.get("id"), str)}
 
+    def _prev_id(ev):
+        if is_v2_event(ev):
+            prereqs = ev.get("trigger", {}).get("prerequisite_event_ids", [])
+            return prereqs[0] if prereqs else ""
+        return ev.get("story", {}).get("previous_event_id", "")
+
     ordered = []
     pending = list(events)
     while pending:
         completed = {event["id"] for event in ordered}
         available = [event for event in pending
-                     if event.get("story", {}).get("previous_event_id") not in by_id
-                     or event["story"]["previous_event_id"] in completed]
+                     if _prev_id(event) not in by_id or _prev_id(event) in completed]
         if not available:
             available = pending[:]
         ordered.extend(available)
@@ -604,16 +775,18 @@ def _story_test_guide(data, patches, mod_id, npc_id):
         "Exported scenes (prerequisites first)", "",
     ]
     for number, event in enumerate(ordered, 1):
-        story = event.get("story", {})
+        story = event.get("story", {}) if not is_v2_event(event) else {}
         event_id = event_game_id(event, data)
         target, key, _ = entries[event_id]
-        previous = by_id.get(story.get("previous_event_id"))
-        relation = relationships.get(story.get("relationship_id"))
+        previous = by_id.get(_prev_id(event))
+        rel_id = event.get("extra", {}).get("relationship_id") if is_v2_event(event) else story.get("relationship_id")
+        relation = relationships.get(rel_id)
+        is_daily = (event.get("trigger", {}).get("repeat") == "daily") if is_v2_event(event) else (story.get("repeat") == "daily")
         lines.extend([
             f"{number}. {_text(event.get('name')) or 'Untitled scene'}",
             f"   Event ID: {resolve(event_id)}",
             f"   Location: {target.removeprefix('Data/Events/')}",
-            f"   Repeat: {'Daily (Event Repeater; resets after sleep or save reload)' if story.get('repeat') == 'daily' else 'Once'}",
+            f"   Repeat: {'Daily (Event Repeater; resets after sleep or save reload)' if is_daily else 'Once'}",
         ])
         conditions = key.split("/")[1:]
         lines.append("   Conditions: " + ("; ".join(resolve(value) for value in conditions if value) or "No additional conditions"))
@@ -653,7 +826,7 @@ def _story_test_guide(data, patches, mod_id, npc_id):
 def _portable_artwork(record, filename):
     """The ZIP contains the selected sheet, with its portable source notices."""
     try:
-        metadata = source_metadata(record) if isinstance(record, dict) else {}
+        metadata = artwork_source_metadata(record) if isinstance(record, dict) else {}
     except ValueError as exc:
         raise ExportValidationError([{"level": "error", "field": "artwork.source", "message": str(exc)}]) from exc
     return {"original": filename, "selected": "original", **metadata} if metadata else filename
@@ -666,7 +839,7 @@ def _asset_credits(document):
     def add(label, record):
         if not isinstance(record, dict):
             return
-        metadata = source_metadata(record)
+        metadata = artwork_source_metadata(record)
         if "source" in metadata:
             notices.append((label, metadata["source"]))
         for source in metadata.get("source_history", []):
@@ -741,11 +914,17 @@ def build_mod_archive(
     world=None,
     project_root=None,
     project_document=None,
+    event_assets=None,
 ) -> bytes:
     """Return a complete ZIP or raise ExportValidationError for known blockers."""
     if world is None and isinstance(project_document, dict):
         world = project_document.get("world")
-    issues = validate_character(data, portrait_path, sprite_path, appearances=appearances, world=world, project_root=project_root)
+    if event_assets is None and isinstance(project_document, dict):
+        event_assets = project_document.get("event_assets")
+    issues = validate_character(
+        data, portrait_path, sprite_path,
+        appearances=appearances, world=world, project_root=project_root, event_assets=event_assets,
+    )
     if portrait_path is None or sprite_path is None or any(issue["level"] == "error" for issue in issues):
         raise ExportValidationError(issues)
     original_data = data
@@ -789,6 +968,9 @@ def build_mod_archive(
     }
     if world_content:
         npc.update(world_content["npc_fields"])
+    if data.get("romanceable") and ("kiss_sprite_index" in data or "kiss_sprite_facing_right" in data):
+        npc.update(KissSpriteIndex=data.get("kiss_sprite_index", 28),
+                   KissSpriteFacingRight=data.get("kiss_sprite_facing_right", True))
     changes = [
         {"Action": "Load", "Target": f"Portraits/{npc_id}", "FromFile": "assets/portraits.png"},
         {"Action": "Load", "Target": f"Characters/{npc_id}", "FromFile": "assets/sprites.png"},
@@ -815,48 +997,159 @@ def build_mod_archive(
             appearance_backup[variant][kind] = filename
             changes.append({"Action": "Load", "Target": target, "FromFile": filename})
         npc.setdefault("Appearance", []).append(appearance)
+    if island_visits_enabled(data, appearance_backup):
+        npc["CanVisitIsland"] = "TRUE"
     raw_reactions = data.get("gifts", {}).get("reactions")
     custom_reactions = raw_reactions if isinstance(raw_reactions, Mapping) else {}
     tastes = []
     for taste in ALL_GIFT_TASTES:
-        custom = _normalize_dialogue(custom_reactions.get(taste, "")) if isinstance(custom_reactions.get(taste), str) else ""
+        # Stardew chooses a whole || branch before processing its dialogue boxes.
+        custom = "||".join(_normalize_dialogue(line) for line in reaction_lines(custom_reactions.get(taste, "")))
         reaction = custom or DEFAULT_GIFT_REACTIONS[taste]
         values = data.get("gifts", {}).get(taste, [])
         tastes.extend((reaction, " ".join(dict.fromkeys(_gift_id(value) for value in values))))
     changes.append({"Action": "EditData", "Target": "Data/NPCGiftTastes", "Entries": {npc_id: "/".join(tastes) + "/"}})
+    dialogue, birthdays = {}, {}
+    for entry in data["dialogues"]:
+        trigger = entry["trigger"].strip()
+        lines = [_normalize_dialogue(line) for line in dialogue_lines(entry)]
+        if trigger.startswith("AcceptBirthdayGift") and len(lines) > 1:
+            birthdays[trigger] = lines
+            dialogue[trigger] = lines[0]
+        else:
+            dialogue[trigger] = "||".join(lines)
+    if npc["CanVisitIsland"] == "TRUE":
+        dialogue.setdefault("Resort", RESORT_GREETING)
+    changes.extend(birthday_patches(npc_id, birthdays))
     if data.get("romanceable"):
         eng0, eng1 = _engagement_lines(data)
         changes.append({"Action": "EditData", "Target": "Data/EngagementDialogue", "Entries": {
             npc_id + "0": eng0,
             npc_id + "1": eng1,
         }})
-    story_patches = compile_story(data, npc_id=npc_id)
+    # Strict Content Patcher 2.x dependency ordering (MF-13):
+    # 1. Base character + appearance + custom event asset Load patches
+    # 2. World custom location patches (Data/Locations, Maps/..., AddWarps, Load Data/Events/<CustomLoc>)
+    # 3. Story EditData patches (Data/Events/<Loc> including Data/Events/Temp & custom locs)
+    # 4. Life patches + remaining world companion/furniture/patio/interior patches
+    has_v2_ready = any(
+        isinstance(ev, dict) and is_v2_event(ev) and ev.get("status") == "ready"
+        for ev in (data.get("events") or [])
+    )
+    v2_pack = None
+    if has_v2_ready or event_assets is not None:
+        v2_pack = compile_event_pack(
+            data,
+            event_assets,
+            world=world,
+            project_root=project_root,
+            npc_id=npc_id,
+            mod_id=mod_id,
+            v2_only=True,
+        )
+        changes.extend(v2_pack.asset_load_patches)
+
+    if world_content:
+        changes.extend(world_content.get("location_patches", world_content["patches"]))
+
+    skipped_pre_files: set[str] = set()
+    if v2_pack is not None and v2_pack.pre_story_patches:
+        loaded_targets = {
+            patch.get("Target")
+            for patch in changes
+            if isinstance(patch, dict) and patch.get("Action") == "Load"
+        }
+        for pre_patch in v2_pack.pre_story_patches:
+            if pre_patch.get("Target") not in loaded_targets:
+                changes.append(pre_patch)
+                loaded_targets.add(pre_patch.get("Target"))
+            elif isinstance(pre_patch.get("FromFile"), str):
+                skipped_pre_files.add(pre_patch["FromFile"])
+
+    merged_story_entries: dict[str, dict[str, str]] = {}
+    if v2_pack is not None:
+        for patch in v2_pack.event_patches:
+            target = patch["Target"]
+            merged_story_entries.setdefault(target, {}).update(patch["Entries"])
+    has_v1_events = any(not is_v2_event(ev) for ev in (data.get("events") or []))
+    if has_v1_events:
+        for patch in compile_story(
+            data,
+            npc_id=npc_id,
+            event_assets=event_assets,
+            world=world,
+            project_root=project_root,
+            skip_v2=True,
+        ):
+            target = patch["Target"]
+            merged_story_entries.setdefault(target, {}).update(patch["Entries"])
+    story_patches = [
+        {"Action": "EditData", "Target": target, "Entries": entries}
+        for target, entries in merged_story_entries.items()
+    ]
     changes.extend(story_patches)
-    life_content = compile_life(data, npc_id=npc_id)
+    has_v2_routine = is_v2_routine(data.get("routine"))
+    compiled_routine = None
+    if has_v2_routine:
+        compiled_routine = compile_routine_pack(
+            data,
+            parse_routine(data.get("routine")),
+            npc_id=npc_id,
+            mod_id=mod_id,
+            event_assets=parse_event_assets(event_assets) if event_assets is not None else None,
+            appearances=appearance_backup,
+        )
+        if compiled_routine.npc_fields:
+            npc.update(compiled_routine.npc_fields)
+        if compiled_routine.dialogue_entries:
+            for dk, dv in compiled_routine.dialogue_entries.items():
+                dialogue.setdefault(dk, dv)
+        changes.extend(compiled_routine.patches)
+
+    life_source = (
+        {**data, "life": {**data["life"], "routines": []}}
+        if (has_v2_routine and isinstance(data.get("life"), dict))
+        else data
+    )
+    life_content = compile_life(life_source, npc_id=npc_id)
     changes.extend(life_content["patches"])
     if world_content:
-        changes.extend(world_content["patches"])
+        if "other_patches" in world_content:
+            changes.extend(world_content["other_patches"])
         if world_content["dependencies"]:
             manifest["Dependencies"] = world_content["dependencies"]
-    route = "/".join(
-        f"{_time(stop['time'])} bed"
-        if stop["location"].strip().casefold() == "bed"
-        else f"{_time(stop['time'])} {stop['location'].strip()} {_integer(stop['x'])} {_integer(stop['y'])} {_facing(stop.get('facing', 'down'))}"
-        for stop in data["schedule"]
-    )
+    if compiled_routine is not None:
+        schedule_json = dict(compiled_routine.schedule_entries)
+    else:
+        route = "/".join(
+            f"{_time(stop['time'])} bed"
+            if stop["location"].strip().casefold() == "bed"
+            else f"{_time(stop['time'])} {stop['location'].strip()} {_integer(stop['x'])} {_integer(stop['y'])} {_facing(stop.get('facing', 'down'))}"
+            for stop in data["schedule"]
+        )
+        schedule_json = {"spring": route}
     files = {
         "manifest.json": manifest,
         "content.json": {"Format": CONTENT_PATCHER_FORMAT, "Changes": changes},
-        "assets/dialogue.json": {entry["trigger"].strip(): _normalize_dialogue(entry["text"]) for entry in data["dialogues"]},
-        "assets/schedule.json": {"spring": route},
+        "assets/dialogue.json": dialogue,
+        "assets/schedule.json": schedule_json,
         "project.json": {"format": "meetcute-project", "version": 1, "character": original_data},
         "validation.json": issues,
     }
+    if compiled_routine is not None:
+        files.update(compiled_routine.files)
+    if event_assets is not None:
+        files["project.json"]["event_assets"] = serialize_event_assets(parse_event_assets(event_assets))
     files.update(life_content["files"])
+    if v2_pack is not None:
+        for rel_name, payload in v2_pack.asset_files.items():
+            if rel_name not in skipped_pre_files:
+                files[rel_name] = payload
     if world_content:
         files.update(world_content["files"])
         files["project.json"]["world"] = world_content["world"]
-    repeat_events = story_repeat_events(data, npc_id=npc_id, mod_id=mod_id)
+    has_hd = register_portraits(manifest, changes, files, {"assets/portraits.png": portrait_path, **appearance_files})
+    repeat_events = story_repeat_events(data, npc_id=npc_id, mod_id=mod_id, event_assets=event_assets)
     if world_content:
         repeat_events.extend(world_content["repeat_events"])
     if repeat_events:
@@ -936,12 +1229,17 @@ def build_mod_archive(
                       "after sleeping and compare overlapping rules in their displayed order.",
                       "Inspect SMAPI logs. Keep project, NPC, and map identities stable after release.", ""])
         world_guide = "\n".join(lines)
+    hd_note = (
+        f"HD portraits require Scale Up Unofficial {SCALE_UP_MIN_VERSION}+ by Arborsm.\n"
+        f"Install it in Mods alongside Content Patcher before playing.\n{SCALE_UP_URL}\n\n"
+        if has_hd else ""
+    )
     readme = f"""{data['name']} — MEETC#TE NPC pack
 
 Target: Stardew Valley 1.6, SMAPI 4+, Content Patcher {CONTENT_PATCHER_FORMAT}+.
 NPC internal name: {npc_id}
 
-Install SMAPI, Content Patcher, and the required dependencies in manifest.json,
+{hd_note}Install SMAPI, Content Patcher, and the required dependencies in manifest.json,
 then extract this folder into your Mods folder.
 Run the game through SMAPI. Test on a backed-up save, meet the NPC at the home
 map and tile, and sleep once before checking the next day's full schedule.
@@ -962,15 +1260,17 @@ appearance palette remain authoring notes in project.json. Relationship arcs
 use linked events and player friendship effects, not custom NPC family data.
 The game gender is the selected Male, Female, or Undefined value. Legacy data
 without a gender field uses he/him for Male, she/her for Female, and Undefined
-otherwise. Original pronouns are preserved in project.json. Gift reaction text is a
-starter template. Unlisted gifts follow the game's universal tastes.
+otherwise. Original pronouns are preserved in project.json. Unlisted gifts follow
+the game's universal tastes. Gift replies rotate weekly and birthday replies
+rotate yearly. Test alternatives in different weeks or on successive birthdays.
 
-Romance uses the game's courtship and marriage systems, default kiss frame 28,
+Romance uses the game's courtship and marriage systems, kiss frame {npc.get('KissSpriteIndex', 28)},
 and generic spouse dialogue wherever authored lines do not apply. A supplied
 spouse-room section replaces the default room. Supporting cast and supplied maps
 are included when authored; WORLD_TESTING.txt records their identities and entrances.
-Sleep animations and festival or island participation require further authoring;
-festival and island participation remain disabled. project.json is an authoring
+Sleep animations require separate setup. Festival participation is disabled.
+Island resort visits are {'enabled once the resort opens' if npc['CanVisitIsland'] == 'TRUE' else 'disabled'}.
+Beach artwork is specific to the resort. project.json is an authoring
 backup. Desktop exports can reopen it after extracting the complete pack folder;
 they retain the creator plan, test records, and selected artwork and map references.
 

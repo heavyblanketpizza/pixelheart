@@ -26,7 +26,6 @@ class AutosaveDesktopTests(QtTestCase):
         self.settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=self.settings))
         self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=self.settings))
-        self.enterContext(patch("meetcute.story_page.EventsPage.update_scene_preview"))
         self.window = MainWindow(auto_download_icons=False)
         self.errors = self.enterContext(patch.object(self.window, "show_error"))
         self.history = self.window.project_history.history

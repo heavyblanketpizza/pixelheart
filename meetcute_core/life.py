@@ -15,7 +15,7 @@ from copy import deepcopy
 import re
 import uuid
 
-from .story import event_game_id, exported_npc_id
+from .story import StoryEvent, event_game_id, exported_npc_id, is_v2_event
 
 
 SEASONS = ("spring", "summer", "fall", "winter")
@@ -182,13 +182,58 @@ def _plain_dialogue_error(text):
     return ""
 
 
+def _event_id(event):
+    if isinstance(event, StoryEvent):
+        return event.id if isinstance(event.id, str) else None
+    if isinstance(event, dict) and isinstance(event.get("id"), str):
+        return event["id"]
+    return None
+
+
+def _event_is_ready(event):
+    if isinstance(event, StoryEvent):
+        return event.status == "ready"
+    if isinstance(event, dict):
+        if is_v2_event(event):
+            return event.get("status") == "ready"
+        story = event.get("story")
+        return isinstance(story, dict) and story.get("stage") == "ready"
+    return False
+
+
+def _event_repeat(event):
+    if isinstance(event, StoryEvent):
+        return event.trigger.repeat
+    if isinstance(event, dict):
+        if is_v2_event(event):
+            trigger = event.get("trigger")
+            if isinstance(trigger, dict):
+                return trigger.get("repeat", "once")
+            return getattr(trigger, "repeat", "once")
+        story = event.get("story")
+        return story.get("repeat", "once") if isinstance(story, dict) else "once"
+    return "once"
+
+
+def _character_events(character):
+    rows = character.get("events", [])
+    if not isinstance(rows, list):
+        return {}
+    result = {}
+    for row in rows:
+        event_id = _event_id(row)
+        if event_id is not None:
+            result[event_id] = row
+    return result
+
+
 def life_issues(character):
     raw = character.get("life", {})
     issues = life_structure_issues(raw)
     if issues:
         return issues
     life = normalize_life(raw)
-    events = {row.get("id"): row for row in character.get("events", []) if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    events = _character_events(character)
 
     def add(path, message, level="error"):
         issues.append({"level": level, "field": "life." + path, "message": message})
@@ -206,14 +251,11 @@ def life_issues(character):
             previous = conditions["after_event_id"]
             if previous:
                 prior = events.get(previous)
-                prior_story = prior.get("story", {}) if prior is not None else {}
-                if not isinstance(prior_story, dict):
-                    prior_story = {}
                 if prior is None:
                     add(path + ".conditions.after_event_id", "Choose an existing story event, or remove this requirement.")
-                elif prior_story.get("stage") != "ready":
+                elif not _event_is_ready(prior):
                     add(path + ".conditions.after_event_id", "Mark the required story event ready before including this rule.")
-                elif prior_story.get("repeat", "once") != "once":
+                elif _event_repeat(prior) != "once":
                     add(path + ".conditions.after_event_id", "Choose a one-time story event. Repeating events forget their completion each morning.")
             if kind != "routines":
                 if not row["text"].strip():
@@ -262,7 +304,7 @@ def compile_conditions(conditions, character, npc_id):
     if conditions["min_house_upgrade"]:
         result["FarmhouseUpgrade"] = "{{Range: " + str(conditions["min_house_upgrade"]) + ", 3}}"
     if conditions["after_event_id"]:
-        event = next(row for row in character.get("events", []) if row.get("id") == conditions["after_event_id"])
+        event = next(row for row in (character.get("events") or []) if _event_id(row) == conditions["after_event_id"])
         result["HasSeenEvent"] = event_game_id(event, character)
     return result
 

@@ -4,10 +4,10 @@ from PySide6.QtWidgets import QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLab
 from shiboken6 import isValid
 
 from meetcute_core.locations import location_name
-from meetcute_core.progress import hearts_earned, next_step
+from meetcute_core.progress import completed_steps, next_step
 from meetcute_core.projects import ProjectError
 from .craft_icons import season_emblem_pixmap
-from .pixel_widgets import HeartMeter, PixelTitle, PortraitFrame, StepMedallion
+from .pixel_widgets import PixelTitle, PortraitFrame, StepMedallion
 from .widgets import button, card, label
 
 NEXT_ACTION_LABELS = {
@@ -71,7 +71,6 @@ class _JourneyRow(QFrame):
         layout.setSpacing(10)
 
         self.medallion = StepMedallion(key, size=32)
-        self.heart = self.medallion
         layout.addWidget(self.medallion, 0, Qt.AlignmentFlag.AlignVCenter)
 
         text = QVBoxLayout()
@@ -141,7 +140,7 @@ class OverviewPage(QWidget):
     def __init__(self, window):
         super().__init__()
         self.window = window
-        self.step_buttons, self.step_status, self.step_hearts, self.step_rows = {}, {}, {}, {}
+        self.step_buttons, self.step_status, self.step_rows = {}, {}, {}
         self.stat_tiles, self.stat_values = {}, {}
         self._season = "spring"
         self._next_key = None
@@ -204,20 +203,6 @@ class OverviewPage(QWidget):
         self._profile_header.addLayout(identity_block, 1)
         content.addLayout(self._profile_header)
 
-        self._profile_footer = QBoxLayout(QBoxLayout.Direction.TopToBottom)
-        self._profile_footer.setContentsMargins(0, 2, 0, 0)
-        self._profile_footer.setSpacing(10)
-
-        hearts_block = QVBoxLayout()
-        hearts_block.setContentsMargins(0, 0, 0, 0)
-        hearts_block.setSpacing(4)
-        hearts_block.addWidget(label("HEARTS EARNED", "eyebrow"))
-        self.meter = HeartMeter(8, 0)
-        hearts_block.addWidget(self.meter)
-        self.hearts_text = label("", "muted")
-        hearts_block.addWidget(self.hearts_text)
-        self._profile_footer.addLayout(hearts_block)
-
         self._stats_grid = QGridLayout()
         self._stats_grid.setContentsMargins(0, 0, 0, 0)
         self._stats_grid.setSpacing(6)
@@ -242,8 +227,7 @@ class OverviewPage(QWidget):
             self.stat_tiles[stat_key] = tile
             self.stat_values[stat_key] = value_label
         self._place_stats(columns=2)
-        self._profile_footer.addLayout(self._stats_grid, 1)
-        content.addLayout(self._profile_footer)
+        content.addLayout(self._stats_grid)
         self._profile_stretch = content
         content.addStretch(1)
         self._root_layout.addWidget(profile)
@@ -278,9 +262,10 @@ class OverviewPage(QWidget):
         next_content.addWidget(self.blockers)
         column.addWidget(next_card)
 
-        steps_card, steps_content = card("Your character's journey",
-                                         "Each finished step earns a heart. Home is optional.")
+        steps_card, steps_content = card("Project checklist")
         steps_content.setContentsMargins(16, 14, 16, 14)
+        self.steps_text = label("", "muted", True)
+        steps_content.addWidget(self.steps_text)
         self._steps_layout = QVBoxLayout()
         self._steps_layout.setContentsMargins(0, 0, 0, 0)
         self._steps_layout.setSpacing(2)
@@ -320,9 +305,6 @@ class OverviewPage(QWidget):
             QBoxLayout.Direction.TopToBottom if stacked else QBoxLayout.Direction.LeftToRight
         )
         self._profile_header.setDirection(
-            QBoxLayout.Direction.LeftToRight if stacked else QBoxLayout.Direction.TopToBottom
-        )
-        self._profile_footer.setDirection(
             QBoxLayout.Direction.LeftToRight if stacked else QBoxLayout.Direction.TopToBottom
         )
         self._chips_layout.setDirection(
@@ -386,7 +368,6 @@ class OverviewPage(QWidget):
             row.clicked.connect(lambda k=key: self.window.open_section(k))
             self._steps_layout.addWidget(row)
             self.step_rows[key] = row
-            self.step_hearts[key] = row.medallion
             self.step_status[key] = row.status_label
             self.step_buttons[key] = row.open_button
 
@@ -420,9 +401,7 @@ class OverviewPage(QWidget):
             portrait = None
         self.portrait.set_portrait(portrait)
 
-        earned = hearts_earned(steps)
-        self.meter.set_value(earned, len(steps))
-        self.hearts_text.setText(f"{earned} of {len(steps)} hearts")
+        self.steps_text.setText(f"{completed_steps(steps)} of {len(steps)} steps complete · Home is optional")
 
         dialogues = character.get("dialogues")
         schedule = character.get("schedule")

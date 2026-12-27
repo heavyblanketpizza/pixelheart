@@ -116,7 +116,22 @@ def _character_room_points(character, maps):
                 yield {"x": stop.get("x"), "y": stop.get("y"),
                        "label": f"{name}'s routine “{routine.get('name') or 'Untitled'}”, stop {index}"}
     for event in character.get("events", []):
-        if isinstance(event, dict) and event.get("location") in maps:
+        if not isinstance(event, dict):
+            continue
+        if event.get("schema_version") == 2:
+            for cut in event.get("scenes", []) if isinstance(event.get("scenes"), list) else []:
+                if not isinstance(cut, dict):
+                    continue
+                mr = cut.get("map_ref", {})
+                if isinstance(mr, dict) and mr.get("kind") != "cutscene_map" and mr.get("target_id") in maps:
+                    for actor in cut.get("actors", []) if isinstance(cut.get("actors"), list) else []:
+                        if isinstance(actor, dict) and not actor.get("offstage"):
+                            yield {
+                                "x": actor.get("x"),
+                                "y": actor.get("y"),
+                                "label": f"{actor.get('actor_id') or name}'s starting position in “{event.get('name') or 'Untitled scene'}”",
+                            }
+        elif event.get("location") in maps:
             for actor in event.get("story", {}).get("actors", []):
                 if isinstance(actor, dict):
                     yield {"x": actor.get("x"), "y": actor.get("y"),
@@ -145,7 +160,18 @@ def _translate_character_rooms(character, maps, translations):
                     move(stop)
     scenes_moved = False
     for event in character.get("events", []):
-        if isinstance(event, dict) and event.get("location") in maps:
+        if not isinstance(event, dict):
+            continue
+        if event.get("schema_version") == 2:
+            for cut in event.get("scenes", []) if isinstance(event.get("scenes"), list) else []:
+                if not isinstance(cut, dict):
+                    continue
+                mr = cut.get("map_ref", {})
+                if isinstance(mr, dict) and mr.get("kind") != "cutscene_map" and mr.get("target_id") in maps:
+                    for actor in cut.get("actors", []) if isinstance(cut.get("actors"), list) else []:
+                        if isinstance(actor, dict) and not actor.get("offstage"):
+                            scenes_moved = move(actor) or scenes_moved
+        elif event.get("location") in maps:
             for actor in event.get("story", {}).get("actors", []):
                 if isinstance(actor, dict):
                     scenes_moved = move(actor) or scenes_moved
@@ -1196,9 +1222,11 @@ class WorldPage(QWidget):
             self.window.document["character"].update(character)
             if hasattr(self.window, "identity"):
                 self.window.identity.load(character)
-            for key in ("schedule", "events", "life"):
+            for key in ("schedule", "life"):
                 if character.get(key) != before.get(key) and hasattr(self.window, key):
                     getattr(self.window, key).load(character if key == "life" else character[key])
+            if character.get("events") != before.get("events") and hasattr(self.window, "story"):
+                self.window.story.load(character)
             self.interior_notice.hide()
         if self.location_fields["spouse_room"].isChecked() and self._spouse_index(excluding=record["id"]) is not None:
             self.location_fields["spouse_room"].blockSignals(True)
@@ -1385,9 +1413,11 @@ class WorldPage(QWidget):
         self.window.document["character"].update(character)
         if (character.get("home_x"), character.get("home_y")) != (before.get("home_x"), before.get("home_y")) and hasattr(self.window, "identity"):
             self.window.identity.load(character)
-        for key in ("schedule", "events", "life"):
+        for key in ("schedule", "life"):
             if character.get(key) != before.get(key) and hasattr(self.window, key):
                 getattr(self.window, key).load(character if key == "life" else character[key])
+        if character.get("events") != before.get("events") and hasattr(self.window, "story"):
+            self.window.story.load(character)
         for bundled in self.world["characters"]:
             scenes_moved = _translate_character_rooms(bundled["character"], maps, translations) or scenes_moved
         for location in self.world["locations"]:
@@ -1401,9 +1431,13 @@ class WorldPage(QWidget):
 
 
         character = self._character()
-        for key in ("schedule", "events", "life"):
+        for key in ("schedule", "life"):
             if hasattr(self.window, key):
                 character[key] = getattr(self.window, key).dump()
+        if hasattr(self.window, "story") and hasattr(self.window.story, "dump"):
+            character.update(self.window.story.dump())
+        elif hasattr(self.window, "events") and hasattr(self.window.events, "dump"):
+            character["events"] = self.window.events.dump()
         return character
 
     def _protected_room_points(self, record):

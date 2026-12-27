@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from meetcute_core.exporting import EVENT_REPEATER_MIN_VERSION
+from meetcute_core.hd_portraits import SCALE_UP_ID, SCALE_UP_URL, project_uses_hd_portraits, require_scale_up
 from meetcute_core.installation import _compare_semver, _parse_semver, dependency_report
 from meetcute_core.interior_runtime import INTERIORS_MIN_VERSION, INTERIORS_MOD_ID
 from meetcute_core.playtesting import (
@@ -34,8 +35,7 @@ from .game_connection import (
     interiors_runtime_status, open_find_game,
 )
 from .skin import COLORS, ui_font
-from .story_page import prose
-from .widgets import label, button, card
+from .widgets import label, button, card, prose
 
 _NOTES_DEBOUNCE_MS = 250
 _LOG_TAIL_BYTES = 2 * 1024 * 1024
@@ -54,23 +54,34 @@ def _needs_event_repeater(document: dict) -> bool:
     for entry in world.get("characters", []):
         if isinstance(entry, dict) and isinstance(entry.get("character"), dict):
             characters.append(entry["character"])
+    event_assets = document.get("event_assets")
     for person in characters:
         try:
-            if story_repeat_events(person):
+            if story_repeat_events(person, event_assets=event_assets):
                 return True
         except (ValueError, StoryValidationError):
             if any(
                 isinstance(event, dict)
-                and isinstance(event.get("story"), dict)
-                and event["story"].get("stage") == "ready"
-                and event["story"].get("repeat", "once") == "daily"
+                and (
+                    (
+                        event.get("schema_version") == 2
+                        and event.get("status") == "ready"
+                        and isinstance(event.get("trigger"), dict)
+                        and event["trigger"].get("repeat", "once") == "daily"
+                    )
+                    or (
+                        isinstance(event.get("story"), dict)
+                        and event["story"].get("stage") == "ready"
+                        and event["story"].get("repeat", "once") == "daily"
+                    )
+                )
                 for event in person.get("events", [])
             ):
                 return True
     return False
 
 
-def _proactive_manifest_dependencies(document: dict) -> list[dict]:
+def _proactive_manifest_dependencies(document: dict, project_file=None) -> list[dict]:
     world = document.get("world", {})
     deps = []
     by_id = {}
@@ -108,12 +119,16 @@ def _proactive_manifest_dependencies(document: dict) -> list[dict]:
             }
             by_id[_EVENT_REPEATER_ID] = record
             deps.append(record)
+    if project_uses_hd_portraits(document, project_file):
+        require_scale_up(deps)
     return deps
 
 
 def _format_dependency_row(row: dict) -> tuple[str, str]:
     dep_id = str(row.get("id", ""))
     display = f"Event Repeater ({dep_id})" if dep_id.casefold() == _EVENT_REPEATER_ID else dep_id
+    if dep_id.casefold() == SCALE_UP_ID.casefold():
+        display = f"Scale Up Unofficial ({dep_id}) · HD portraits"
     status = row.get("status", "review")
     version = row.get("version", "")
     minimum = row.get("minimum_version", "")
@@ -534,6 +549,10 @@ class PlaytestPage(QWidget):
         self.dependency_status = label("", "notice", True)
         self.dependency_status.hide()
         content.addWidget(self.dependency_status)
+        self.get_scale_up = button("Get Scale Up Unofficial for HD portraits…",
+                                   lambda: QDesktopServices.openUrl(QUrl(SCALE_UP_URL)), "quiet")
+        self.get_scale_up.hide()
+        content.addWidget(self.get_scale_up, 0, Qt.AlignmentFlag.AlignLeft)
         actions = QHBoxLayout()
         self.export_install_button = button("Export && install to Stardew", self.export_and_install, "primary")
         self.export_install_button.hide()
@@ -659,7 +678,8 @@ class PlaytestPage(QWidget):
     def refresh(self):
         self.refresh_testing()
 
-    def _dependency_notice(self, document: dict, current_install: bool) -> tuple[str, str]:
+    def _dependency_notice(self, document: dict, current_install: bool) -> tuple[str, str, bool]:
+        """Return the notice tone, message, and whether to offer the HD runtime."""
         connection = game_connection()
         install = connection.install()
         world = document.get("world", {})
@@ -669,10 +689,11 @@ class PlaytestPage(QWidget):
         )
         installation = document.get("creator", {}).get("last_install", {})
         install_deps = installation.get("dependencies", []) if current_install else []
-        proactive_deps = _proactive_manifest_dependencies(document)
+        proactive_deps = _proactive_manifest_dependencies(document, getattr(self.window, "project_file", None))
 
         rows = []
         seen_ids = set()
+        offer_scale_up = False
 
         if install is not None:
             if install.smapi:
@@ -722,6 +743,8 @@ class PlaytestPage(QWidget):
                     if not dep_id or dep_id.casefold() in seen_ids:
                         continue
                     seen_ids.add(dep_id.casefold())
+                    if dep_id.casefold() == SCALE_UP_ID.casefold():
+                        offer_scale_up = row.get("status") != "found"
                     rows.append(_format_dependency_row(row))
 
         for row in install_deps:
@@ -729,6 +752,8 @@ class PlaytestPage(QWidget):
             if not dep_id or dep_id.casefold() in seen_ids:
                 continue
             seen_ids.add(dep_id.casefold())
+            if dep_id.casefold() == SCALE_UP_ID.casefold():
+                offer_scale_up = row.get("status") != "found"
             rows.append(_format_dependency_row(row))
 
         if not rows:
@@ -740,6 +765,9 @@ class PlaytestPage(QWidget):
                 minimum = entry.get("MinimumVersion", "")
                 if dep_id.casefold() == _EVENT_REPEATER_ID:
                     notes.append(f"Event Repeater ({dep_id} {minimum}+)" if minimum else f"Event Repeater ({dep_id})")
+                elif dep_id.casefold() == SCALE_UP_ID.casefold():
+                    offer_scale_up = True
+                    notes.append(f"Scale Up Unofficial ({dep_id} {minimum}+) for HD portraits")
                 else:
                     notes.append(f"{dep_id} {minimum}+" if minimum else dep_id)
             if notes:
@@ -747,13 +775,14 @@ class PlaytestPage(QWidget):
                     "info",
                     f"This pack needs SMAPI, Content Patcher {CONTENT_PATCHER_MIN_VERSION}+, and "
                     + ", ".join(notes) + ".",
+                    offer_scale_up,
                 )
-            return "", ""
+            return "", "", False
 
         needs_action = any(state != "ok" for state, _ in rows)
         tone = "warning" if needs_action else "success"
         heading = "Game tools & required mods — action needed:" if needs_action else "Game tools & required mods ready:"
-        return tone, heading + "\n" + "\n".join(text for _, text in rows)
+        return tone, heading + "\n" + "\n".join(text for _, text in rows), offer_scale_up
 
     def _update_install_actions(self, path: str, revision: str, current: str):
         mods = default_mods_folder()
@@ -807,7 +836,7 @@ class PlaytestPage(QWidget):
             return True
         current = _fingerprint or content_fingerprint(document)
         current_install = document.get("creator", {}).get("last_install", {}).get("fingerprint") == current
-        tone, _ = self._dependency_notice(document, current_install)
+        tone, _, _ = self._dependency_notice(document, current_install)
         return tone == "warning"
 
     def _scroll_widget_into_view(self, widget):
@@ -869,7 +898,8 @@ class PlaytestPage(QWidget):
 
         installation = creator.get("last_install", {})
         current_install = installation.get("fingerprint") == current
-        dep_tone, dep_text = self._dependency_notice(document, current_install)
+        dep_tone, dep_text, offer_scale_up = self._dependency_notice(document, current_install)
+        self.get_scale_up.setVisible(offer_scale_up)
         if dep_text:
             self.dependency_status.setText(dep_text)
             _set_tone(self.dependency_status, dep_tone)
@@ -1029,11 +1059,18 @@ class PlaytestPage(QWidget):
         case_id = case.get("id", self.current_test)
         event_id = case.get("event_id", "")
         if not event_id:
-            event_id = next((event["id"] for event in self.window.events.records if event["id"] in self.current_test), "")
+            events = self.window.document.get("character", {}).get("events", [])
+            event_id = next(
+                (
+                    event["id"]
+                    for event in events
+                    if isinstance(event, dict) and event.get("id") and event["id"] in self.current_test
+                ),
+                "",
+            )
         if event_id:
             self.window.open_section("story")
             self.window.story.open_event(event_id)
-            self.window.events.phases.setCurrentIndex(self.window.events.SCENE)
         elif case.get("section") == "life":
             self.window.open_life_editor("spouse_dialogue")
         elif case_id == "companions":

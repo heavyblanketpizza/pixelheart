@@ -12,6 +12,11 @@ from pathlib import Path, PurePosixPath
 from PIL import Image
 
 
+# A piece may include both comparison views, rotations and lighting states.
+MAX_CATALOGUE_PIECES = 2048
+MAX_PREVIEW_IMAGES = 2048
+
+
 class CataloguePackError(ValueError):
     """A local development pack cannot be opened or updated."""
 
@@ -92,8 +97,8 @@ def load_development_pack(path):
         raise CataloguePackError("Choose a version 1 furniture catalogue development pack.")
     _text(data.get("title"), "Catalogue title", 256)
     items = data.get("items")
-    if not isinstance(items, list) or len(items) > 1024:
-        raise CataloguePackError("A catalogue needs a list of at most 1024 pieces.")
+    if not isinstance(items, list) or len(items) > MAX_CATALOGUE_PIECES:
+        raise CataloguePackError(f"A catalogue needs a list of at most {MAX_CATALOGUE_PIECES} pieces.")
     seen, images = set(), {}
     total_bytes = 0
 
@@ -104,7 +109,7 @@ def load_development_pack(path):
             raise CataloguePackError("An actor image escapes the development pack.")
         if file not in images:
             total_bytes += file.stat().st_size
-            if len(images) >= 1024 or total_bytes > 128 * 1024 * 1024:
+            if len(images) >= MAX_PREVIEW_IMAGES or total_bytes > 128 * 1024 * 1024:
                 raise CataloguePackError("The preview assets exceed the pack size limit.")
             try:
                 with Image.open(file) as source:

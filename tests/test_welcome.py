@@ -52,7 +52,7 @@ class WelcomeTests(QtTestCase):
         window = self.window(show_welcome=True)
         self.assertIs(window.root_stack.currentWidget(), window.welcome)
         self.assertEqual([card.name.text() for card in window.welcome.cards], ["Mira"])
-        self.assertEqual(window.welcome.cards[0].meter.filled(), 1)
+        self.assertEqual(window.welcome.cards[0].progress.text(), "1 of 8 steps complete")
         self.assertTrue(window.welcome.empty.isHidden())
 
     def test_characters_in_the_projects_folder_are_listed_before_first_open(self):

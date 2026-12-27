@@ -2,35 +2,47 @@
 from __future__ import annotations
 
 import html
+from itertools import cycle
 import re
 import time
+import uuid
+from urllib.parse import quote
 
-from PySide6.QtCore import QEvent, QObject, QSignalBlocker, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSignalBlocker, QSize, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDockWidget, QFrame, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
-    QSizePolicy, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QDialog, QDockWidget, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
+    QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QTextBrowser,
+    QVBoxLayout, QWidget,
 )
 
-from meetcute_designer.config import DEFAULTS, make_provider
+from meetcute_core.pixel_sheets import SheetError
+from meetcute_core.projects import ProjectError
+from meetcute_designer.artwork import EVENT_ARTWORK_KINDS, HOME_SIZES
+from meetcute_designer.artwork_tool import ArtworkRequest, artwork_enabled
+from meetcute_designer.config import make_provider
+from meetcute_designer.context import WorkspaceContext, build_asset_anchor, parse_story_anchor
 from meetcute_designer.google_provider import (
     DEFAULT_MODEL as GOOGLE_DEFAULT_MODEL,
     DEFAULT_THINKING_LEVEL as GOOGLE_DEFAULT_THINKING_LEVEL,
     MISSING_KEY_MESSAGE as MISSING_GOOGLE_KEY,
-    THINKING_LABELS,
-    THINKING_LEVELS,
-    THINKING_SHORT_LABELS,
-    GoogleProvider,
     detected_google_env_var,
-    normalize_thinking_level,
 )
 from meetcute_designer.providers import ProviderError, strip_think_tags
 from meetcute_designer.session import DesignerSession, PortClosed
+from meetcute_designer.thinking import AUTO, fallback_options, level_label
 
 from . import craft_icons
 from . import game_import
+from .designer_artwork import (
+    ImageControls,
+    apply_preview,
+    insert_preview,
+    resolve_event_asset_name,
+    review_preview,
+)
 from .designer_config import PANEL_VISIBLE_KEY, load_designer_config, save_designer_config
-from .designer_setup import DesignerSetupDialog
+from .designer_setup import PROVIDER_TITLES, DesignerSetupDialog
 from .skin import COLORS
 from .widgets import button, label
 
@@ -38,6 +50,7 @@ from .widgets import button, label
 PORT_CLOSED_MESSAGE = "The project changed while I was working, so this change wasn't applied."
 
 TOOL_ACTIVITY = {
+    "generate_artwork": "Generating artwork…",
     "read_character": "Reading character…",
     "check_character": "Checking character…",
     "set_identity": "Updating About them…",
@@ -47,7 +60,13 @@ TOOL_ACTIVITY = {
     "set_gifts": "Updating Gifts…",
     "list_places": "Checking Stardew places…",
     "plan_routine": "Planning Daily routine…",
-    "write_heart_event": "Writing Heart event…",
+    "inspect_heart_event": "Inspecting Heart event…",
+    "inspect_scene_map": "Checking map walkability…",
+    "manage_heart_event": "Updating Heart event…",
+    "edit_event_stage": "Staging Heart event scene…",
+    "edit_event_script": "Editing Heart event script…",
+    "direct_event_beat": "Directing Heart event action…",
+    "manage_event_asset": "Updating Event assets…",
     "write_married_life": "Updating Marriage dialogue…",
     "write_conditional_lines": "Updating Story reactions…",
     "plan_conditional_routine": "Planning Conditional routine…",
@@ -59,16 +78,62 @@ _LIFE_TITLES = {
     "Updated Conditional routines": "routines",
 }
 
-STARTER_PROMPTS = (
-    ("Build my dream NPC from scratch",
-     "Help me build my dream Stardew Valley NPC from scratch. Ask me one or two quick questions about who they are, then let's bring them to life!"),
-    ("Write a week of everyday lines",
-     "Write an introduction and a full week of everyday dialogue lines (Monday through Sunday) that fit this character's voice."),
-    ("Plan their daily and rainy routines",
-     "Plan a rich everyday routine and a cozy rainy-day routine for this character using Stardew Valley locations."),
-    ("Check what my NPC still needs",
-     "Check my character's progress, export blockers, and what we should polish next to make them feel complete."),
-)
+_STARTER_PROMPTS = {
+    "overview": (
+        "Help me build a new NPC from scratch. Start by asking me about them.",
+        "Write a week of everyday dialogue for {name}.",
+        "Plan a daily routine and a rainy day for {name}.",
+        "What does {name} still need before I can export?",
+    ),
+    "identity": (
+        "Give {name} a reason to move to the valley.",
+        "Suggest a job and a surprising hobby for {name}.",
+    ),
+    "dialogue": (
+        "Write a week of everyday dialogue for {name}.",
+        "How would {name} greet the farmer for the first time?",
+    ),
+    "reactions": (
+        "Write a line for {name} after a heart event.",
+        "How could {name} bring up a shared memory?",
+    ),
+    "gift_reactions": (
+        "Write two alternative replies for when someone gives {name} an Acorn.",
+        "How would {name} react to a thoughtful birthday gift?",
+    ),
+    "marriage": (
+        "Write a morning greeting for {name} after marriage.",
+        "What would {name} say on a rainy day at the farm?",
+    ),
+    "schedule": (
+        "Plan a daily routine and a rainy day for {name}.",
+        "Where could {name} go to unwind after work?",
+    ),
+    "routines": (
+        "Plan a winter routine for {name}.",
+        "How would marriage change where {name} goes each day?",
+    ),
+    "gifts": (
+        "Pick three gifts that {name} would love and tell me why.",
+        "What gift would {name} secretly hate?",
+    ),
+    "story": (
+        "Plan a heart event where {name} shares a secret.",
+        "Write a scene where {name} asks the farmer for help.",
+    ),
+    "artwork": (
+        "Suggest a color palette for {name}.",
+        "Describe a winter outfit for {name}.",
+    ),
+    "home": (
+        "What would {name} keep on a bedside table?",
+        "Suggest three details that would make the room feel like home for {name}.",
+    ),
+    "export": (
+        "What does {name} still need before I can export?",
+        "How should I playtest a day in the life of {name}?",
+    ),
+}
 
 _CODE_RE = re.compile(r"`([^`\n]+)`")
 _BOLD_ITALIC_RE = re.compile(r"\*\*\*(?!\s)(.+?)(?<!\s)\*\*\*")
@@ -180,7 +245,7 @@ def render_markdown(text: str) -> str:
     return "<br>".join(rendered)
 
 
-def _message_html(kind: str, text: str) -> str:
+def _message_html(kind: str, text: str, *, retry_id: str = "") -> str:
     if kind == "user":
         body = html.escape(text).replace("\n", "<br>")
         return (
@@ -205,10 +270,12 @@ def _message_html(kind: str, text: str) -> str:
         )
     if kind == "error":
         body = html.escape(text).replace("\n", "<br>")
-        actions = (
-            f'<div style="margin-top:6px;">'
-            f'<a href="action:retry" style="color:{COLORS["link"]}; font-weight:600; text-decoration:none;">Retry</a>'
+        retry = (
+            f'<a href="action:retry:{retry_id}" style="color:{COLORS["link"]}; font-weight:600; text-decoration:none;">Retry</a>'
             f'&nbsp;&nbsp;&middot;&nbsp;&nbsp;'
+        ) if retry_id else ""
+        actions = (
+            f'<div style="margin-top:6px;">{retry}'
             f'<a href="action:settings" style="color:{COLORS["link"]}; font-weight:600; text-decoration:none;">Settings</a>'
             f'</div>'
         )
@@ -221,20 +288,272 @@ def _message_html(kind: str, text: str) -> str:
     return f'<p style="line-height:140%;">{html.escape(text).replace(chr(10), "<br>")}</p>'
 
 
+def contextual_prompt_chips(
+    workspace: WorkspaceContext | None,
+    character_name: str,
+    *,
+    beat_count: int | None = None,
+    artwork_on: bool = False,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Return ``(header_label, [(chip_label, prompt_text), ...])`` for the active workspace."""
+    name = (character_name or "").strip()
+    if not name or name == "New character":
+        name = "my NPC"
+
+    if workspace is not None and workspace.section == "story":
+        if workspace.view_mode == "gallery" or not workspace.event_id:
+            if workspace.milestone_hearts is not None:
+                h_label = f"{workspace.milestone_hearts}-heart"
+                header = f"Ideas · {h_label}"
+            else:
+                h_label = "special"
+                header = "Ideas · Heart events"
+            return header, [
+                (
+                    f"Design a {h_label} event",
+                    f"Design a {h_label} heart event for {name} with triggers, cast staging, dialogue, and a memorable choice.",
+                ),
+                (
+                    "Brainstorm 3 ideas",
+                    f"Brainstorm 3 distinct {h_label} heart event ideas for {name} that fit their personality and valley life.",
+                ),
+                (
+                    "Plan a 2–10 heart arc",
+                    f"Plan a cohesive 2, 4, 6, 8, and 10 heart event arc for {name} that develops their story across milestones.",
+                ),
+            ]
+
+        step = workspace.current_step or 1
+        if step == 1:
+            return "Ideas · Step 1", [
+                (
+                    "Draft from story notes",
+                    f"Use this event's story notes to draft the scene, stage cast on walkable tiles, and write opening dialogue for {name}.",
+                ),
+                (
+                    "Tune triggers & weather",
+                    f"Suggest and update natural triggers, time window, season, and weather for this heart event with {name}.",
+                ),
+                (
+                    "Add a private cutscene set",
+                    f"Create a private cutscene map set for this heart event with {name} and assign it to the scene.",
+                ),
+            ]
+        if step == 2:
+            return "Ideas · Step 2", [
+                (
+                    "Stage cast on walkable tiles",
+                    f"Check walkability with inspect_scene_map and stage {name} and the farmer on natural walkable tiles facing each other.",
+                ),
+                (
+                    "Set music & lighting mood",
+                    f"Set fitting Stardew Valley music, ambient lighting mood, and starting camera framing for this scene.",
+                ),
+                (
+                    "Propose an event outfit",
+                    f"Create a scene-specific event outfit for {name} and assign it to them on stage.",
+                ),
+            ]
+        if step == 3:
+            is_short = (
+                beat_count <= 1
+                if beat_count is not None
+                else (workspace.selected_beat_index is None or workspace.selected_beat_index < 1)
+            )
+            if is_short:
+                return "Ideas · Step 3", [
+                    (
+                        "Draft full dialogue & choice",
+                        f"Draft natural dialogue for {name} in this scene with expressive portraits and a meaningful player choice.",
+                    ),
+                    (
+                        "Add a 3-option quick reply",
+                        f"Add a 3-option quick reply choice where {name} responds warmly, playfully, or thoughtfully to the farmer.",
+                    ),
+                ]
+            return "Ideas · Step 3", [
+                (
+                    "Polish selected line",
+                    f"Polish the currently selected dialogue line so {name}'s voice feels vivid and in-character.",
+                ),
+                (
+                    "Add a branching choice here",
+                    f"Add a branching choice right after the selected beat with two short, distinct story paths.",
+                ),
+                (
+                    "Split into a new scene here",
+                    f"Split this heart event into a new scene cut right after the selected beat to shift location or time.",
+                ),
+            ]
+        if step == 4:
+            return "Ideas · Step 4", [
+                (
+                    "Choreograph walks & emotes",
+                    f"Check map walkability first, then choreograph walks, facings, and emotes across the beats in this scene.",
+                ),
+                (
+                    "Create custom animation clip",
+                    f"Create a reusable animation clip for {name} and attach it to the selected beat.",
+                ),
+                (
+                    "Add camera pan",
+                    f"Add a smooth camera pan or framing move to highlight the emotional peak of this scene.",
+                ),
+                (
+                    "Add kiss moment",
+                    f"Add a romantic kiss moment with proper facing and positioning for {name} and the farmer.",
+                ),
+            ]
+        chips: list[tuple[str, str]] = []
+        if workspace.readiness_count > 0:
+            issue_word = "issue" if workspace.readiness_count == 1 else "issues"
+            chips.append((
+                f"Fix {workspace.readiness_count} readiness {issue_word}",
+                f"Inspect this heart event's readiness issues and fix all {workspace.readiness_count} {issue_word} cleanly.",
+            ))
+        chips.extend([
+            (
+                "Write ending & rewards",
+                f"Set a fitting ending behavior and aftermath rewards (friendship, mail, or item) for this heart event.",
+            ),
+            (
+                "Draft post-event Story reaction",
+                f"Write a follow-up Story reaction line for {name} to say after this heart event.",
+            ),
+            (
+                "Review pacing before Ready",
+                f"Inspect this full heart event and review its pacing, dialogue, and staging before I mark it ready.",
+            ),
+        ])
+        return "Ideas · Step 5", chips
+
+    section = workspace.section if workspace is not None else "overview"
+    subtab = workspace.subtab if workspace is not None else ""
+    if section == "dialogue":
+        key = subtab if subtab in ("reactions", "marriage", "gift_reactions") else "dialogue"
+    elif section == "schedule":
+        key = "routines" if subtab in ("festivals", "special", "routines") else "schedule"
+    else:
+        key = section
+
+    if key == "artwork" and artwork_on:
+        appearance = subtab or "default"
+        return "Ideas", [
+            (f"Generate {appearance} portrait", f"Generate a {appearance} portrait sheet for {name}."),
+            (f"Generate {appearance} sprite", f"Generate a {appearance} sprite sheet for {name}."),
+            ("Suggest color palette", f"Suggest a color palette for {name}."),
+        ]
+    if key == "home" and artwork_on:
+        return "Ideas", [
+            ("Generate room finishes", f"Generate matching pixel art wallpaper and flooring for {name}’s home."),
+            ("Generate decorative furniture", f"Generate a decorative bookcase for {name}’s home."),
+            ("Room details", f"Suggest three details that would make the room feel like home for {name}."),
+        ]
+
+    prompts = _STARTER_PROMPTS.get(key, _STARTER_PROMPTS["overview"])
+    if name != "my NPC" and key == "overview":
+        prompts = prompts[1:]
+    chips = []
+    for raw in prompts[:3]:
+        full = raw.format(name=name)
+        short = full.rstrip(".?!")
+        if len(short) > 34:
+            short = short[:31].rstrip() + "…"
+        chips.append((short, full))
+    return "Ideas", chips
+
+
 def _receipt_href(receipt: dict) -> str:
+    if receipt.get("gift_record"):
+        return "gift-record:" + quote(receipt["gift_record"], safe="")
+    if receipt.get("gift_taste"):
+        return "gift-taste:" + receipt["gift_taste"]
+    if receipt.get("section") == "artwork":
+        return f"appearance:{receipt.get('variant') or 'default'}"
     life_kind = receipt.get("life_kind") or _LIFE_TITLES.get(receipt.get("title", ""))
     if life_kind:
         return f"life:{life_kind}"
+    anchor = str(receipt.get("anchor") or "").strip()
+    if anchor.startswith("story:"):
+        return anchor
     if receipt.get("section") == "story" and receipt.get("hearts") is not None:
         event_id = receipt.get("event_id") or ""
+        beat_id = receipt.get("beat_id") or ""
+        if event_id and beat_id:
+            return f"story:{receipt['hearts']}:{event_id}:{beat_id}"
         return f"story:{receipt['hearts']}:{event_id}" if event_id else f"story:{receipt['hearts']}"
     return f"section:{receipt['section']}"
 
 
-def _receipt_html(receipt: dict) -> str:
+def _receipt_action_link(href: str, text: str, *, primary: bool = False) -> str:
+    color = COLORS["primary"] if primary else COLORS["gold_ink"]
+    return (
+        f'<a href="{html.escape(href, quote=True)}" '
+        f'style="color:{color}; font-size:11px; font-weight:600; text-decoration:none;">'
+        f'{html.escape(text)}</a>'
+    )
+
+
+def _receipt_html(receipt: dict, *, artwork_on: bool = False) -> str:
     href = html.escape(_receipt_href(receipt), quote=True)
     title = html.escape(str(receipt["title"]))
     detail = html.escape(str(receipt["detail"]))
+
+    asset_kind = str(receipt.get("asset_kind") or "").strip()
+    asset_id = str(receipt.get("asset_id") or "").strip()
+    if asset_kind and asset_id:
+        event_id = str(receipt.get("event_id") or "").strip() or None
+        try:
+            view_href = build_asset_anchor("asset", asset_kind, asset_id, event_id=event_id)
+        except ValueError:
+            view_href = _receipt_href(receipt)
+        escaped_view = html.escape(view_href, quote=True)
+        is_placeholder = bool(receipt.get("placeholder", False))
+        actions: list[str] = []
+        if is_placeholder:
+            try:
+                fix_href = build_asset_anchor("asset-fix", asset_kind, asset_id, event_id=event_id)
+            except ValueError:
+                fix_href = ""
+            if asset_kind == "cutscene_map" and fix_href:
+                actions.append(_receipt_action_link(fix_href, "Build set", primary=True))
+                actions.append(_receipt_action_link(view_href, "View"))
+            elif asset_kind == "clip" and fix_href:
+                actions.append(_receipt_action_link(fix_href, "Paint frames", primary=True))
+                actions.append(_receipt_action_link(view_href, "View"))
+            elif asset_kind in ("outfit", "prop", "temp_actor") and fix_href:
+                actions.append(_receipt_action_link(fix_href, "Paint", primary=True))
+                if artwork_on and receipt.get("can_generate_art", True):
+                    try:
+                        gen_href = build_asset_anchor("asset-gen", asset_kind, asset_id, event_id=event_id)
+                    except ValueError:
+                        gen_href = ""
+                    if gen_href:
+                        actions.append(_receipt_action_link(gen_href, "Generate with AI", primary=True))
+                actions.append(_receipt_action_link(view_href, "View"))
+            else:
+                actions.append(_receipt_action_link(view_href, "View →"))
+        else:
+            actions.append(_receipt_action_link(view_href, "View →"))
+        action_bar = "&nbsp;&nbsp;&middot;&nbsp;&nbsp;".join(actions)
+        return (
+            f'<table width="100%" cellspacing="0" cellpadding="8" '
+            f'style="margin-top:5px; margin-bottom:7px; background-color:{COLORS["gold_soft"]}; '
+            f'border:1px solid {COLORS["gold_rule"]}; line-height:140%;">'
+            f'<tr><td style="border:none;">'
+            f'<span style="color:{COLORS["accent"]};">&#9670;</span> '
+            f'<a href="{escaped_view}" style="color:{COLORS["link"]}; font-weight:600; text-decoration:none;">{title}</a> '
+            f'<span style="color:{COLORS["muted"]};">&middot; {detail}</span>'
+            f'<div style="margin-top:4px;">{action_bar}</div>'
+            f'</td></tr></table>'
+        )
+
+    parsed_story = parse_story_anchor(str(receipt.get("anchor") or ""))
+    step_num = parsed_story.step if (parsed_story is not None and parsed_story.kind == "event") else receipt.get("step")
+    if isinstance(step_num, int) and 1 <= step_num <= 5 and receipt.get("section") == "story":
+        view_label = f"Step {step_num} · View →"
+    else:
+        view_label = "View →"
     return (
         f'<table width="100%" cellspacing="0" cellpadding="8" '
         f'style="margin-top:5px; margin-bottom:7px; background-color:{COLORS["gold_soft"]}; '
@@ -243,7 +562,8 @@ def _receipt_html(receipt: dict) -> str:
         f'<span style="color:{COLORS["accent"]};">&#9670;</span> '
         f'<a href="{href}" style="color:{COLORS["link"]}; font-weight:600; text-decoration:none;">{title}</a> '
         f'<span style="color:{COLORS["muted"]};">&middot; {detail}</span> '
-        f'<a href="{href}" style="color:{COLORS["gold_ink"]}; font-size:11px; font-weight:600; text-decoration:none;">&nbsp;View&nbsp;&rarr;</a>'
+        f'<a href="{href}" style="color:{COLORS["gold_ink"]}; font-size:11px; font-weight:600; text-decoration:none;">'
+        f'&nbsp;{html.escape(view_label)}</a>'
         f'</td></tr></table>'
     )
 
@@ -270,10 +590,12 @@ class _DesignerTitleBar(QFrame):
 
 
 class WindowDocumentPort(QObject):
-    """Snapshot and apply on the GUI thread, whichever thread the session runs on."""
+    """Snapshot, workspace context, paths and apply on the GUI thread, whichever thread the session runs on."""
 
     _snapshot_requested = Signal(object)
     _apply_requested = Signal(object, object, object)
+    _workspace_context_requested = Signal(object)
+    _tool_context_paths_requested = Signal(object)
 
     def __init__(self, window):
         super().__init__(window)
@@ -281,6 +603,8 @@ class WindowDocumentPort(QObject):
         self.retired = False
         self._snapshot_requested.connect(self._do_snapshot, Qt.ConnectionType.BlockingQueuedConnection)
         self._apply_requested.connect(self._do_apply, Qt.ConnectionType.BlockingQueuedConnection)
+        self._workspace_context_requested.connect(self._do_workspace_context, Qt.ConnectionType.BlockingQueuedConnection)
+        self._tool_context_paths_requested.connect(self._do_tool_context_paths, Qt.ConnectionType.BlockingQueuedConnection)
 
     def _on_gui_thread(self):
         return QThread.currentThread() == self.thread()
@@ -305,6 +629,35 @@ class WindowDocumentPort(QObject):
             raise holder["error"]
         return holder["document"]
 
+    def workspace_context(self) -> WorkspaceContext | None:
+        self._check_open()
+        if self._on_gui_thread():
+            getter = getattr(self.window, "workspace_context", None)
+            return getter() if callable(getter) else None
+        holder: dict = {}
+        self._workspace_context_requested.emit(holder)
+        if holder.get("closed"):
+            raise PortClosed(PORT_CLOSED_MESSAGE)
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("workspace")
+
+    def tool_context_paths(self):
+        self._check_open()
+        if self._on_gui_thread():
+            game_root_fn = getattr(self.window, "_connected_game_root", None)
+            return (
+                getattr(self.window, "project_file", None),
+                game_root_fn() if callable(game_root_fn) else None,
+            )
+        holder: dict = {}
+        self._tool_context_paths_requested.emit(holder)
+        if holder.get("closed"):
+            raise PortClosed(PORT_CLOSED_MESSAGE)
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("paths", (None, None))
+
     def apply(self, document, receipt):
         self._check_open()
         if self._on_gui_thread():
@@ -324,6 +677,31 @@ class WindowDocumentPort(QObject):
             return
         try:
             holder["document"] = self.window.project_snapshot()
+        except Exception as exc:
+            holder["error"] = exc
+
+    @Slot(object)
+    def _do_workspace_context(self, holder):
+        if self.retired:
+            holder["closed"] = True
+            return
+        try:
+            getter = getattr(self.window, "workspace_context", None)
+            holder["workspace"] = getter() if callable(getter) else None
+        except Exception as exc:
+            holder["error"] = exc
+
+    @Slot(object)
+    def _do_tool_context_paths(self, holder):
+        if self.retired:
+            holder["closed"] = True
+            return
+        try:
+            game_root_fn = getattr(self.window, "_connected_game_root", None)
+            holder["paths"] = (
+                getattr(self.window, "project_file", None),
+                game_root_fn() if callable(game_root_fn) else None,
+            )
         except Exception as exc:
             holder["error"] = exc
 
@@ -351,6 +729,7 @@ class DesignerTurn(QThread):
     assistant_reset = Signal()
     assistant_text = Signal(str)
     tool_start = Signal(str)
+    artwork = Signal(object)
     receipt = Signal(object)
     notice = Signal(str)
     failed = Signal(str)
@@ -375,6 +754,8 @@ class DesignerTurn(QThread):
             self.assistant_text.emit(payload)
         elif kind == "tool_start":
             self.tool_start.emit(payload)
+        elif kind == "artwork":
+            self.artwork.emit(payload)
         elif kind == "receipt":
             self.receipt.emit(payload)
         elif kind == "notice":
@@ -449,6 +830,81 @@ class _DesignerBody(QWidget):
         return QSize(max(344, self.minimumSizeHint().width()), hint.height())
 
 
+class _ChipFlowLayout(QLayout):
+    """Scrollbar-free wrapping flow layout for compact AI quick prompt chips."""
+
+    def __init__(self, parent=None, *, h_spacing: int = 6, v_spacing: int = 5):
+        super().__init__(parent)
+        self._items: list = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+        self.setContentsMargins(0, 2, 0, 2)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._do_layout(QRect(0, 0, max(1, width), 0), test_only=True)
+
+    def setGeometry(self, rect: QRect):
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self) -> QSize:
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:
+        size = QSize(0, 0)
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, test_only: bool) -> int:
+        margins = self.contentsMargins()
+        effective = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+        avail_w = max(1, effective.width())
+
+        for item in self._items:
+            hint = item.sizeHint()
+            item_w = min(hint.width(), avail_w) if effective.width() > 0 else hint.width()
+            item_h = hint.height()
+            next_x = x + item_w + self._h_spacing
+            if x > effective.x() and next_x - self._h_spacing > effective.right() + 1:
+                x = effective.x()
+                y = y + line_height + self._v_spacing
+                next_x = x + item_w + self._h_spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(QPoint(x, y), QSize(item_w, item_h)))
+            x = next_x
+            line_height = max(line_height, item_h)
+        return y + line_height - rect.y() + margins.bottom()
+
+
 class DesignerPanel(QDockWidget):
     def __init__(self, window, *, inline: bool = False):
         super().__init__("AI designer", window)
@@ -457,13 +913,19 @@ class DesignerPanel(QDockWidget):
         self.session = None
         self.turn = None
         self.entries = []
+        self._artwork_previews = {}
         self._preview = None
         self._was_visible = False
         self._welcome_hidden = False
         self._closing = False
         self._stopping = False
         self._last_prompt = ""
+        self._retry_id = ""
         self._turn_had_progress = False
+        self._chips_collapsed = False
+        self._chip_buttons: list[QPushButton] = []
+        self._chip_header_base = "Ideas"
+        self._last_chip_signature: object = None
         self._thinking_started_at = 0.0
         self._thinking_seconds = 0
         self._thinking_timer = QTimer(self)
@@ -494,28 +956,17 @@ class DesignerPanel(QDockWidget):
         card = QVBoxLayout(self.setup_card)
         card.setContentsMargins(14, 14, 14, 16)
         card.setSpacing(10)
-        card.addWidget(label("Design with Gemini 4 Neon", "sectionTitle", True))
-        self.default_model_badge = label("Google API · Highest thinking (XHigh)", "badge")
+        card.addWidget(label("Design a character together", "sectionTitle", True))
+        self.default_model_badge = _ElidingBadgeLabel("")
         self.default_model_badge.setProperty("tone", "info")
         card.addWidget(self.default_model_badge, 0, Qt.AlignmentFlag.AlignLeft)
         card.addWidget(label(
             "Talk through who your character is, and the designer fills in their words, routine, gifts and "
-            "heart events as ordinary edits you can undo. Defaults to Google Gemini 4 Neon (XHigh), or switch "
-            "to Anthropic or a local server (llama.cpp / MLX).",
+            "heart events as ordinary edits you can undo. Choose Gemini, Claude, OpenAI, OpenRouter "
+            "or a local server (llama.cpp / MLX). Gemini and OpenAI can also generate pixel art for "
+            "characters and homes using the same key. Images may cost extra.",
             "muted", True,
         ))
-
-        ideas_frame = QFrame()
-        ideas_frame.setObjectName("panel")
-        ideas_frame.setProperty("tone", "info")
-        ideas = QVBoxLayout(ideas_frame)
-        ideas.setContentsMargins(12, 10, 12, 10)
-        ideas.setSpacing(4)
-        ideas.addWidget(label("WHAT WE CAN CRAFT TOGETHER", "eyebrow", True))
-        ideas.addWidget(label("• Shape their voice, bio, birthday & storyline brief", "muted", True))
-        ideas.addWidget(label("• Write everyday lines, story reactions & marriage dialogue", "muted", True))
-        ideas.addWidget(label("• Plan daily & rainy routines, gift tastes & heart events", "muted", True))
-        card.addWidget(ideas_frame)
 
         key_section = QVBoxLayout()
         key_section.setContentsMargins(0, 2, 0, 0)
@@ -544,7 +995,7 @@ class DesignerPanel(QDockWidget):
         self.setup_error.hide()
         card.addWidget(self.setup_error)
 
-        self.quick_connect_button = button("Connect Gemini 4 Neon", self._quick_connect_google, "primary")
+        self.quick_connect_button = button("Connect Gemini", self._quick_connect_google, "primary")
         card.addWidget(self.quick_connect_button)
         self.setup_button = button("Set up AI designer…", self.open_setup)
         card.addWidget(self.setup_button)
@@ -580,20 +1031,20 @@ class DesignerPanel(QDockWidget):
         thinking_row = QHBoxLayout(self.thinking_bar)
         thinking_row.setContentsMargins(0, 0, 0, 0)
         thinking_row.setSpacing(6)
-        thinking_row.addWidget(label("Thinking", "muted"), 0, Qt.AlignmentFlag.AlignVCenter)
+        self.thinking_caption = label("Thinking", "muted")
+        thinking_row.addWidget(self.thinking_caption, 0, Qt.AlignmentFlag.AlignVCenter)
         self.thinking_combo = QComboBox()
-        self.thinking_combo.setAccessibleName("Gemini thinking level")
-        self.thinking_combo.setToolTip("Switch Gemini thinking depth without losing chat history")
+        self.thinking_combo.setToolTip("Auto lets the model choose. Switching effort keeps the chat history.")
         self.thinking_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.thinking_combo.setProperty("projectHistoryTransient", True)
-        for level in THINKING_LEVELS:
-            self.thinking_combo.addItem(THINKING_SHORT_LABELS[level], level)
-        self._sync_thinking_combo_width()
         self.thinking_combo.currentIndexChanged.connect(self._thinking_level_changed)
         thinking_row.addWidget(self.thinking_combo, 0, Qt.AlignmentFlag.AlignVCenter)
         thinking_row.addStretch(1)
         self.thinking_bar.hide()
         header_box.addWidget(self.thinking_bar)
+        self.image_controls = ImageControls()
+        self.image_controls.changed.connect(self._image_settings_changed)
+        header_box.addWidget(self.image_controls)
         chat.addLayout(header_box)
 
         self.transcript = QTextBrowser()
@@ -609,26 +1060,45 @@ class DesignerPanel(QDockWidget):
         self.transcript.anchorClicked.connect(self._anchor_clicked)
         chat.addWidget(self.transcript, 1)
 
-        self.starter_bar = QFrame()
-        self.starter_bar.setObjectName("panel")
-        starter_layout = QVBoxLayout(self.starter_bar)
-        starter_layout.setContentsMargins(8, 8, 8, 10)
-        starter_layout.setSpacing(6)
-        starter_layout.addWidget(label("STARTER IDEAS", "eyebrow"))
-        self.starter_buttons = []
-        for caption, prompt in STARTER_PROMPTS:
-            chip = button(caption, lambda _=False, text=prompt: self.send(text))
-            chip.setProperty("projectHistoryTransient", True)
-            starter_layout.addWidget(chip)
-            self.starter_buttons.append(chip)
-        chat.addWidget(self.starter_bar)
-
         self.status = label("", "muted")
         chat.addWidget(self.status)
 
+        self.chip_strip = QWidget()
+        self.chip_strip.setObjectName("quickPromptStrip")
+        self.chip_strip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        chip_strip_layout = QVBoxLayout(self.chip_strip)
+        chip_strip_layout.setContentsMargins(0, 0, 0, 0)
+        chip_strip_layout.setSpacing(4)
+
+        chip_header_row = QHBoxLayout()
+        chip_header_row.setContentsMargins(0, 0, 0, 0)
+        chip_header_row.setSpacing(4)
+        self.chip_toggle = button("Ideas ▾", self._toggle_chips, "quiet")
+        self.chip_toggle.setAccessibleName("Toggle quick prompt ideas")
+        self.chip_toggle.setToolTip("Show or collapse contextual quick prompt ideas")
+        self.chip_toggle.setStyleSheet(
+            f"QPushButton {{ border-image: none; color: {COLORS['muted']}; font-size: 11px; font-weight: 600; "
+            f"padding: 1px 4px; min-height: 18px; min-width: 0px; border: none; background: transparent; }}"
+            f"QPushButton:hover {{ color: {COLORS['text']}; }}"
+        )
+        chip_header_row.addWidget(self.chip_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        chip_header_row.addStretch(1)
+        chip_strip_layout.addLayout(chip_header_row)
+
+        self.chip_container = QWidget()
+        self.chip_container.setObjectName("quickPromptChipWrap")
+        self.chip_container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.chip_container.setStyleSheet("QWidget#quickPromptChipWrap { background: transparent; border: none; }")
+        self.chip_layout = _ChipFlowLayout(self.chip_container, h_spacing=5, v_spacing=4)
+        self.chip_scroll = self.chip_container
+        chip_strip_layout.addWidget(self.chip_container)
+        self.chip_strip.hide()
+        chat.addWidget(self.chip_strip)
+
         self.input = QPlainTextEdit()
-        self.input.setPlaceholderText("Describe the character you dream of… (Enter sends, Shift+Enter for a new line)")
         self.input.setAccessibleName("Message to the AI designer")
+        self.input.setToolTip("Enter to send · Shift+Enter for a new line")
+        self.input.setAccessibleDescription(self.input.toolTip())
         self.input.setFixedHeight(84)
         self.input.setProperty("projectHistoryTransient", True)
         self.input.installEventFilter(self)
@@ -636,6 +1106,9 @@ class DesignerPanel(QDockWidget):
 
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
+        self.use_idea_button = button("Use idea · Tab", self._use_starter, "quiet")
+        self.use_idea_button.setToolTip("Insert this idea to edit before sending")
+        actions.addWidget(self.use_idea_button)
         actions.addStretch(1)
         self.stop_button = button("Stop", self.stop, "danger")
         self.stop_button.setEnabled(False)
@@ -645,6 +1118,21 @@ class DesignerPanel(QDockWidget):
         actions.addWidget(self.send_button)
         chat.addLayout(actions)
         self.pages.addWidget(self.chat_page)
+
+        self._starter_timer = QTimer(self)
+        self._starter_timer.setInterval(8000)
+        self._starter_timer.timeout.connect(self._advance_starter)
+        self.visibilityChanged.connect(self._starter_visibility_changed)
+        self.input.textChanged.connect(self._sync_starters)
+        self.window.identity.fields["name"].textChanged.connect(self._sync_starters)
+        for pages in (
+            getattr(self.window, "stack", None),
+            getattr(self.window, "dialogue_tabs", None),
+            getattr(self.window, "schedule_tabs", None),
+            getattr(getattr(self.window, "artwork", None), "appearance_tabs", None),
+        ):
+            if pages is not None and hasattr(pages, "currentChanged"):
+                pages.currentChanged.connect(self.refresh_workspace_context)
 
         self.setWidget(body)
         self.refresh_from_settings()
@@ -675,7 +1163,8 @@ class DesignerPanel(QDockWidget):
 
     def _sync_thinking_combo_width(self):
         fm = self.thinking_combo.fontMetrics()
-        widest = max(fm.horizontalAdvance(THINKING_SHORT_LABELS[lvl]) for lvl in THINKING_LEVELS)
+        widest = max((fm.horizontalAdvance(self.thinking_combo.itemText(i))
+                      for i in range(self.thinking_combo.count())), default=0)
         self.thinking_combo.setMinimumWidth(max(102, widest + 48))
 
     def changeEvent(self, event):
@@ -708,6 +1197,7 @@ class DesignerPanel(QDockWidget):
         self.status.setText(self._thinking_status_text(elapsed))
 
     def _retire_active_turn(self):
+        self._retry_id = ""
         self._stop_thinking_timer()
         if self._preview is not None:
             self._preview_settle(keep=False)
@@ -719,15 +1209,166 @@ class DesignerPanel(QDockWidget):
         self._stopping = False
         self.stop_button.setEnabled(False)
 
+    def _starter_visibility_changed(self, visible):
+        if visible:
+            self._sync_starters()
+        else:
+            self._starter_timer.stop()
+
+    def is_artwork_enabled(self) -> bool:
+        return bool(self.session is not None and artwork_enabled(self.session.provider))
+
+    def _sync_story_artwork_enabled(self) -> None:
+        story = getattr(self.window, "story", None)
+        if story is not None and hasattr(story, "set_artwork_enabled"):
+            story.set_artwork_enabled(self.is_artwork_enabled())
+
+    def _toggle_chips(self):
+        self._chips_collapsed = not self._chips_collapsed
+        self._update_chip_toggle_text()
+        self.chip_scroll.setVisible(not self._chips_collapsed)
+
+    def _update_chip_toggle_text(self):
+        arrow = "▸" if self._chips_collapsed else "▾"
+        self.chip_toggle.setText(f"{self._chip_header_base.replace('&', '&&')} {arrow}")
+        self.chip_toggle.setAccessibleName(f"{self._chip_header_base} {arrow}")
+
+    def _on_chip_clicked(self, prompt_text: str):
+        shift_held = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if shift_held and self.session is not None and self.turn is None:
+            self.send(prompt_text)
+        else:
+            self.seed_prompt(prompt_text)
+
+    def _active_story_beat_count(self) -> int | None:
+        story = getattr(self.window, "story", None)
+        if story is None or not hasattr(story, "current_event"):
+            return None
+        ev = story.current_event()
+        if ev is None or not getattr(ev, "scenes", None):
+            return None
+        cut_idx = getattr(story, "_selected_cut", 0)
+        if not isinstance(cut_idx, int) or not 0 <= cut_idx < len(ev.scenes):
+            cut_idx = 0
+        return len(ev.scenes[cut_idx].beats)
+
+    def _sync_quick_chips(self):
+        can_show = (
+            self.session is not None
+            and self.turn is None
+            and self.input.document().isEmpty()
+        )
+        if not can_show:
+            self.chip_strip.hide()
+            return
+
+        workspace = self.window.workspace_context() if hasattr(self.window, "workspace_context") else None
+        name = self.window.identity.fields["name"].text().strip()
+        beat_count = self._active_story_beat_count() if (workspace is not None and workspace.section == "story") else None
+        header, chips = contextual_prompt_chips(
+            workspace,
+            name,
+            beat_count=beat_count,
+            artwork_on=self.is_artwork_enabled(),
+        )
+        if not chips:
+            self.chip_strip.hide()
+            return
+
+        signature = (header, tuple(chips))
+        if signature != self._last_chip_signature:
+            self._last_chip_signature = signature
+            self._chip_header_base = header
+            for btn in self._chip_buttons:
+                self.chip_layout.removeWidget(btn)
+                btn.hide()
+                btn.setParent(None)
+                btn.deleteLater()
+            self._chip_buttons.clear()
+            pill_style = (
+                f"QPushButton#quickPromptChip {{ border-image: none; background: {COLORS['highlight']}; "
+                f"color: {COLORS['text']}; border: 1px solid {COLORS['rule']}; border-radius: 11px; "
+                f"padding: 2px 9px; font-size: 11px; font-weight: 500; min-height: 18px; min-width: 0px; }}"
+                f"QPushButton#quickPromptChip:hover {{ border-image: none; background: {COLORS['hover']}; "
+                f"border-color: {COLORS['gold_rule']}; }}"
+                f"QPushButton#quickPromptChip:pressed {{ border-image: none; background: {COLORS['pressed']}; }}"
+            )
+            for chip_label, prompt_text in chips:
+                btn = QPushButton(chip_label.replace("&", "&&"))
+                btn.setObjectName("quickPromptChip")
+                btn.setAccessibleName(chip_label)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.setProperty("projectHistoryTransient", True)
+                btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+                btn.setToolTip(f"{prompt_text}\n\nClick to insert · Shift+Click to send immediately")
+                btn.setStyleSheet(pill_style)
+                btn.clicked.connect(lambda _checked=False, text=prompt_text: self._on_chip_clicked(text))
+                self.chip_layout.addWidget(btn)
+                self._chip_buttons.append(btn)
+            self.chip_layout.invalidate()
+            self.chip_container.updateGeometry()
+            self.chip_strip.updateGeometry()
+
+        self._update_chip_toggle_text()
+        self.chip_scroll.setVisible(not self._chips_collapsed)
+        self.chip_strip.show()
+
+    def refresh_workspace_context(self, *_args):
+        """Sync step-aware quick prompt chips and placeholder starters with live workspace state."""
+        self._sync_starters()
+
     def _sync_starters(self):
-        has_messages = any(kind != "notice" for kind, _ in self.entries)
-        can_show = self.session is not None and not has_messages
-        self.starter_bar.setVisible(can_show)
-        enabled = self.session is not None and self.turn is None
-        for chip in self.starter_buttons:
-            chip.setEnabled(enabled)
+        self._starter_timer.stop()
+        self._sync_quick_chips()
+        if not self.input.document().isEmpty():
+            self.use_idea_button.hide()
+            return
+        if self.session is None or self.turn is not None or self._last_prompt:
+            self.use_idea_button.hide()
+            self.input.setPlaceholderText("Ask a follow-up…")
+            return
+
+        page = self.window.stack.currentWidget()
+        section = next((key for key, widget in self.window.section_pages.items() if widget is page), "overview")
+        if section == "dialogue":
+            section = {1: "reactions", 2: "marriage", 3: "gift_reactions"}.get(self.window.dialogue_tabs.currentIndex(), section)
+        elif section == "schedule":
+            sched_tabs = getattr(self.window, "schedule_tabs", None)
+            routine = getattr(self.window, "routine", None)
+            routine_mode = routine.mode() if (routine is not None and hasattr(routine, "mode")) else "daily"
+            if (sched_tabs is not None and sched_tabs.currentIndex() == 1) or routine_mode in ("festivals", "special"):
+                section = "routines"
+        name = self.window.identity.fields["name"].text().strip()
+        if name == "New character":
+            name = ""
+        prompts = _STARTER_PROMPTS.get(section, _STARTER_PROMPTS["overview"])
+        if section == "artwork" and artwork_enabled(self.session.provider):
+            appearance = self.window.artwork.variant or "default"
+            prompts = (f"Generate a {appearance} portrait sheet for {{name}}.",
+                       f"Generate a {appearance} sprite sheet for {{name}}.", *prompts)
+        elif section == "home" and artwork_enabled(self.session.provider):
+            prompts = ("Generate matching pixel art wallpaper and flooring for {name}’s home.",
+                       "Generate a decorative bookcase for {name}’s home.", *prompts)
+        if name and section == "overview":
+            prompts = prompts[1:]
+        self._starters = cycle(prompt.format(name=name or "my NPC") for prompt in prompts)
+        self.use_idea_button.show()
+        self._advance_starter()
+        if self.input.isVisible():
+            self._starter_timer.start()
+
+    def _advance_starter(self):
+        self.input.setPlaceholderText(next(self._starters))
+
+    def _use_starter(self):
+        if self.use_idea_button.isHidden() or not self.input.document().isEmpty():
+            return
+        self.input.insertPlainText(self.input.placeholderText())
+        self.input.setFocus()
 
     def _set_running(self, running: bool):
+        self.image_controls.setEnabled(not running and self.turn is None)
+        self.status.setVisible(running)
         self.send_button.setVisible(not running)
         self.stop_button.setVisible(running)
         self.stop_button.setEnabled(running)
@@ -736,54 +1377,65 @@ class DesignerPanel(QDockWidget):
     def _thinking_status_text(self, elapsed: int = 0) -> str:
         provider = self.session.provider if self.session is not None else None
         level = getattr(provider, "thinking_level", "")
-        short = THINKING_SHORT_LABELS.get(level, "")
+        short = level_label(level) if level and level != AUTO else ""
         base = f"Thinking deeply ({short})" if short else "Thinking"
         if elapsed >= 1:
             return f"{base} · {elapsed}s…"
         return f"{base}…"
 
-    def _provider_tooltip(self, provider) -> str:
-        if isinstance(provider, GoogleProvider):
-            caption = THINKING_LABELS.get(provider.thinking_level, provider.thinking_level)
-            return f"Google Gemini · {provider.model} · {caption} thinking"
-        level = getattr(provider, "thinking_level", "")
-        if level:
-            caption = THINKING_LABELS.get(level, level)
-            return f"{provider.label} · {caption} thinking"
-        return provider.label
-
     def _sync_provider_header(self):
         provider = self.session.provider if self.session is not None else None
-        if provider is None:
-            self.provider_badge.setText("")
-            self.provider_badge.setToolTip("")
-            self.thinking_bar.hide()
+        self.image_controls.sync(provider)
+        self._sync_story_artwork_enabled()
+        name = getattr(provider, "provider_id", "")
+        title = PROVIDER_TITLES.get(name, "")
+        badge = provider.label if provider else ""
+        self.provider_badge.setText(badge)
+        self.provider_badge.setToolTip(f"{title} · {badge}" if title else badge)
+        levels = getattr(provider, "thinking_options", None) or fallback_options(name, getattr(provider, "model", ""))
+        self.thinking_bar.setVisible(len(levels) > 1)
+        if len(levels) <= 1:
             return
-        self.provider_badge.setText(provider.label)
-        self.provider_badge.setToolTip(self._provider_tooltip(provider))
-        is_google = isinstance(provider, GoogleProvider)
-        self.thinking_bar.setVisible(is_google)
-        if is_google:
-            with QSignalBlocker(self.thinking_combo):
-                idx = self.thinking_combo.findData(provider.thinking_level)
-                self.thinking_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            self.thinking_combo.setEnabled(self.turn is None)
+        caption = "Thinking" if name == "google" else "Reasoning"
+        self.thinking_caption.setText(caption)
+        self.thinking_combo.setAccessibleName(f"{title} {caption.lower()} level")
+        with QSignalBlocker(self.thinking_combo):
+            self.thinking_combo.clear()
+            for level in levels:
+                self.thinking_combo.addItem(level_label(level), level)
+            self.thinking_combo.setCurrentIndex(max(0, self.thinking_combo.findData(provider.thinking_level)))
+        self._sync_thinking_combo_width()
+        self.thinking_combo.setEnabled(self.turn is None)
+
+    def _image_settings_changed(self, model: str, effort: str):
+        if self.session is None or self.turn is not None:
+            return
+        provider = self.session.provider
+        provider.image_model = model
+        provider.image_effort = effort
+        values = load_designer_config().as_mapping()
+        prefix = f"designer/{provider.provider_id}_image_"
+        values[prefix + "model"] = model or "off"
+        values[prefix + "effort"] = effort
+        save_designer_config(values)
+        self.image_controls.sync(provider)
+        self._sync_story_artwork_enabled()
+        self._sync_starters()
 
     def _thinking_level_changed(self, _index: int):
-        if self.session is None or not isinstance(self.session.provider, GoogleProvider):
+        if self.session is None or self.turn is not None or self.thinking_bar.isHidden():
             return
-        level = normalize_thinking_level(self.thinking_combo.currentData())
-        if level == self.session.provider.thinking_level:
+        provider = self.session.provider
+        level = self.thinking_combo.currentData()
+        if not level or level == provider.thinking_level:
             return
-        self.session.provider.thinking_level = level
+        provider.thinking_level = level
         values = load_designer_config().as_mapping()
-        values["designer/google_thinking_level"] = level
+        values[f"designer/{provider.provider_id}_thinking_level"] = level
         save_designer_config(values)
         self._sync_provider_header()
-        if self.turn is None:
-            self.status.setText(self.session.provider.label)
-        caption = THINKING_LABELS.get(level, level)
-        self._append("notice", f"Switched thinking depth to {caption}")
+        self.status.setText(provider.label)
+        self._append("notice", f"{self.thinking_caption.text()} set to {level_label(level)}")
 
     def _attach_provider(self, provider):
         self.session = DesignerSession(provider, WindowDocumentPort(self.window))
@@ -806,18 +1458,29 @@ class DesignerPanel(QDockWidget):
             self.session = None
             self.pages.setCurrentWidget(self.onboarding_page)
             self.setup_card.show()
+            model = "Gemini 4 Neon" if config.google_model == GOOGLE_DEFAULT_MODEL else config.google_model
+            self.default_model_badge.setText(f"Quick start · {model}")
+            self.default_model_badge.setToolTip(config.google_model)
             env_var = detected_google_env_var()
-            if env_var:
-                self.quick_connect_button.setText(f"Enable Gemini 4 Neon ({env_var})")
-            else:
-                self.quick_connect_button.setText("Connect Gemini 4 Neon")
+            self.quick_connect_button.setText(f"Enable Gemini ({env_var})" if env_var else "Connect Gemini")
             message = "" if exc.kind == "not_configured" else exc.message
             self.setup_error.setText(message)
             self.setup_error.setVisible(bool(message))
             self.status.setText(message)
             self._set_chat_enabled(False)
             self._set_running(False)
+            self._sync_story_artwork_enabled()
             self._sync_starters()
+            return
+        # A catalog refresh or effort change alone must not discard the conversation.
+        current = self.session.provider if self.session else None
+        if (self.turn is None and type(current) is type(provider)
+                and current.model == provider.model and current.api_key == provider.api_key
+                and getattr(current, "base_url", None) == getattr(provider, "base_url", None)):
+            self.session.provider = provider
+            self._sync_provider_header()
+            self._sync_starters()
+            self.status.setText(provider.label)
             return
         self.set_provider(provider)
 
@@ -829,10 +1492,7 @@ class DesignerPanel(QDockWidget):
         self.input.setEnabled(enabled)
         self.send_button.setEnabled(enabled)
         self.new_button.setEnabled(enabled)
-        is_google = self.session is not None and isinstance(self.session.provider, GoogleProvider)
-        self.thinking_combo.setEnabled(enabled and is_google)
-        for chip in self.starter_buttons:
-            chip.setEnabled(enabled)
+        self.thinking_combo.setEnabled(enabled and not self.thinking_bar.isHidden())
 
     def open_setup(self):
         dialog = DesignerSetupDialog(self.window, load_designer_config())
@@ -846,14 +1506,19 @@ class DesignerPanel(QDockWidget):
     def send(self, text=None):
         if self.session is None or self.turn is not None:
             return
-        text = (text if isinstance(text, str) else self.input.toPlainText()).strip()
-        if not text:
-            return
-        self.input.clear()
-        self._last_prompt = text
+        if isinstance(text, ArtworkRequest):
+            message = f"Regenerate the {text.title.lower()}."
+        else:
+            text = (text if isinstance(text, str) else self.input.toPlainText()).strip()
+            if not text:
+                return
+            self.input.clear()
+            self._last_prompt = text
+            message = text
+        self._retry_id = ""
         self._turn_had_progress = False
         self._stopping = False
-        self._append("user", text, force_scroll=True)
+        self._append("user", message, force_scroll=True)
         self._sync_starters()
         self._set_running(True)
         self.thinking_combo.setEnabled(False)
@@ -877,6 +1542,7 @@ class DesignerPanel(QDockWidget):
         turn.assistant_reset.connect(lambda turn=turn: self._turn_event(turn, "assistant_reset", ""))
         turn.assistant_text.connect(lambda text, turn=turn: self._turn_event(turn, "assistant", text))
         turn.tool_start.connect(lambda name, turn=turn: self._turn_event(turn, "tool_start", name))
+        turn.artwork.connect(lambda preview, turn=turn: self._turn_event(turn, "artwork", preview))
         turn.receipt.connect(lambda receipt, turn=turn: self._turn_event(turn, "receipt", receipt))
         turn.notice.connect(lambda text, turn=turn: self._turn_event(turn, "notice", text))
         turn.failed.connect(lambda text, turn=turn: self._turn_event(turn, "error", text))
@@ -916,7 +1582,17 @@ class DesignerPanel(QDockWidget):
         self._stop_thinking_timer()
         if self._preview is not None:
             self._preview_settle(keep=kind == "error")
-        if kind == "receipt":
+        if kind == "artwork":
+            if not self._stopping and payload.character_id == self.window.document["character"]["id"]:
+                key = uuid.uuid4().hex
+                follow = self._is_near_bottom()
+                self._artwork_previews[key] = payload
+                asset_name = resolve_event_asset_name(self.window.document, payload.request)
+                self.entries.append(("artwork", payload.request.title))
+                insert_preview(self.transcript, key, payload, asset_name=asset_name)
+                if follow:
+                    self._scroll_to_bottom(force=True)
+        elif kind == "receipt":
             self._turn_had_progress = True
             self._append_receipt(payload)
         elif kind in _STYLES:
@@ -971,14 +1647,22 @@ class DesignerPanel(QDockWidget):
         provider = self.session.provider
         self._retire_active_turn()
         self.transcript.clear()
+        self._artwork_previews.clear()
         self.entries = []
         self._preview = None
         self._last_prompt = ""
+        self.input.clear()
         self._attach_provider(provider)
         if self.turn is not None:
             self._set_chat_enabled(False)
 
     def reset_for_project(self):
+        self.input.clear()
+        if self.session is None and self._artwork_previews:
+            self._artwork_previews.clear()
+            self.transcript.clear()
+            self.entries = []
+            self._last_prompt = ""
         if self.session is None or (self.turn is None and len(self.entries) <= 1):
             return
         self.new_conversation()
@@ -1001,6 +1685,10 @@ class DesignerPanel(QDockWidget):
 
     def eventFilter(self, watched, event):
         if watched is self.input and event.type() == QEvent.Type.KeyPress:
+            if (event.key() == Qt.Key.Key_Tab and not event.modifiers()
+                    and not self.use_idea_button.isHidden()):
+                self._use_starter()
+                return True
             if (event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
                     and not event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 if self.session is not None and self.turn is None:
@@ -1027,7 +1715,10 @@ class DesignerPanel(QDockWidget):
                 return
         follow = force_scroll or self._is_near_bottom()
         self.entries.append((kind, text))
-        self.transcript.append(_message_html(kind, text))
+        # A later failure must never offer to repeat paid calls or project edits.
+        if kind == "error" and not self._turn_had_progress:
+            self._retry_id = uuid.uuid4().hex
+        self.transcript.append(_message_html(kind, text, retry_id=self._retry_id))
         if follow:
             self._scroll_to_bottom(force=True)
 
@@ -1068,16 +1759,73 @@ class DesignerPanel(QDockWidget):
     def _append_receipt(self, receipt):
         follow = self._is_near_bottom()
         self.entries.append(("receipt", f"{receipt['title']} · {receipt['detail']}"))
-        self.transcript.append(_receipt_html(receipt))
+        self.transcript.append(_receipt_html(receipt, artwork_on=self.is_artwork_enabled()))
         if follow:
             self._scroll_to_bottom(force=True)
+
+    def _artwork_action(self, target: str):
+        action, _, key = target.partition(":")
+        preview = self._artwork_previews.get(key)
+        if not preview or preview.character_id != self.window.document["character"]["id"]:
+            return
+        if self.turn is not None:
+            self.status.setText("Finish or stop this reply to use the preview.")
+            return
+        if action == "edit":
+            request = preview.request
+            if self.input.toPlainText().strip():
+                self._append("notice", "Send or clear the current draft before editing this prompt.")
+                return
+            if request.kind in EVENT_ARTWORK_KINDS and request.asset_id:
+                self.input.setPlainText(
+                    f"Generate {request.kind} for asset_id '{request.asset_id}' using this description.\n{request.prompt}"
+                )
+            else:
+                self.input.setPlainText(f"Generate {request.title.lower()} using this description.\n{request.prompt}")
+            self.input.setFocus()
+            self.input.moveCursor(QTextCursor.MoveOperation.End)
+        elif action == "regenerate":
+            provider = self.session.provider if self.session else None
+            if not artwork_enabled(provider) or provider.provider_id != preview.provider:
+                self._append("notice", f"Choose an image model for {PROVIDER_TITLES[preview.provider]} to regenerate this artwork.")
+                return
+            self.send(preview.request)
+        elif action in ("review", "apply"):
+            try:
+                kind = preview.request.kind
+                asset_name = resolve_event_asset_name(self.window.document, preview.request) if kind in EVENT_ARTWORK_KINDS else ""
+                if kind not in HOME_SIZES and kind not in EVENT_ARTWORK_KINDS:
+                    accepted = review_preview(self, preview, apply=action == "apply")
+                    if action == "review" or not accepted:
+                        return
+                elif action == "review" and not review_preview(self, preview, asset_name=asset_name):
+                    return
+                receipt = apply_preview(self.window, preview)
+                if receipt:
+                    self._append_receipt(receipt)
+            except (SheetError, ProjectError, OSError) as exc:
+                self._append("notice", f"Couldn’t use the preview. {exc}")
 
     def _anchor_clicked(self, url: QUrl):
         scheme = url.scheme()
         target = url.path()
+        if scheme == "gift-record":
+            self.window.open_gift_reactions(record_id=url.path(QUrl.ComponentFormattingOption.FullyDecoded))
+            return
+        if scheme == "gift-taste":
+            self.window.open_gift_reactions(taste=target)
+            return
+        if scheme == "artwork":
+            self._artwork_action(target)
+            return
+        if scheme == "appearance":
+            self.window.artwork.select_appearance(None if target == "default" else target)
+            self.window.open_section("artwork")
+            return
         if scheme == "action":
-            if target == "retry":
-                if self.session is not None and self.turn is None and self._last_prompt:
+            if target == "retry" or target.startswith("retry:"):
+                if (self._retry_id and target in ("retry", f"retry:{self._retry_id}")
+                        and self.session is not None and self.turn is None and self._last_prompt):
                     self.send(self._last_prompt)
                 return
             if target == "settings":
@@ -1091,15 +1839,22 @@ class DesignerPanel(QDockWidget):
                 self.window.open_section("schedule" if target == "routines" else "dialogue")
             return
         if scheme == "story":
-            self.window.open_section("story")
-            parts = target.split(":", 1)
-            event_id = parts[1] if len(parts) > 1 else ""
-            if (event_id and hasattr(self.window, "story")
-                    and hasattr(self.window.story, "open_event")
-                    and self.window.story.open_event(event_id)):
+            anchor = f"story:{target}"
+            if hasattr(self.window, "focus_receipt"):
+                self.window.focus_receipt(anchor)
                 return
-            if parts[0].isdigit() and hasattr(self.window, "story") and hasattr(self.window.story, "select_heart"):
-                self.window.story.select_heart(int(parts[0]))
+            self.window.open_section("story")
+            story = getattr(self.window, "story", None)
+            if story is not None and hasattr(story, "focus_receipt") and story.focus_receipt(anchor):
+                return
+            parts = target.split(":")
+            event_id = parts[1] if len(parts) > 1 else ""
+            if (event_id and story is not None
+                    and hasattr(story, "open_event")
+                    and story.open_event(event_id)):
+                return
+            if parts and parts[0].isdigit() and story is not None and hasattr(story, "select_heart"):
+                story.select_heart(int(parts[0]))
             return
         if scheme == "section":
             self.window.open_section(target)
@@ -1107,6 +1862,17 @@ class DesignerPanel(QDockWidget):
                 self.window.dialogue_tabs.setCurrentIndex(0)
             elif target == "schedule" and hasattr(self.window, "schedule_tabs"):
                 self.window.schedule_tabs.setCurrentIndex(0)
+
+    def seed_prompt(self, prompt: str):
+        """Pre-fill the AI designer input with a suggested prompt and focus it."""
+        text = str(prompt or "").strip()
+        if not text:
+            return
+        self.input.setPlainText(text)
+        cursor = self.input.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        self.input.setTextCursor(cursor)
+        self.input.setFocus()
 
     @staticmethod
     def remembered_visible() -> bool:

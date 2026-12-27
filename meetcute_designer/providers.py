@@ -5,6 +5,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from .thinking import AUTO, model_label
+
 
 STOPS = ("done", "tool_use", "length", "refusal")
 KINDS = ("not_configured", "auth", "rate_limit", "offline", "not_running", "no_tools", "model", "server")
@@ -356,12 +358,13 @@ class _ThinkStreamFilter:
         return tail
 
 
-def local_request_body(model: str, system: str, tools: list[ToolSpec], turns: list[Turn], *, stream: bool = False) -> dict:
+def local_request_body(model: str, system: str, tools: list[ToolSpec], turns: list[Turn], *,
+                       stream: bool = False, provider_id: str = "local") -> dict:
     messages = [{"role": "system", "content": system}]
     for turn in turns:
         if turn.role == "assistant":
             raw = turn.raw if isinstance(turn.raw, dict) else {}
-            if raw.get("provider") == "local" and isinstance(raw.get("message"), dict):
+            if raw.get("provider") == provider_id and isinstance(raw.get("message"), dict):
                 messages.append(dict(raw["message"]))
                 continue
             message = {"role": "assistant", "content": _join_text(turn.content)}
@@ -386,7 +389,7 @@ def local_request_body(model: str, system: str, tools: list[ToolSpec], turns: li
     return body
 
 
-def local_reply(payload: dict, model: str) -> Reply:
+def local_reply(payload: dict, model: str, *, provider_id: str = "local") -> Reply:
     choice = payload["choices"][0]
     message = choice.get("message") or {}
     content = []
@@ -435,7 +438,7 @@ def local_reply(payload: dict, model: str) -> Reply:
     else:
         stop = "done"
     usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
-    return Reply(content, stop, usage, raw={"provider": "local", "message": {"role": "assistant", **message}})
+    return Reply(content, stop, usage, raw={"provider": provider_id, "message": {"role": "assistant", **message}})
 
 
 def _merge_call(calls: dict, call: dict) -> None:
@@ -476,6 +479,7 @@ def _raise_if_error_payload(payload, base_url: str, model: str) -> None:
 def _join_stream(lines, on_text) -> dict:
     """Fold a server-sent event stream back into the one-message payload ``local_reply`` reads."""
     text = []
+    reasoning_details = []
     calls: dict[int, dict] = {}
     finish_reason = None
     usage = None
@@ -504,6 +508,9 @@ def _join_stream(lines, on_text) -> dict:
         choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
         delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
         delta = delta if isinstance(delta, dict) else {}
+        if isinstance(delta.get("reasoning_details"), list):
+            # OpenRouter requires opaque reasoning blocks alongside tool calls on replay.
+            reasoning_details.extend(delta["reasoning_details"])
         piece = delta.get("content")
         if isinstance(piece, list):
             piece = "".join(part.get("text", "") for part in piece if isinstance(part, dict))
@@ -530,6 +537,8 @@ def _join_stream(lines, on_text) -> dict:
     message = {"role": "assistant", "content": "".join(text) or None}
     if calls:
         message["tool_calls"] = [calls[index] for index in sorted(calls)]
+        if reasoning_details:
+            message["reasoning_details"] = reasoning_details
     payload = {"choices": [{"finish_reason": finish_reason, "message": message}]}
     if usage is not None:
         payload["usage"] = usage
@@ -550,7 +559,8 @@ def _read_payload(response, on_text) -> dict:
 
 def _http_error_message(error):
     try:
-        body = json.loads(error.read().decode("utf-8", "replace"))
+        with error:
+            body = json.loads(error.read().decode("utf-8", "replace"))
     except (ValueError, AttributeError, OSError):
         return ""
     detail = body.get("error", body.get("message", "")) if isinstance(body, dict) else ""
@@ -604,10 +614,14 @@ class LocalServerProvider:
     refuses a streaming request is asked plainly from then on.
     """
 
-    def __init__(self, *, base_url: str, model: str, api_key: str = "", timeout: float = LOCAL_TIMEOUT):
+    provider_id = "local"
+
+    def __init__(self, *, base_url: str, model: str, api_key: str = "", timeout: float = LOCAL_TIMEOUT,
+                 thinking_level: str = AUTO):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
+        self.thinking_level = thinking_level
         self.timeout = timeout
         self.streaming = True
         self._handle_lock = threading.Lock()
@@ -615,7 +629,7 @@ class LocalServerProvider:
 
     @property
     def label(self) -> str:
-        return self.model
+        return model_label(self.model, self.thinking_level)
 
     def abort(self) -> None:
         """Unblock any active HTTP request without blocking on BufferedReader."""
@@ -626,14 +640,14 @@ class LocalServerProvider:
 
     def _request(self, path, body=None, *, timeout=None, on_text=None):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        request = Request(self.base_url + path, data=data, headers=headers, method="POST" if body is not None else "GET")
         if self.api_key:
             key = validate_api_key(
                 self.api_key,
                 "MEETC#TE couldn't sign in to the model server. Check the key in Set up AI designer.",
             )
-            headers["Authorization"] = f"Bearer {key}"
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        request = Request(self.base_url + path, data=data, headers=headers, method="POST" if body is not None else "GET")
+            request.add_unredirected_header("Authorization", f"Bearer {key}")
         effective_timeout = self.timeout if timeout is None else timeout
         handle = _AbortHandle()
         with self._handle_lock:
@@ -657,17 +671,22 @@ class LocalServerProvider:
         _raise_if_error_payload(payload, self.base_url, self.model)
         return payload
 
+    def _set_effort(self, body: dict) -> None:
+        body["reasoning_effort"] = self.thinking_level.lower()
+
     def complete(self, *, system: str, tools: list[ToolSpec], turns: list[Turn], on_text=None) -> Reply:
-        body = local_request_body(self.model, system, tools, turns, stream=self.streaming)
+        body = local_request_body(self.model, system, tools, turns, stream=self.streaming, provider_id=self.provider_id)
+        if self.thinking_level != AUTO:
+            self._set_effort(body)
         try:
             payload = self._request("/chat/completions", body, on_text=on_text)
         except StreamRefused:
             if not self.streaming:
                 raise
             self.streaming = False
-            payload = self._request("/chat/completions", local_request_body(self.model, system, tools, turns))
+            payload = self._request("/chat/completions", {**body, "stream": False})
         try:
-            return local_reply(payload, self.model)
+            return local_reply(payload, self.model, provider_id=self.provider_id)
         except (KeyError, IndexError, TypeError, AttributeError):
             raise ProviderError("server", "The provider returned an error: unexpected reply shape.") from None
 
@@ -686,3 +705,16 @@ class LocalServerProvider:
 
     def check(self) -> str:
         return self.check_details()[0]
+
+
+class OpenRouterProvider(LocalServerProvider):
+    """OpenRouter speaks Chat Completions with a nested reasoning option."""
+
+    provider_id = "openrouter"
+    API_BASE_URL = "https://openrouter.ai/api/v1"
+
+    def __init__(self, *, model: str, api_key: str, thinking_level: str = AUTO):
+        super().__init__(base_url=self.API_BASE_URL, model=model, api_key=api_key, thinking_level=thinking_level)
+
+    def _set_effort(self, body: dict) -> None:
+        body["reasoning"] = {"effort": self.thinking_level.lower()}

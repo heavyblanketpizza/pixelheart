@@ -1,8 +1,7 @@
 """Bounded imports of Content Patcher's resolved ``Data/Objects`` asset.
 
-Only factual identifiers, labels, and sprite coordinates are retained; texture
-pixels and descriptions stay out of the catalog. An asset export is a snapshot,
-not a running game's item registry.
+Each snapshot retains identifiers, labels, sprite coordinates and optional
+description text or a Strings/Objects lookup key. Texture pixels stay local.
 The filtering below uses object data, so runtime patches and context tags from
 other assets can still change whether an item can actually be gifted.
 
@@ -15,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import stat
 from datetime import datetime, timezone
@@ -25,6 +25,14 @@ CATALOG_FORMAT = "meetcute-item-catalog"
 CATALOG_VERSION = 1
 MAX_CATALOG_BYTES = 32 * 1024 * 1024
 MAX_CATALOG_ITEMS = 25_000
+MAX_DESCRIPTION_CHARS = 4096
+MAX_DESCRIPTION_BYTES = 12 * 1024 * 1024
+MAX_STRINGS_BYTES = 8 * 1024 * 1024
+_DESCRIPTION_KEY = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,239}")
+_LOCALIZED_DESCRIPTION = re.compile(
+    rf"\[LocalizedText\s+Strings[\\/]Objects:({_DESCRIPTION_KEY.pattern})\]", re.IGNORECASE | re.ASCII
+)
+_UNRESOLVED_TOKEN = re.compile(r"\{\{|\[[A-Za-z_]\w*(?:\s|\])", re.ASCII)
 ITEM_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\Z")
 CATEGORY_NAMES = {
     0: "Other", -2: "Mineral", -4: "Fish", -5: "Animal Product",
@@ -128,6 +136,70 @@ def _validate_json_tree(value):
             raise CatalogValidationError("The JSON contains a non-finite number.")
 
 
+def _description_text(value):
+    """Keep authored lines as plain text. Token expansion belongs to the game."""
+    if not isinstance(value, str) or len(value) > MAX_DESCRIPTION_CHARS:
+        raise CatalogValidationError(f"Item descriptions must be text of at most {MAX_DESCRIPTION_CHARS} characters.")
+    text = value.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    _text(text.replace("\n", " "), "Item description", MAX_DESCRIPTION_CHARS)
+    if _UNRESOLVED_TOKEN.search(text):
+        raise CatalogValidationError("Item descriptions must use resolved text.")
+    return text.strip()
+
+
+def _description_fields(value):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return {}
+    if isinstance(value, str):
+        match = _LOCALIZED_DESCRIPTION.fullmatch(value.strip())
+        if match:
+            return {"description_key": match[1]}
+        if _UNRESOLVED_TOKEN.search(value):
+            # Ignore tokens for other assets. Never use their content as a path.
+            return {}
+    return {"description": _description_text(value)}
+
+
+def _resolve_object_strings(source_path, items, warnings):
+    """Resolve only exact keys from the companion Content Patcher export, if available."""
+    keys = {item["description_key"] for item in items if "description_key" in item}
+    if not keys:
+        return
+    path = source_path.with_name("Strings_Objects.json")
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_STRINGS_BYTES:
+            raise ValueError
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise ValueError
+            raw = stream.read(MAX_STRINGS_BYTES + 1)
+        if len(raw) > MAX_STRINGS_BYTES:
+            raise ValueError
+        strings = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        if not isinstance(strings, dict):
+            raise ValueError
+        _validate_json_tree(strings)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, RecursionError):
+        warnings.append("Could not read Strings_Objects.json. Export Strings/Objects again to refresh translated descriptions.")
+        return
+    # Resolve shared descriptions just once, even for large mod packs.
+    resolved = {}
+    for key in keys.intersection(strings):
+        try:
+            resolved[key] = _description_text(strings[key])
+        except CatalogValidationError:
+            continue
+    for item in items:
+        key = item.get("description_key")
+        if key in resolved:
+            item["description"] = resolved[key]
+            del item["description_key"]
+
+
 def validate_catalog(catalog):
     """Return a fresh, validated project catalog without mutating the input.
 
@@ -173,9 +245,11 @@ def validate_catalog(catalog):
         raise CatalogValidationError(f"A catalog must contain between 1 and {MAX_CATALOG_ITEMS:,} items.")
     cleaned = []
     seen = set()
+    description_bytes = 0
     for item in items:
         fields = {"id", "name", "category", "category_name"}
-        if not isinstance(item, dict) or not fields <= set(item) or set(item) - fields - {"icon"}:
+        optional_item = {"icon", "description", "description_key"}
+        if not isinstance(item, dict) or not fields <= set(item) or set(item) - fields - optional_item:
             raise CatalogValidationError("Each catalog item needs an ID, name, category, and category name.")
         item_id = _item_id(item["id"])
         if item_id in seen:
@@ -189,6 +263,17 @@ def validate_catalog(catalog):
         }
         if "icon" in item:
             record["icon"] = validate_icon_metadata(item["icon"])
+        if "description_key" in item:
+            key = item["description_key"]
+            if "description" in item or not isinstance(key, str) or not _DESCRIPTION_KEY.fullmatch(key):
+                raise CatalogValidationError("Use a single Strings/Objects key or a plain item description.")
+            record["description_key"] = key
+        elif "description" in item:
+            record["description"] = _description_text(item["description"])
+            # Many items can refer to one long string in a small export.
+            description_bytes += len(record["description"].encode("utf-8"))
+            if description_bytes > MAX_DESCRIPTION_BYTES:
+                raise CatalogValidationError("The combined item descriptions must be 12 MiB or smaller.")
         cleaned.append(record)
     result["items"] = cleaned
     return result
@@ -240,6 +325,7 @@ def load_catalog(path):
         if missing_display_name:
             display_name = name
         _text(display_name, f"DisplayName for {item_id}", 1000)
+        description = _description_fields(entry.get("Description"))
         if "Type" in entry:
             _text(entry["Type"], f"Type for {item_id}", 80)
         icon = None
@@ -272,6 +358,7 @@ def load_catalog(path):
             "id": item_id, "name": display_name,
             "category": category,
             "category_name": CATEGORY_NAMES.get(category, f"Category {category}"),
+            **description,
         }
         if icon is not None:
             record["icon"] = icon
@@ -279,6 +366,7 @@ def load_catalog(path):
     if not items:
         raise CatalogValidationError("No gift candidates were found in this Data/Objects export.")
     warnings = [SNAPSHOT_WARNING]
+    _resolve_object_strings(source_path, items, warnings)
     if skipped:
         warnings.append(f"Excluded {skipped:,} non-giftable, equipment, world-only, or special-use objects.")
     if fallback_names:

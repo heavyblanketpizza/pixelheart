@@ -58,6 +58,34 @@ class BirthdayCalendarTests(QtTestCase):
     def selected_date(self):
         return self.calendar.selected_season, self.calendar.selected_day
 
+    def test_birthday_caption_follows_display_name_without_moving_selection(self):
+        name = self.window.identity.fields["name"]
+        tile = self.calendar.day_buttons[1]
+        signals = QSignalSpy(self.calendar.date_changed)
+        for display, expected in (("New character", "Their birthday"), ("  Iris  ", "Iris's birthday"),
+                                  (" ", "Their birthday")):
+            name.setText(display)
+            self.assertEqual(tile.caption, expected)
+            self.assertEqual(self.calendar.birthday_legend.text(), expected)
+            self.assertIn(expected, tile.accessibleName())
+            self.assertIn(expected, tile.toolTip())
+
+        self.browse("summer")
+        name.setText("Mira")
+        self.assertEqual(self.calendar.season_picker.currentData(), "summer")
+        self.assertEqual(self.calendar.birthday_legend.text(), "Mira's birthday")
+        self.assertNotIn("Mira", tile.accessibleName())
+        self.assertEqual(self.selected_date(), ("spring", 1))
+        self.assertEqual(signals.count(), 0)
+        self.browse("spring")
+        self.assertEqual(tile.caption, "Mira's birthday")
+        festival = self.calendar.day_buttons[13]
+        festival.click()
+        self.assertEqual(festival.caption, "Mira's birthday")
+        self.assertIn("Egg Festival", festival.toolTip())
+        self.assertNotIn("Mira", tile.accessibleName())
+        self.assertEqual(tile.caption, "")
+
     def test_browsing_does_not_change_the_character(self):
         before = deepcopy(self.window.document)
         selected = self.selected_date()
@@ -142,7 +170,7 @@ class BirthdayCalendarTests(QtTestCase):
 
     def test_loading_a_conflicting_birthday_preserves_it_without_signals(self):
         document = deepcopy(self.window.document)
-        document["character"].update(season="spring", day=4)
+        document["character"].update(name="Mira", season="spring", day=4)
         signals = QSignalSpy(self.calendar.date_changed)
 
         self.window.load_document(document)
@@ -151,6 +179,9 @@ class BirthdayCalendarTests(QtTestCase):
         self.assertEqual(self.calendar.season_picker.currentData(), "spring")
         self.assertTrue(self.calendar.day_buttons[4].isChecked())
         self.assertFalse(self.calendar.day_buttons[4].isEnabled())
+        self.assertEqual(self.calendar.day_buttons[4].caption, "Kent")
+        self.assertIn("Mira's birthday", self.calendar.day_buttons[4].toolTip())
+        self.assertEqual(self.calendar.birthday_legend.text(), "Mira's birthday")
         self.assertIn("Spring 4", self.calendar.selection_label.text())
         self.assertIn("Kent", self.calendar.conflict_label.text())
         self.assertIn("Shared birthdays are not allowed.", self.calendar.conflict_label.text())

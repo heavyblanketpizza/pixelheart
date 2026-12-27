@@ -53,12 +53,8 @@ class RelationshipNavigationTests(QtTestCase):
                     window.export_page.open_issue(item)
                     self.application.processEvents()
                     self.application.processEvents()
-                    notice = window.story.events.notice
                     self.assertEqual(window.stack.currentIndex(), SECTION_INDEX["story"])
-                    self.assertTrue(notice.isVisible())
-                    self.assertIn("remain in your project", notice.text())
-                    self.assertIn("no editor in Romance", notice.text())
-                    self.assertTrue(window.rect().contains(notice.mapTo(window, notice.rect().center())))
+                    self.assertIn("preserved", window.statusBar().currentMessage())
                     self.assertEqual(window.story.dump()["relationships"], preserved)
             self.assertEqual(window.project_snapshot(), before)
             self.assertFalse(window.dirty)

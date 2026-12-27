@@ -64,7 +64,51 @@ def _character_references(character, prefix=(), *, include_home=True):
     for index, event in _rows(character.get("events")):
         if isinstance(event, dict):
             title = event.get("name") or f"scene {index + 1}"
-            yield prefix + ("events", index, "location"), f"{name}'s scene “{title}”", event.get("location")
+            if event.get("schema_version") == 2:
+                yield prefix + ("events", index, "trigger_location"), f"{name}'s scene “{title}”", event.get("trigger_location")
+                for s_idx, cut in _rows(event.get("scenes")):
+                    if (
+                        isinstance(cut, dict)
+                        and isinstance(cut.get("map_ref"), dict)
+                        and cut["map_ref"].get("kind") != "cutscene_map"
+                    ):
+                        yield (
+                            prefix + ("events", index, "scenes", s_idx, "map_ref", "target_id"),
+                            f"{name}'s scene “{title}”",
+                            cut["map_ref"].get("target_id"),
+                        )
+                end_behavior = event.get("end_behavior")
+                if isinstance(end_behavior, dict) and isinstance(end_behavior.get("return_location"), str):
+                    yield (
+                        prefix + ("events", index, "end_behavior", "return_location"),
+                        f"{name}'s scene “{title}”",
+                        end_behavior.get("return_location"),
+                    )
+                branches = event.get("branches")
+                if isinstance(branches, dict):
+                    for branch_id, branch in branches.items():
+                        if not isinstance(branch, dict):
+                            continue
+                        for seg_idx, seg in _rows(branch.get("segments")):
+                            if (
+                                isinstance(seg, dict)
+                                and isinstance(seg.get("map_ref"), dict)
+                                and seg["map_ref"].get("kind") != "cutscene_map"
+                            ):
+                                yield (
+                                    prefix + ("events", index, "branches", branch_id, "segments", seg_idx, "map_ref", "target_id"),
+                                    f"{name}'s scene “{title}”",
+                                    seg["map_ref"].get("target_id"),
+                                )
+                        br_end = branch.get("end_behavior")
+                        if isinstance(br_end, dict) and isinstance(br_end.get("return_location"), str):
+                            yield (
+                                prefix + ("events", index, "branches", branch_id, "end_behavior", "return_location"),
+                                f"{name}'s scene “{title}”",
+                                br_end.get("return_location"),
+                            )
+            else:
+                yield prefix + ("events", index, "location"), f"{name}'s scene “{title}”", event.get("location")
     life = character.get("life")
     if not isinstance(life, dict):
         return

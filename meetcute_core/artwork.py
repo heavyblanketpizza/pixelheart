@@ -21,6 +21,29 @@ from PIL import Image, UnidentifiedImageError
 MAX_ARTWORK_BYTES = 5 * 1024 * 1024
 MAX_ARTWORK_PIXELS = 4_194_304
 PIXELATION_FACTORS = (1, 2, 4, 8)
+PORTRAIT_REQUIREMENTS = (
+    "128 px wide with at least three rows of 64 × 64 expressions, "
+    "or an HD sheet at a whole-number multiple of that scale (two columns of square expressions)"
+)
+
+
+def portrait_scale(width: int, height: int, *, minimum_rows: int = 3) -> int:
+    """Return the multiplier for two complete columns of expressions, or zero.
+
+    The game addresses a portrait at a logical size of 64 x 64. Scale Up
+    Unofficial maps each logical rectangle onto the original HD texture.
+    """
+    if type(width) is not int or type(height) is not int or width < 128 or width % 128:
+        return 0
+    rows, partial = divmod(height, width // 2)
+    return width // 128 if rows >= minimum_rows and not partial else 0
+
+
+def sprite_dimensions_valid(width: int, height: int, romanceable: bool, kiss_index: int = 28) -> bool:
+    """Beach outfits use the same minimum as non-romance outfits."""
+    if width != 64 or height % 32 or height < (416 if romanceable else 128):
+        return False
+    return not romanceable or (type(kiss_index) is int and 0 <= kiss_index < height // 32 * 4)
 
 
 class ArtworkValidationError(ValueError):

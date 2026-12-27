@@ -5,6 +5,7 @@ import re
 
 from meetcute_core.dialogue_keys import DAYS, HEARTS, SEASONS, build_trigger
 from meetcute_core.dialogue_templates import apply_dialogue_examples, dialogue_conflicts, overwrite_dialogue_examples
+from meetcute_core.gift_reactions import dialogue_lines, is_gift_dialogue
 from meetcute_core.provenance import validate_source
 
 from ..catalog import item_names
@@ -19,7 +20,8 @@ _EXPRESSION = re.compile(r"\$(?:[hslau]\b|\d+(?=\s*(?:$|[#$])))")
 _ADVANCED_MARKER = re.compile(r"[$#^|{}\[\]]|%(?:[A-Za-z]|%)")
 _UNKNOWN_CODE = re.compile(r"\$n\b")
 ATTRIBUTION = "Written by an AI model from the creator's own description in MEETC#TE. Review before sharing."
-OCCASIONS = ("introduction", "weekday", "date", "place", "gift", "birthday_gift")
+OCCASIONS = ("introduction", "resort", "weekday", "date", "place", "gift", "birthday_gift")
+REPLY_TYPES = [{"type": "string"}, {"type": "array", "items": {"type": "string"}}, {"type": "null"}]
 
 
 def _nullable_enum(kind, choices, description):
@@ -30,7 +32,7 @@ WHEN_SCHEMA = {
     "type": "object",
     "properties": {
         "occasion": {"type": "string", "enum": list(OCCASIONS),
-                     "description": "introduction: first meeting. weekday: a day of the week (optionally one season and a minimum hearts). "
+                     "description": "introduction: first meeting. resort: Ginger Island resort visit. weekday: a day of the week (optionally one season and a minimum hearts). "
                                     "date: one calendar day. place: at a location (optionally on one weekday). gift: when given an item. "
                                     "birthday_gift: a birthday gift they like or dislike."},
         "day": _nullable_enum("string", DAYS, "Weekday, for weekday and place occasions."),
@@ -55,8 +57,10 @@ SPEC = ToolSpec(
             "lines": {"type": "array", "description": "1 to 60 lines.",
                       "items": {"type": "object",
                                 "properties": {"when": WHEN_SCHEMA,
-                                               "text": {"type": ["string", "null"],
-                                                        "description": "What they say; may be null when mode is remove."}},
+                                               "text": {"anyOf": REPLY_TYPES,
+                                                        "description": "Text edits the first reply only. For gift and birthday_gift, "
+                                                                       "send a nonempty list to replace all replies in order. "
+                                                                       "Use #$b# to continue one reply. Null is for remove."}},
                                 "required": ["when", "text"], "additionalProperties": False}},
             "mode": {"type": "string", "enum": ["fill", "replace", "remove"]},
         },
@@ -91,7 +95,7 @@ def occasion_key(when: dict, places: dict, item_ids=None) -> str:
         spec.update(item=item)
     elif occasion == "birthday_gift":
         spec.update(liked=when.get("liked") is not False)
-    elif occasion != "introduction":
+    elif occasion not in ("introduction", "resort"):
         raise ToolError("Choose an occasion: " + ", ".join(OCCASIONS) + ".")
     try:
         return build_trigger(spec)
@@ -147,28 +151,65 @@ def write_dialogue(document, input, context):
         receipt = {"section": "dialogue", "title": "Updated Conversations", "detail": detail}
         return ToolOutcome(document, receipt, f"Done. {detail}.")
     source = provenance_source(context.model_label)
-    examples = []
+    examples, alternatives = [], {}
     for index, line in enumerate(lines, start=1):
         if not isinstance(line, dict):
             raise ToolError(f"Line {index} must be an object with when and text.")
+        trigger = occasion_key(line.get("when"), places, item_ids)
         text = line.get("text")
-        check_text(text, index)
-        examples.append({"trigger": occasion_key(line.get("when"), places, item_ids), "text": text, "source": source})
+        if isinstance(text, list):
+            if line["when"]["occasion"] not in ("gift", "birthday_gift") or not text:
+                raise ToolError(f"Line {index} needs a single string or a nonempty list for a gift occasion.")
+            for number, reply in enumerate(text, 1):
+                check_text(reply, f"{index}, reply {number}")
+                if len(reply) > 8000 or "\x00" in reply:
+                    raise ToolError(f"Line {index}, reply {number} needs at most 8000 characters without null bytes.")
+            alternatives[trigger] = text[1:]
+            text = text[0]
+        else:
+            check_text(text, index)
+        examples.append({"trigger": trigger, "text": text, "source": source})
+    skipped = set()
     try:
         if mode == "fill":
             conflicts = dialogue_conflicts(records, examples)
             decisions = {trigger: "replace" for trigger, rows in conflicts.items()
-                         if all(not str(row.get("text", "")).strip() for row in rows)}
-            kept = len(conflicts) - len(decisions)
+                         if all(not str(reply or "").strip() for row in rows for reply in dialogue_lines(row))}
+            skipped = conflicts.keys() - decisions.keys()
             updated = apply_dialogue_examples(records, examples, decisions)
         else:
-            kept = 0
             updated = overwrite_dialogue_examples(records, examples)
     except ValueError as exc:
         raise ToolError(str(exc)) from None
+    written = {example["trigger"] for example in examples} - skipped
+    for index, row in enumerate(updated):
+        trigger = row.get("trigger", "").strip()
+        if trigger not in written:
+            continue
+        if trigger in alternatives:
+            if alternatives[trigger]:
+                row["alternatives"] = list(alternatives[trigger])
+            else:
+                row.pop("alternatives", None)
+        elif row.get("alternatives"):
+            # Replacing only the primary reply leaves the other author's
+            # alternatives in place, so their attribution still applies.
+            previous = records[index]
+            history = list(previous.get("source_history", []))
+            credit = previous.get("source")
+            if credit and credit != source and credit not in history:
+                history.append(credit)
+            if len(history) > 100:
+                raise ToolError(f"Can't retain all source credits for {trigger}. Review its source history.")
+            if history:
+                row["source_history"] = history
     character["dialogues"] = updated
+    kept = len(skipped)
     detail = f"{len(examples) - kept} lines written · {kept} kept"
     receipt = {"section": "dialogue", "title": "Updated Conversations", "detail": detail}
+    if written and all(is_gift_dialogue({"trigger": key}) for key in written):
+        first = next(row for row in updated if row["trigger"].strip() in written)
+        receipt.update(title="Updated Gift reactions", gift_record=first["id"])
     message = f"Done. {detail}."
     if kept:
         message += " Kept lines already had text; use mode replace to overwrite them."

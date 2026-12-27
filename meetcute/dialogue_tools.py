@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 from meetcute_core.dialogue_keys import DAY_NAMES, DAYS, HEARTS, OCCASIONS, SEASONS, build_trigger, parse_trigger
 from meetcute_core.dialogue_pages import BOX_LINES, EMOTIONS, dialogue_pages, set_emotion
 from meetcute_core.exporting import DIALOGUE_KEY
+from meetcute_core.gift_reactions import is_gift_dialogue
 from .location_picker import MapSelector
 from .schedule_time import install_wheel_guard
 from .skin import COLORS, display_font, display_font_family, easy_read_enabled, ui_font
@@ -108,8 +109,9 @@ class TriggerPicker(QWidget):
 
     changed = Signal()
 
-    def __init__(self, parent=None, *, items=None):
+    def __init__(self, parent=None, *, items=None, include_gifts=True):
         super().__init__(parent)
+        self._include_gifts = include_gifts
         self._items = items or (lambda: [])
         self._loaded_items = None
         self._loading = False
@@ -121,7 +123,8 @@ class TriggerPicker(QWidget):
         self._controls_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         self._controls_layout.setContentsMargins(0, 0, 0, 0)
         self._controls_layout.setSpacing(6)
-        self.occasion = _combo([(caption, key) for key, caption in OCCASIONS.items()], "When they say it")
+        self.occasion = _combo([(caption, key) for key, caption in OCCASIONS.items()
+                                if include_gifts or key not in ("gift", "birthday_gift")], "When they say it")
         self._controls_layout.addWidget(self.occasion, 2)
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
@@ -130,6 +133,7 @@ class TriggerPicker(QWidget):
         self.pages = {}
 
         self._page("introduction", [])
+        self._page("resort", [])
         self.day = _combo([(DAY_NAMES[day] + "s", day) for day in DAYS], "Day of the week")
         self.season = _combo([("Any season", "")] + [(season.title(), season) for season in SEASONS], "Season")
         self.hearts = _combo([("Any friendship", 0)] + [("10 hearts" if h == 10 else f"{h}+ hearts", h) for h in HEARTS[1:]],
@@ -220,6 +224,8 @@ class TriggerPicker(QWidget):
             self.gift.clearEditText()
 
     def _fill_items(self, *, force=False):
+        if not self._include_gifts:
+            return
         items = list(self._items())
         if not force and self._loaded_items == items and self.gift.count() == len(items):
             return
@@ -316,7 +322,7 @@ class TriggerPicker(QWidget):
             return {"occasion": occasion, "liked": self.birthday.currentData()}
         if occasion == "other":
             return {"occasion": occasion, "key": self.other.text()}
-        return {"occasion": "introduction"}
+        return {"occasion": "resort" if occasion == "resort" else "introduction"}
 
     def value(self):
         return self._key
@@ -373,6 +379,9 @@ class TriggerPicker(QWidget):
             if not DIALOGUE_KEY.fullmatch(cleaned):
                 self._show_key("Use letters, numbers, and _ . * ( ) + : - with no spaces, e.g. Resort_Bar.")
                 return
+            if not self._include_gifts and is_gift_dialogue({"trigger": cleaned}):
+                self._show_key("Write this line in Conversations → Gift reactions.")
+                return
             key = cleaned
         elif spec["occasion"] == "place":
             if not DIALOGUE_KEY.fullmatch(key):
@@ -389,6 +398,8 @@ class TriggerPicker(QWidget):
         key = key if isinstance(key, str) else ""
         places = getattr(self.place, "_extra_locations", {})
         spec = parse_trigger(key, places=places)
+        if not self._include_gifts and spec["occasion"] in ("gift", "birthday_gift"):
+            spec = {"occasion": "other", "key": key}
         self._loading = True
         try:
             occasion = spec["occasion"]
@@ -845,15 +856,11 @@ class _BoxCanvas(QWidget):
             )
         elif page is not None and page.portrait < len(frames) and not frames[page.portrait].isNull():
             painter.fillRect(art_rect, QColor(_PORTRAIT_MAT))
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-            scaled = frames[page.portrait].scaled(
-                art_rect.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.FastTransformation,
-            )
-            px_x = art_rect.x() + (art_rect.width() - scaled.width()) // 2
-            px_y = art_rect.y() + (art_rect.height() - scaled.height()) // 2
-            painter.drawPixmap(px_x, px_y, scaled)
+            # Draw the original directly at the display's pixel density.
+            frame = frames[page.portrait]
+            smooth = frame.width() > max(64, art_rect.width() * painter.device().devicePixelRatioF())
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth)
+            painter.drawPixmap(art_rect, frame)
         else:
             painter.fillRect(art_rect, QColor(_PORTRAIT_EMPTY))
             painter.setFont(hint_font)

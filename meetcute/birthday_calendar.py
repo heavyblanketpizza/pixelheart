@@ -3,7 +3,7 @@
 from PySide6.QtCore import QEvent, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QPushButton,
+    QBoxLayout, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -154,6 +154,7 @@ class CalendarDay(QPushButton):
         self.day = day
         self.names = ()
         self.festivals = ()
+        self.caption = ""
         self._tile_height = 80
         self._hovered = False
         self.setObjectName("calendarDay")
@@ -201,14 +202,15 @@ class CalendarDay(QPushButton):
     def minimumSizeHint(self):
         return QSize(54, self._tile_height)
 
-    def show_date(self, season, day, selected):
+    def show_date(self, season, day, selected_birthday=""):
         self.day = day
         self.names = names = birthdays_on(season, day)
         self.festivals = festivals = festivals_on(season, day)
+        self.caption = ", ".join(names) or selected_birthday or _festival_caption(festivals)
         if names:
             self._hovered = False
         self.setProperty("occupied", bool(names))
-        self.setChecked(selected)
+        self.setChecked(bool(selected_birthday))
         self.setEnabled(not names)
         self.setCursor(Qt.CursorShape.ArrowCursor if names else Qt.CursorShape.PointingHandCursor)
         date = f"{season.title()} {day}"
@@ -220,8 +222,8 @@ class CalendarDay(QPushButton):
             description.append("No existing NPC birthday. Available to choose.")
         if festivals:
             description.append("Festival: " + ", ".join(festivals))
-        if selected:
-            description.append("Your selected birthday.")
+        if selected_birthday:
+            description.append(f"{selected_birthday} (selected)")
         self.setAccessibleName(". ".join(description))
         self.setToolTip("\n".join(description))
         self.update()
@@ -295,7 +297,6 @@ class CalendarDay(QPushButton):
                 draw_motif(painter, motif, main_rect.x(), main_rect.y(), motif_scale, self.icons)
             if flag_rect is not None:
                 draw_motif(painter, "festival", flag_rect.x(), flag_rect.y(), 1, self.icons)
-            caption = ", ".join(self.names) if self.names else "Your birthday" if selected else _festival_caption(self.festivals)
             painter.setFont(ui_font(11, bold=selected))
             caption_color = (
                 COLORS["danger"] if conflict
@@ -303,8 +304,20 @@ class CalendarDay(QPushButton):
                 else COLORS["muted"]
             )
             painter.setPen(QColor(caption_color))
-            caption = painter.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, max(1, self.width() - 8))
-            painter.drawText(QRect(4, 56 if compact else 63, self.width() - 8, 18 if compact else 20), Qt.AlignmentFlag.AlignCenter, caption)
+            width = max(1, self.width() - 8)
+            metrics = painter.fontMetrics()
+            if selected and not self.names and metrics.horizontalAdvance(self.caption) > width:
+                # Keep "birthday" visible even on compact tiles with long names.
+                owner, _, birthday = self.caption.rpartition(" ")
+                if max(metrics.horizontalAdvance(owner), metrics.horizontalAdvance(birthday)) > width:
+                    painter.setFont(ui_font(10, bold=True))
+                    metrics = painter.fontMetrics()
+                owner = metrics.elidedText(owner, Qt.TextElideMode.ElideMiddle, width)
+                rect = QRect(4, self.height() - 34, width, 30)
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, f"{owner}\n{birthday}")
+            else:
+                caption = metrics.elidedText(self.caption, Qt.TextElideMode.ElideRight, width)
+                painter.drawText(QRect(4, 56 if compact else 63, width, 18 if compact else 20), Qt.AlignmentFlag.AlignCenter, caption)
         finally:
             painter.end()
 
@@ -322,19 +335,23 @@ def _festival_caption(festivals):
     }.get(festivals[0], festivals[0])
 
 
-class CalendarLegend(QWidget):
+class CalendarLegend(QLabel):
     def __init__(self, motif, text, icons=None):
-        super().__init__()
+        super().__init__(text)
         self.motif = motif
         self.icons = icons
-        row = QHBoxLayout(self)
-        row.setContentsMargins(MOTIF_SIZE * 2 + 6, 0, 0, 0)
-        row.addWidget(label(text, "calendarLegend"))
+        self.setObjectName("calendarLegend")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setContentsMargins(MOTIF_SIZE * 2 + 6, 0, 0, 0)
         self.setMinimumHeight(MOTIF_SIZE * 2)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         draw_motif(painter, self.motif, 0, (self.height() - MOTIF_SIZE * 2) // 2, 2, self.icons)
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideMiddle, rect.width())
+        painter.setPen(self.palette().windowText().color())
+        painter.drawText(rect, self.alignment(), text)
 
 
 class BirthdayCalendar(QWidget):
@@ -409,8 +426,11 @@ class BirthdayCalendar(QWidget):
         legend = QHBoxLayout()
         legend.setContentsMargins(5, 0, 5, 0)
         legend.setSpacing(18)
-        for motif, text in (("gift", "NPC birthday"), ("heart", "Your birthday"), ("festival", "Festival")):
-            legend.addWidget(CalendarLegend(motif, text, self.icons))
+        legend.addWidget(CalendarLegend("gift", "NPC birthday", self.icons))
+        self.birthday_legend = CalendarLegend("heart", "Their birthday", self.icons)
+        self.birthday_legend.setMinimumWidth(100)
+        legend.addWidget(self.birthday_legend)
+        legend.addWidget(CalendarLegend("festival", "Festival", self.icons))
         legend.addStretch()
         left_layout.addLayout(legend)
         self.content_layout.addWidget(left, 1, Qt.AlignmentFlag.AlignTop)
@@ -460,6 +480,16 @@ class BirthdayCalendar(QWidget):
         self.setFocusProxy(self.season_picker)
         self._render()
 
+    def set_character_name(self, name):
+        name = name.strip()
+        caption = f"{name}'s birthday" if name and name != "New character" else "Their birthday"
+        if self.birthday_legend.text() == caption:
+            return
+        self.birthday_legend.setText(caption)
+        self.birthday_legend.setToolTip(caption)
+        if self.season_picker.currentData() == self.selected_season:
+            self.day_buttons[self.selected_day].show_date(self.selected_season, self.selected_day, caption)
+
     def set_date(self, season, day):
         """Load the saved date exactly, including overlaps, without editing it."""
         if season not in SEASONS or type(day) is not int or not 1 <= day <= DAYS_PER_SEASON:
@@ -491,7 +521,7 @@ class BirthdayCalendar(QWidget):
         season = self.season_picker.currentData()
         for day, day_button in self.day_buttons.items():
             selected = (season, day) == (self.selected_season, self.selected_day)
-            day_button.show_date(season, day, selected)
+            day_button.show_date(season, day, self.birthday_legend.text() if selected else "")
         date = f"{self.selected_season.title()} {self.selected_day}"
         self.selection_label.setText(date)
         names = birthdays_on(self.selected_season, self.selected_day)

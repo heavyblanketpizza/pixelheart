@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
+from pathlib import Path
 
 from ..providers import ToolSpec
 
@@ -23,6 +24,8 @@ class ToolError(ValueError):
 @dataclass(frozen=True)
 class ToolContext:
     model_label: str = ""
+    project_file: Path | None = None
+    game_root: Path | None = None
 
 
 @dataclass(frozen=True)

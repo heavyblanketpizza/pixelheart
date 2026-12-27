@@ -185,11 +185,6 @@ class ProjectHistoryController(QObject):
         window = self.window
         owners = [(getattr(window, "gifts", None), "undo_preset_button"),
                   (getattr(window, "world", None), "undo_remove_button")]
-        events = getattr(window, "events", None)
-        owners.extend((owner, "undo_button") for owner in (
-            events, getattr(window, "relationships", None),
-            getattr(getattr(window, "story", None), "storyline", None),
-            getattr(events, "actors", None), getattr(events, "beats", None)))
         life = getattr(window, "life", None)
         owners.extend((editor, "undo") for editor in getattr(life, "editors", {}).values())
         for owner, name in owners:

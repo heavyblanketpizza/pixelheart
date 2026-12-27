@@ -19,6 +19,7 @@ HEARTS = (0, 2, 4, 6, 8, 10)
 OCCASIONS = {
     "introduction": "The first time they meet",
     "weekday": "On a day of the week",
+    "resort": "At the island resort",
     "date": "On a date",
     "place": "At a place",
     "gift": "When given a gift",
@@ -36,6 +37,8 @@ _DAY_SUFFIX = re.compile(rf"(.+)_({_DAY})\Z")
 def parse_trigger(key, *, places=()):
     """The occasion a key stands for. ``places`` adds the project's own place IDs."""
     key = key if isinstance(key, str) else ""
+    if key == "Resort":
+        return {"occasion": "resort"}
     if key == "Introduction":
         return {"occasion": "introduction"}
     match = _WEEKDAY.fullmatch(key)
@@ -62,6 +65,8 @@ def parse_trigger(key, *, places=()):
 def build_trigger(spec):
     """The game key for an occasion; raises ValueError for impossible choices."""
     occasion = spec.get("occasion")
+    if occasion == "resort":
+        return "Resort"
     if occasion == "introduction":
         return "Introduction"
     if occasion == "weekday":
@@ -103,8 +108,8 @@ def describe_trigger(key, *, places=None, item_names=None):
     places = dict(places or {})
     spec = parse_trigger(key, places=places)
     occasion = spec["occasion"]
-    if occasion == "introduction":
-        return OCCASIONS["introduction"]
+    if occasion in ("introduction", "resort"):
+        return OCCASIONS[occasion]
     if occasion == "weekday":
         text = DAY_NAMES[spec["day"]] + "s"
         if spec["season"]:

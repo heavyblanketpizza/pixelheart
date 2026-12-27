@@ -3,7 +3,7 @@ import unittest
 import uuid
 
 from meetcute_core.playtesting import record_export, record_install
-from meetcute_core.progress import STEP_KEYS, hearts_earned, next_step, project_progress
+from meetcute_core.progress import STEP_KEYS, completed_steps, next_step, project_progress
 from meetcute_core.projects import new_project
 
 
@@ -15,7 +15,7 @@ class ProgressTests(unittest.TestCase):
     def test_a_new_character_has_eight_unfinished_steps(self):
         steps = project_progress(new_project())
         self.assertEqual([step["key"] for step in steps], list(STEP_KEYS))
-        self.assertEqual(hearts_earned(steps), 0)
+        self.assertEqual(completed_steps(steps), 0)
         self.assertEqual(next_step(steps)["key"], "identity")
         status = {step["key"]: step["status"] for step in steps}
         self.assertEqual(status["dialogue"], "1 of 8 everyday lines")

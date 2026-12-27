@@ -41,13 +41,13 @@ class RegistryTests(unittest.TestCase):
         gifts_only = run_tool("read_character", document, {"section": "gifts"}).message
         self.assertIn("My absolute favorite!$h", gifts_only)
 
-    def test_check_character_reports_hearts_blockers_and_open_birthdays(self):
+    def test_check_character_reports_project_steps_blockers_and_open_birthdays(self):
         document = new_project()
         document["character"]["season"] = "spring"
         document["character"]["day"] = 14  # Haley's birthday
         outcome = run_tool("check_character", document, {"birthday_season": None})
         self.assertIsNone(outcome.receipt)
-        self.assertIn("Progress: 0/8 hearts earned", outcome.message)
+        self.assertIn("Project checklist · 0 of 8 steps complete", outcome.message)
         self.assertIn("Next step:", outcome.message)
         self.assertIn("Export blockers", outcome.message)
         self.assertIn("Haley", outcome.message)
@@ -287,123 +287,57 @@ class RoutineToolTests(unittest.TestCase):
 
 
 class EventToolTests(unittest.TestCase):
-    def script(self, *lines):
-        return [{"speaker": "npc", "text": text, "feeling": feeling} for text, feeling in lines]
-
-    def test_creates_event_with_actors_beats_and_scene_stage(self):
+    def test_v2_event_tools_create_stage_and_compile_cleanly(self):
         document = new_project()
-        outcome = run_tool("write_heart_event", document, {"hearts": 2, "name": "Honey", "location": "Town", "premise": "p", "conflict": "c", "outcome": "",
-                                                            "script": self.script(("Try this.", "happy"), ("...", None))})
-        event = outcome.document["character"]["events"][0]
-        self.assertEqual((event["hearts"], event["name"], event["location"], event["story"]["stage"]), (2, "Honey", "Town", "scene"))
-        self.assertEqual([actor["name"] for actor in event["story"]["actors"]], ["$npc", "farmer"])
-        self.assertEqual([(b["kind"], b["actor"], b["text"]) for b in event["story"]["beats"]], [("dialogue", "$npc", "Try this.$h"), ("dialogue", "$npc", "...")])
-        self.assertEqual(outcome.receipt["detail"], "2-heart event · Honey · 2 lines")
+        created = run_tool("manage_heart_event", document, {
+            "action": "create", "hearts": 2, "name": "Honey", "trigger_location": "Town",
+            "notes": {"premise": "Sharing honey", "conflict": "Shyness", "outcome": ""},
+        })
+        event = created.document["character"]["events"][0]
+        self.assertEqual((event["schema_version"], event["hearts"], event["name"], event["trigger_location"], event["status"]),
+                         (2, 2, "Honey", "Town", "draft"))
+        self.assertEqual(created.receipt["anchor"], f"story:event:{event['id']}:step:1:scene:0")
 
-    def test_updates_existing_event_at_that_level_and_demotes_ready(self):
+        staged = run_tool("edit_event_script", created.document, {
+            "event_id": event["id"],
+            "op": "append_beats",
+            "cut_index": 0,
+            "beats": [
+                {"kind": "dialogue", "actor": "npc", "text": 'She said "hi" and "bye".', "feeling": "happy"},
+                {"kind": "dialogue", "actor": "npc", "text": "Listen closely!$h", "feeling": "happy"},
+                {"kind": "dialogue", "actor": "npc", "text": "Hello!$h", "feeling": "neutral"},
+                {"kind": "dialogue", "actor": "farmer", "text": "Hi!", "feeling": None},
+            ],
+        })
+        beats = staged.document["character"]["events"][0]["scenes"][0]["beats"]
+        self.assertEqual(beats[0]["anchor"]["text"], "She said “hi” and “bye”.$h")
+        self.assertEqual(beats[1]["anchor"]["text"], "Listen closely!$h")
+        self.assertEqual(beats[2]["anchor"]["text"], "Hello!")
+        self.assertEqual((beats[3]["anchor"]["actor"], beats[3]["anchor"]["style"]), ("farmer", "message"))
+
+    def test_updating_ready_event_preserves_ready_status_and_nonromanceable_guards(self):
         document = new_project(story_starter="friendship")
         document["character"]["events"][0]["story"]["stage"] = "ready"
-        outcome = run_tool("write_heart_event", document, {"hearts": 2, "name": "Renamed", "location": "Beach", "premise": "p", "conflict": "c", "outcome": "o", "script": []})
-        events = outcome.document["character"]["events"]
+        ev_id = document["character"]["events"][0]["id"]
+        updated = run_tool("manage_heart_event", document, {
+            "action": "update", "event_id": ev_id, "name": "Renamed", "trigger_location": "Beach",
+        })
+        events = updated.document["character"]["events"]
         self.assertEqual(len(events), 4)
-        self.assertEqual((events[0]["name"], events[0]["story"]["stage"]), ("Renamed", "scene"))
-        self.assertTrue(outcome.receipt["detail"].endswith("staged positions need another look"))
+        self.assertEqual((events[0]["name"], events[0]["status"], events[0]["trigger_location"]), ("Renamed", "ready", "Beach"))
 
-    def test_empty_script_keeps_scene_and_outlines_ideas(self):
-        document = new_project(story_starter="friendship")
-        document["character"]["events"][1]["story"]["stage"] = "idea"
-        outcome = run_tool("write_heart_event", document, {"hearts": 4, "name": "N", "location": "Town", "premise": "p", "conflict": "c", "outcome": "", "script": []})
-        self.assertEqual(outcome.document["character"]["events"][1]["story"]["stage"], "outline")
-
-    def test_straight_quotes_become_curly_so_the_scene_can_play(self):
-        document = new_project()
-        outcome = run_tool("write_heart_event", document, {"hearts": 2, "name": "N", "location": "Town", "premise": "p", "conflict": "c", "outcome": "",
-                                                            "script": self.script(('She said "hi" and "bye".', "happy"))})
-        self.assertEqual(outcome.document["character"]["events"][0]["story"]["beats"][0]["text"], "She said “hi” and “bye”.$h")
-
-    def test_farmer_lines_and_unromanceable_fourteen_hearts(self):
-        document = new_project()
-        outcome = run_tool("write_heart_event", document, {"hearts": 2, "name": "N", "location": "Town", "premise": "p", "conflict": "c", "outcome": "",
-                                                            "script": [{"speaker": "farmer", "text": "Hi", "feeling": None}]})
-        self.assertEqual(outcome.document["character"]["events"][0]["story"]["beats"][0]["actor"], "farmer")
-        document["character"]["romanceable"] = False
+        non_rom = new_project()
+        non_rom["character"]["romanceable"] = False
         with self.assertRaises(ToolError) as caught:
-            run_tool("write_heart_event", document, {"hearts": 14, "name": "N", "location": "Town", "premise": "p", "conflict": "c", "outcome": "", "script": []})
-        self.assertIn("cannot reach 11 hearts", str(caught.exception))
+            run_tool("manage_heart_event", non_rom, {"action": "create", "hearts": 14, "name": "Too high", "trigger_location": "Town"})
+        self.assertIn("10 hearts", str(caught.exception))
 
-    def test_ten_heart_event_succeeds_on_non_romanceable_npc(self):
-        document = new_project()
-        document["character"]["romanceable"] = False
-        outcome = run_tool("write_heart_event", document, {
-            "hearts": 10, "name": "True Friends", "location": "Saloon",
-            "premise": "A toast", "conflict": "Old doubts", "outcome": "Trust",
-            "script": self.script(("Cheers, @!", "happy")),
-        })
-        event = outcome.document["character"]["events"][0]
-        self.assertEqual((event["hearts"], event["story"]["relationship"]), (10, "any"))
-        # Updating an existing event whose relationship was previously "dating" also resets safely to "any".
-        event["story"]["relationship"] = "dating"
-        updated = run_tool("write_heart_event", outcome.document, {
-            "hearts": 10, "name": "True Friends", "location": "Saloon",
-            "premise": "A toast", "conflict": "Old doubts", "outcome": "Trust",
-            "script": [],
-        })
-        self.assertEqual(updated.document["character"]["events"][0]["story"]["relationship"], "any")
-        self.assertIn("1 line", updated.receipt["detail"])
+        ten = run_tool("manage_heart_event", non_rom, {"action": "create", "hearts": 10, "name": "True Friends", "trigger_location": "Saloon"})
+        self.assertEqual(ten.document["character"]["events"][0]["trigger"]["relationship"], "any")
 
-    def test_rich_beats_music_and_no_duplicate_feeling_codes(self):
-        document = new_project()
-        outcome = run_tool("write_heart_event", document, {
-            "hearts": 4, "name": "Rainy Song", "location": "Saloon",
-            "premise": "Music in the rain", "conflict": "Stage fright", "outcome": "Courage",
-            "music": "saloon1", "season": "fall", "weather": "rainy", "time_start": 1800, "time_end": 2300,
-            "script": [
-                {"kind": "emote", "speaker": "npc", "emote": "music"},
-                {"kind": "pause", "duration": 600},
-                {"kind": "dialogue", "speaker": "npc", "text": "Listen closely!$h", "feeling": "happy"},
-                {"kind": "friendship", "amount": 50},
-                {"kind": "choice", "speaker": "npc", "text": "Did you like that melody?", "choices": [
-                    {"label": "It was wonderful.", "response": "Thank you!$h", "feeling": "happy", "friendship": 50},
-                    {"label": "A bit loud.", "response": "Fair enough.", "feeling": "neutral", "friendship": -10},
-                ]},
-            ],
-        })
-        event = outcome.document["character"]["events"][0]
-        story = event["story"]
-        self.assertEqual((story["music"], story["season"], story["weather"], story["time_start"], story["time_end"]),
-                         ("saloon1", "fall", "rainy", 1800, 2300))
-        self.assertEqual([b["kind"] for b in story["beats"]], ["emote", "pause", "dialogue", "friendship", "choice"])
-        self.assertEqual(story["beats"][0]["emote"], 56)
-        self.assertEqual(story["beats"][1]["duration"], 600)
-        self.assertEqual(story["beats"][2]["text"], "Listen closely!$h")  # no $h$h!
-        self.assertEqual(story["beats"][3]["amount"], 50)
-        self.assertEqual(story["beats"][4]["choices"][0]["text"], "Thank you!$h")
-        self.assertEqual(story["beats"][4]["choices"][0]["friendship"], 50)
-        self.assertEqual(outcome.receipt["hearts"], 4)
-        self.assertEqual(outcome.receipt["event_id"], event["id"])
-
-        # Can remove the heart event cleanly
-        removed = run_tool("write_heart_event", outcome.document, {"hearts": 4, "remove": True})
+        removed = run_tool("manage_heart_event", ten.document, {"action": "remove", "event_id": ten.document["character"]["events"][0]["id"]})
         self.assertEqual(removed.document["character"]["events"], [])
-        self.assertIn("Removed 4-heart event", removed.receipt["detail"])
-
-    def test_neutral_feeling_strips_trailing_feeling_code(self):
-        document = new_project()
-        outcome = run_tool("write_heart_event", document, {
-            "hearts": 2, "name": "Calm Talk", "location": "Town",
-            "premise": "A quiet chat", "conflict": "Hesitation", "outcome": "Clarity",
-            "script": [
-                {"kind": "dialogue", "speaker": "npc", "text": "Hello!$h", "feeling": "neutral"},
-                {"kind": "choice", "speaker": "npc", "text": "All good?", "choices": [
-                    {"label": "Yes", "response": "Glad to hear it!$l", "feeling": "neutral", "friendship": 10},
-                    {"label": "Mostly", "response": "Take your time.$s", "feeling": "happy", "friendship": 5},
-                ]},
-            ],
-        })
-        beats = outcome.document["character"]["events"][0]["story"]["beats"]
-        self.assertEqual(beats[0]["text"], "Hello!")
-        self.assertEqual(beats[1]["choices"][0]["text"], "Glad to hear it!")
-        self.assertEqual(beats[1]["choices"][1]["text"], "Take your time.$h")
+        self.assertIn("Removed 10-heart event", removed.receipt["detail"])
 
     def test_plan_routine_uses_safe_indoor_default_tiles(self):
         outcome = run_tool("plan_routine", new_project(), {

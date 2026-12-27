@@ -2,7 +2,7 @@
 
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QListWidget, QFileDialog, QMessageBox
 
-from meetcute_core.artwork import inspect_artwork, ArtworkValidationError
+from meetcute_core.artwork import inspect_artwork, ArtworkValidationError, PORTRAIT_REQUIREMENTS, portrait_scale
 from meetcute_core.projects import import_artwork, ProjectError
 from meetcute_core.world import WorldError, cast_actor_id
 from .widgets import label, button
@@ -11,8 +11,8 @@ from .widgets import label, button
 def _validate_sheet_dimensions(info, kind, romanceable):
     width, height = info["width"], info["height"]
     if kind == "portrait":
-        valid = width == 128 and height >= 192 and height % 64 == 0
-        expected = "128 px wide and at least 192 px high, in rows of 64 px (six 64×64 expressions)"
+        valid = portrait_scale(width, height)
+        expected = PORTRAIT_REQUIREMENTS
     else:
         minimum = 416 if romanceable else 128
         valid = width == 64 and height >= minimum and height % 32 == 0
@@ -44,12 +44,29 @@ def _referencing_events(events, record):
     for event in events:
         if not isinstance(event, dict):
             continue
-        story = event.get("story", {})
-        if not isinstance(story, dict):
-            continue
-        actors = [entry.get("name") for entry in story.get("actors", []) if isinstance(entry, dict)]
-        beats = [entry.get("actor") for entry in story.get("beats", []) if isinstance(entry, dict)]
-        if any(isinstance(ref, str) and ref.strip() in tokens for ref in (*actors, *beats)):
+        refs = []
+        if event.get("schema_version") == 2:
+            for cut in event.get("scenes", []) if isinstance(event.get("scenes"), list) else []:
+                if not isinstance(cut, dict):
+                    continue
+                for actor in cut.get("actors", []) if isinstance(cut.get("actors"), list) else []:
+                    if isinstance(actor, dict):
+                        refs.append(actor.get("actor_id"))
+                for beat in cut.get("beats", []) if isinstance(cut.get("beats"), list) else []:
+                    if not isinstance(beat, dict):
+                        continue
+                    anchor = beat.get("anchor")
+                    if isinstance(anchor, dict):
+                        refs.append(anchor.get("actor"))
+                    for cue in beat.get("cues", []) if isinstance(beat.get("cues"), list) else []:
+                        if isinstance(cue, dict):
+                            refs.append(cue.get("actor"))
+        else:
+            story = event.get("story", {})
+            if isinstance(story, dict):
+                refs.extend(entry.get("name") for entry in story.get("actors", []) if isinstance(entry, dict))
+                refs.extend(entry.get("actor") for entry in story.get("beats", []) if isinstance(entry, dict))
+        if any(isinstance(ref, str) and ref.strip() in tokens for ref in refs):
             title = event.get("name") or "Untitled event"
             key = (event.get("id"), title)
             if key not in seen:
@@ -60,8 +77,8 @@ def _referencing_events(events, record):
 
 def _project_events(window, page, *, excluding_id=None):
     character = window.document.get("character", {})
-    if hasattr(window, "events") and hasattr(window.events, "dump"):
-        events = list(window.events.dump())
+    if hasattr(window, "story") and hasattr(window.story, "dump"):
+        events = list(window.story.dump().get("events", []))
     else:
         events = list(character.get("events", []))
     for other in page.world.get("characters", []):

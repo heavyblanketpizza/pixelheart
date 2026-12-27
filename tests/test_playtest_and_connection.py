@@ -445,6 +445,31 @@ class PlaytestPageBehaviorTests(QtTestCase):
         self.assertIn("MEETC#TE Interiors", dep_text)
         self.assertEqual(self.page.dependency_status.property("tone"), "warning")
 
+    def test_hd_portrait_dependency_tracks_selected_art_and_installed_version(self):
+        game = fake_game(self.folder / "Stardew Valley", smapi=True, cp_version="2.9.0")
+        mods = game / "Contents/MacOS/Mods"
+        game_connection().set_folder(game)
+        self.window.project_file = self.folder / "character.json"
+        Image.new("RGBA", (256, 384)).save(self.folder / "winter.png")
+        self.window.document["artwork"]["variants"] = {"winter": {"portrait": "winter.png"}}
+        self.page.refresh_testing()
+        self.assertEqual(self.page.dependency_status.property("tone"), "warning")
+        self.assertIn("Scale Up Unofficial", self.page.dependency_status.text())
+        self.assertFalse(self.page.get_scale_up.isHidden())
+        with patch("meetcute.playtest_page.QDesktopServices.openUrl") as open_url:
+            self.page.get_scale_up.click()
+            self.assertEqual(open_url.call_args.args[0].toString(), "https://www.nexusmods.com/stardewvalley/mods/36813")
+        manifest = mods / "ScaleUp" / "manifest.json"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        for version, tone in (("2.6.0", "warning"), ("2.7.0", "success")):
+            manifest.write_text(json.dumps({"UniqueID": "Arborsm.ScaleUpUnofficial", "Version": version}))
+            self.page.refresh_testing()
+            self.assertEqual(self.page.dependency_status.property("tone"), tone)
+            self.assertEqual(self.page.get_scale_up.isHidden(), tone == "success")
+        self.window.document["artwork"].pop("variants")
+        self.page.refresh_testing()
+        self.assertNotIn("Scale Up Unofficial", self.page.dependency_status.text())
+
     def test_proactive_checks_event_repeater_and_world_dependencies_before_first_install(self):
         game = fake_game(self.folder / "Stardew Valley", smapi=True, cp_version="2.9.0")
         mods = game / "Contents/MacOS/Mods"

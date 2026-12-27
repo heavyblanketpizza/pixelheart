@@ -3,11 +3,12 @@ from copy import deepcopy
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
 from meetcute_core.interior_surface_design import apply_surface, stage_surface_library
-from meetcute_core.interiors import InteriorError, import_atlas, new_interior
+from meetcute_core.interiors import InteriorError, import_atlas, new_interior, render_interior
 from meetcute_core.world import asset_path
 
 
@@ -33,6 +34,20 @@ class InteriorSurfaceDesignTests(unittest.TestCase):
         wall = self.surface()
         floor = self.surface("(FL)Check", "floor", filename="floor.png")
         return stage_surface_library(new_interior(), [wall, floor], self.root)
+
+    def distinct_floors(self, count):
+        """Give each quadrant a unique color so no tiles are deduplicated."""
+        surfaces = []
+        with Image.new("RGBA", (512, ((count + 15) // 16) * 32)) as sheet:
+            for index in range(count):
+                x, y = index % 16 * 32, index // 16 * 32
+                for cell in range(4):
+                    u, v = x + cell % 2 * 16, y + cell // 2 * 16
+                    sheet.paste((index % 256, index // 256, cell, 255), (u, v, u + 16, v + 16))
+                surfaces.append({"id": f"(FL){index}", "kind": "floor", "texture": "Maps/floors",
+                                 "preview_asset": "floors.png", "rect": [x, y, 32, 32]})
+            sheet.save(self.root / "floors.png")
+        return surfaces
 
     def pixels(self, data, tile):
         with Image.open(asset_path(data["atlas"]["asset"], self.root)) as image:
@@ -150,6 +165,37 @@ class InteriorSurfaceDesignTests(unittest.TestCase):
             stage_surface_library(data, [self.surface()], self.root)
         self.assertEqual(data, before)
         self.assertEqual(old_path.read_bytes(), old_payload)
+
+    def test_overflow_reflows_library_tiles_without_changing_render_or_indexes(self):
+        old = stage_surface_library(new_interior(), self.distinct_floors(512), self.root)
+        self.assertEqual((old["atlas"]["columns"], old["atlas"]["tile_count"]), (8, 2048))
+        old = apply_surface(old, "(FL)511", "main")
+        old["animations"] = [{"tile_id": 2044, "frames": [{"tile_id": 8, "duration_ms": 100}]}]
+        before = deepcopy(old)
+        wall = self.surface(colors=[(255, 1, 3, 255), "blue", "cyan"])
+        new = stage_surface_library(old, [wall], self.root)
+        self.assertEqual(old, before)
+        self.assertEqual(new["atlas"]["columns"], 16)
+        self.assertEqual(new["surfaces"][:-1], old["surfaces"])
+        self.assertEqual(new["surfaces"][-1]["tiles"], [2047, 2048, 2049])
+        self.assertEqual(self.pixels(new, 2048), (0, 0, 255, 255))
+        self.assertEqual(new["animations"], old["animations"])
+        self.assertEqual(new["room_styles"], old["room_styles"])
+        with render_interior(old, self.root) as a, render_interior(new, self.root) as b:
+            self.assertEqual(a.tobytes(), b.tobytes())
+        self.assertEqual(stage_surface_library(new, [wall], self.root), new)
+
+    def test_large_library_also_fits_an_empty_home(self):
+        data = stage_surface_library(new_interior(), self.distinct_floors(513), self.root)
+        self.assertEqual(data["atlas"]["columns"], 16)
+        self.assertEqual(data["surfaces"][-1]["tiles"], [2048, 2049, 2050, 2051])
+        self.assertEqual(self.pixels(data, 2051), (0, 2, 3, 255))
+
+    @patch("meetcute_core.interior_surface_design.MAX_ATLAS_PIXELS", 256)
+    def test_exceeding_both_atlas_dimensions_writes_nothing(self):
+        with self.assertRaises(InteriorError):
+            stage_surface_library(new_interior(), self.distinct_floors(65), self.root)
+        self.assertFalse((self.root / "world_assets").exists())
 
     def test_corrupt_atlas_dimensions_and_escaping_assets_rejected(self):
         surface = self.surface()

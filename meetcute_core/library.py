@@ -99,21 +99,20 @@ def character_folder(path):
     return folder if parent in roots and folder.resolve().parent == parent else None
 
 
-def _valid_artwork_sheet(sheet_path, kind, romanceable):
-    from .artwork import ArtworkValidationError, inspect_artwork
+def valid_artwork_sheet(sheet_path, kind, romanceable, kiss_index=28):
+    from .artwork import ArtworkValidationError, inspect_artwork, portrait_scale, sprite_dimensions_valid
     try:
         info = inspect_artwork(sheet_path)
     except (ArtworkValidationError, OSError, ValueError):
         return False
     if kind == "portrait":
-        return info["width"] == 128 and info["height"] >= 192 and info["height"] % 64 == 0
-    minimum = 416 if romanceable else 128
-    return info["width"] == 64 and info["height"] >= minimum and info["height"] % 32 == 0
+        return bool(portrait_scale(info["width"], info["height"]))
+    return sprite_dimensions_valid(info["width"], info["height"], romanceable, kiss_index)
 
 
 def project_card(path):
     """A read-only summary for the welcome screen; never raises."""
-    from .progress import hearts_earned, project_progress
+    from .progress import STEP_KEYS, completed_steps, project_progress
     from .projects import ProjectError, load_project, resolve_artwork
     path = Path(path)
     try:
@@ -122,10 +121,11 @@ def project_card(path):
     except (ProjectError, OSError, ValueError):
         return {"path": path, "name": path.parent.name or "Character", "tagline": "",
                 "error": "This character couldn't be opened.", "portrait": None,
-                "hearts": 0, "total": 8, "modified": None}
+                "completed_steps": 0, "total": len(STEP_KEYS), "modified": None}
     artwork = document.get("artwork", {})
     character = document["character"]
     romanceable = bool(character.get("romanceable", True))
+    kiss_index = character.get("kiss_sprite_index", 28)
     portrait = None
     sprite = None
     resolve_failed = False
@@ -143,9 +143,9 @@ def project_card(path):
         artwork_valid = False
     else:
         artwork_valid = True
-        if portrait is not None and not _valid_artwork_sheet(portrait, "portrait", romanceable):
+        if portrait is not None and not valid_artwork_sheet(portrait, "portrait", romanceable):
             artwork_valid = False
-        if artwork_valid and sprite is not None and not _valid_artwork_sheet(sprite, "sprite", romanceable):
+        if artwork_valid and sprite is not None and not valid_artwork_sheet(sprite, "sprite", romanceable, kiss_index):
             artwork_valid = False
         variants = artwork.get("variants", {})
         if artwork_valid and isinstance(variants, dict):
@@ -160,8 +160,8 @@ def project_card(path):
                     except (ProjectError, OSError, ValueError):
                         artwork_valid = False
                         break
-                    if variant_path is not None and not _valid_artwork_sheet(
-                        variant_path, kind, romanceable and variant != "beach"
+                    if variant_path is not None and not valid_artwork_sheet(
+                        variant_path, kind, romanceable and variant != "beach", kiss_index
                     ):
                         artwork_valid = False
                         break
@@ -169,7 +169,7 @@ def project_card(path):
                     break
     steps = project_progress(document, artwork_valid=artwork_valid)
     return {"path": path, "name": character.get("name") or "Unnamed", "tagline": character.get("tagline", ""),
-            "error": None, "portrait": portrait, "hearts": hearts_earned(steps), "total": len(steps),
+            "error": None, "portrait": portrait, "completed_steps": completed_steps(steps), "total": len(steps),
             "modified": modified}
 
 

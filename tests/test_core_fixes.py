@@ -29,7 +29,7 @@ from meetcute_core.pixel_document import PixelDocument
 from meetcute_core.pixel_raster import rectangle_mask
 from meetcute_core.place_references import place_references, place_removal_blockers, rename_place
 from meetcute_core.playtesting import playtest_cases, record_export, record_install, record_playtest
-from meetcute_core.progress import hearts_earned, project_progress
+from meetcute_core.progress import completed_steps, project_progress
 from meetcute_core.projects import load_project, new_project, save_project
 from meetcute_core.romance import FRIENDSHIP_HEARTS, ROMANCE_HEARTS, new_romance_events
 from meetcute_core.scene_preview import clear_preview_cache, load_scene_map, resolve_scene_preview
@@ -670,43 +670,43 @@ class Wave2BCoreFixesTests(unittest.TestCase):
         card = project_card(path)
         self.assertIsNone(card["error"])
         self.assertEqual(card["portrait"], portrait)
-        self.assertEqual(card["hearts"], hearts_earned(project_progress(doc, artwork_valid=False)))
-        self.assertLess(card["hearts"], hearts_earned(project_progress(doc, artwork_valid=True)))
+        self.assertEqual(card["completed_steps"], completed_steps(project_progress(doc, artwork_valid=False)))
+        self.assertLess(card["completed_steps"], completed_steps(project_progress(doc, artwork_valid=True)))
 
-        # Non-romanceable NPC with the same 64x128 sprite earns the artwork heart.
+        # Non-romanceable NPC with the same 64x128 sprite completes the artwork step.
         doc["character"]["romanceable"] = False
         save_project(doc, path)
-        self.assertEqual(project_card(path)["hearts"], hearts_earned(project_progress(doc, artwork_valid=True)))
+        self.assertEqual(project_card(path)["completed_steps"], completed_steps(project_progress(doc, artwork_valid=True)))
 
-        # Romanceable NPC with full 64x416 sprite earns the artwork heart.
+        # Romanceable NPC with full 64x416 sprite completes the artwork step.
         doc["character"]["romanceable"] = True
         doc["artwork"]["sprite"] = "sprite_416.png"
         save_project(doc, path)
-        self.assertEqual(project_card(path)["hearts"], hearts_earned(project_progress(doc, artwork_valid=True)))
+        self.assertEqual(project_card(path)["completed_steps"], completed_steps(project_progress(doc, artwork_valid=True)))
 
         # Beach 64x128 sprite variant stays valid for romanceable NPC; winter 64x128 invalidates artwork.
         doc["artwork"]["variants"] = {"beach": {"sprite": "sprite_128.png"}}
         save_project(doc, path)
-        self.assertEqual(project_card(path)["hearts"], hearts_earned(project_progress(doc, artwork_valid=True)))
+        self.assertEqual(project_card(path)["completed_steps"], completed_steps(project_progress(doc, artwork_valid=True)))
 
         doc["artwork"]["variants"] = {"winter": {"sprite": "sprite_128.png"}}
         save_project(doc, path)
-        self.assertEqual(project_card(path)["hearts"], hearts_earned(project_progress(doc, artwork_valid=False)))
+        self.assertEqual(project_card(path)["completed_steps"], completed_steps(project_progress(doc, artwork_valid=False)))
 
-        # Corrupted or missing files never raise and do not earn the artwork heart.
+        # Corrupted or missing files never raise and do not complete the artwork step.
         doc["artwork"].pop("variants")
         (proj / "corrupt.png").write_bytes(b"not a png")
         doc["artwork"]["sprite"] = "corrupt.png"
         save_project(doc, path)
         corrupt_card = project_card(path)
         self.assertIsNone(corrupt_card["error"])
-        self.assertEqual(corrupt_card["hearts"], hearts_earned(project_progress(doc, artwork_valid=False)))
+        self.assertEqual(corrupt_card["completed_steps"], completed_steps(project_progress(doc, artwork_valid=False)))
 
         doc["artwork"]["portrait"] = "missing.png"
         save_project(doc, path)
         missing_card = project_card(path)
         self.assertIsNone(missing_card["error"])
-        self.assertEqual(missing_card["hearts"], hearts_earned(project_progress(doc, artwork_valid=False)))
+        self.assertEqual(missing_card["completed_steps"], completed_steps(project_progress(doc, artwork_valid=False)))
 
     def test_compile_world_filters_enabled_routines_matches_exported_ids_and_parses_coords_safely(self):
         proj = self.root / "world_proj"

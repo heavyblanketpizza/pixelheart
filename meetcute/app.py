@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from functools import partial
 from datetime import datetime, timezone
 import io
@@ -25,16 +26,22 @@ from meetcute_core.projects import (
     resolve_artwork, ProjectError,
 )
 from meetcute_core.validation import validate_draft, DraftValidationError, EDITABLE_FIELDS
+from meetcute_core.gift_reactions import is_gift_dialogue
 from meetcute_core.exporting import validate_character, build_mod_archive, ExportValidationError
 from meetcute_core.artwork import inspect_artwork, ArtworkValidationError
 from meetcute_core.interior_runtime import INTERIORS_MOD_ID, INTERIORS_MIN_GAME_VERSION, INTERIORS_MIN_SMAPI_VERSION
 from meetcute_core.romance import new_romance_events
+from meetcute_core.routine import ACTIVE_FESTIVAL_BY_ID, is_v2_routine
 from meetcute_core.starters import create_starter_project
+from meetcute_core.story import is_v2_event
+from meetcute_designer.context import STEP_LABELS, WorkspaceContext, parse_story_anchor
 from . import __version__
 from .artwork_page import ArtworkPage
 from .editors import IdentityPage, DialoguePage, SchedulePage
 from .gifts_page import GiftsPage
+from .gift_reactions import GiftReactionsPage
 from .romance_page import RomancePage
+from .routine import RoutineStudioPage
 from .playtest_page import PlaytestPage
 from .life_page import LifePage
 from .world_page import WorldPage
@@ -46,13 +53,14 @@ from .skin import COLORS, current_notice, easy_read_enabled, set_easy_read
 from .welcome_page import WelcomePage
 from .overview_page import OverviewPage
 from .new_character import NewCharacterDialog
+from .designer_artwork import build_event_artwork_prompt
 from .designer_panel import DesignerPanel
 from .pixel_widgets import PortraitFrame
 from . import craft_icons
 from . import designer_setup
 from . import game_import
-from meetcute_core.library import TRASH_NAME, character_folder, default_library_root, internal_name_for, new_project_path, remember_recent
-from meetcute_core.progress import hearts_earned, next_step, project_progress
+from meetcute_core.library import TRASH_NAME, character_folder, default_library_root, new_project_path, remember_recent
+from meetcute_core.progress import completed_steps, next_step, project_progress
 from meetcute_core.route_maps import load_route_map
 from .navigation_icons import navigation_icon
 from .widgets import label, button, card
@@ -64,9 +72,9 @@ from .autosave import AutosaveController
 SECTIONS = [
     ("overview", "Overview", "Your character at a glance.", "See what's done and what to try next."),
     ("identity", "About them", "A new face in the valley.", "Their name, birthday, personality, and where they live."),
-    ("dialogue", "Conversations", "Something only they would say.", "Everyday chats, reactions to your story, and married life."),
-    ("schedule", "Daily routine", "Find their everyday rhythm.", "Where they go each day, and how that changes with seasons, weather, and marriage."),
-    ("gifts", "Gifts", "It's the thought that counts.", "The gifts they love, like, dislike, and hate."),
+    ("dialogue", "Conversations", "Something only they would say.", "Everyday chats, story and gift reactions, and married life."),
+    ("schedule", "Daily routine", "Daily routine & festivals", "Where they go each day, their animations and sprites, and how they celebrate valley festivals."),
+    ("gifts", "Gifts", "Gift tastes", "Move gifts between groups to change how they feel about each one."),
     ("story", "Heart events", "Every heart brings you closer.", "Write and stage the scenes at each friendship level."),
     ("artwork", "Portraits & sprites", "Let their personality show.", "Their portraits, walking sprites, and seasonal outfits."),
     ("home", "Home", "Home", "Decorate their home before marriage, and their spouse room and patio after."),
@@ -77,7 +85,7 @@ SECTION_INDEX = {section[0]: index for index, section in enumerate(SECTIONS)}
 PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 1
 NEXT_ROLE = Qt.ItemDataRole.UserRole + 2
 
-UNTITLED_SECTIONS = {"home", "overview", "story"}
+UNTITLED_SECTIONS = {"home", "overview", "story", "artwork", "schedule"}
 
 WINDOW_GEOMETRY_KEY = "window/geometry"
 SIDEBAR_VISIBLE_KEY = "view/sidebarVisible"
@@ -134,7 +142,7 @@ _IDENTITY_LABELS = {
     "world": "Home",
     "interior": "Home interior",
 }
-_TASTE_LABELS = {"love": "Loved gifts", "like": "Liked gifts", "dislike": "Disliked gifts", "hate": "Hated gifts", "reactions": "Gift reactions"}
+_TASTE_LABELS = {"love": "Loved gifts", "like": "Liked gifts", "neutral": "Neutral gifts", "dislike": "Disliked gifts", "hate": "Hated gifts"}
 _LIFE_KIND_LABELS = {"dialogues": "Story reaction", "spouse_dialogue": "Marriage dialogue", "routines": "Conditional routine"}
 _SCHEDULE_COLUMNS = {"time": 0, "location": 1, "x": 2, "y": 3, "facing": 4, "activity": 5}
 
@@ -172,7 +180,24 @@ def format_issue_field(field, document=None):
             return f"Daily routine · Stop #{idx + 1}"
         return "Daily routine"
 
+    if group == "routine":
+        if parts[1:2] == ["festivals"] and len(parts) > 2:
+            fid = parts[2]
+            fdef = ACTIVE_FESTIVAL_BY_ID.get(fid)
+            fname = fdef.name if fdef is not None else fid
+            return f"Daily routine · Festival · {fname}"
+        if parts[1:2] == ["rules"] and len(parts) > 2 and parts[2].isdigit():
+            r_idx = int(parts[2])
+            extra = f" · Stop #{int(parts[4]) + 1}" if len(parts) > 4 and parts[3] == "stops" and parts[4].isdigit() else ""
+            return f"Daily routine · Schedule #{r_idx + 1}{extra}"
+        if parts[1:2] == ["special_days"]:
+            return "Daily routine · Special Days"
+        return "Daily routine & festivals"
+
     if group == "gifts":
+        if parts[1:2] == ["reactions"]:
+            suffix = f" · {parts[2].title()}" if len(parts) > 2 else ""
+            return f"Conversations · Gift reactions{suffix}"
         if len(parts) > 1 and parts[1] in _TASTE_LABELS:
             return f"Gifts · {_TASTE_LABELS[parts[1]]}"
         return "Gifts"
@@ -395,6 +420,30 @@ def scroll_page(page):
     scroll.setWidgetResizable(True)
     scroll.setWidget(page)
     return scroll
+
+
+class _ConversationTabs(QTabWidget):
+    """Keep Gift reactions within reach when the designer narrows the workspace."""
+
+    def __init__(self):
+        super().__init__()
+        self.setDocumentMode(True)
+        self._captions = []
+
+    def add_page(self, page, title, short_title):
+        index = self.addTab(page, title)
+        self.setTabToolTip(index, title)
+        self._captions.append((title, short_title))
+        return index
+
+    def resizeEvent(self, event):
+        metrics = self.tabBar().fontMetrics()
+        compact = event.size().width() < sum(metrics.horizontalAdvance(t) + 42 for t, _ in self._captions)
+        for index, (title, short_title) in enumerate(self._captions):
+            text = short_title if compact else title
+            if self.tabText(index) != text:
+                self.setTabText(index, text)
+        super().resizeEvent(event)
 
 
 def _export_completion_message(filename, manifest):
@@ -659,12 +708,21 @@ class ExportPage(QWidget):
             return
         if group == "life":
             kind = parts[1] if len(parts) > 1 and parts[1] in self.window.life.editors else "dialogues"
+            if kind == "routines":
+                self.window.open_section("schedule")
+                self.window.schedule_tabs.setCurrentIndex(1)
+                self.window.routine.focus_issue(field)
+                return
             self.window.open_life_editor(kind)
             self.window.life.open_issue(field)
+            return
+        if parts[:2] == ["gifts", "reactions"]:
+            self.window.open_gift_reactions(taste=parts[2] if len(parts) > 2 else None, reply=issue.get("reply", 0))
             return
         destination = {
             "dialogues": "dialogue",
             "schedule": "schedule",
+            "routine": "schedule",
             "gifts": "gifts",
             "events": "story",
             "relationships": "story",
@@ -683,28 +741,32 @@ class ExportPage(QWidget):
             self.window.dialogue_tabs.setCurrentIndex(0)
             if len(parts) > 1 and parts[1].isdigit():
                 row = int(parts[1])
-                if 0 <= row < self.window.dialogue.list.count():
-                    self.window.dialogue.list.setCurrentRow(row)
-        elif group == "schedule":
+                rows = self.window.document["character"]["dialogues"]
+                if 0 <= row < len(rows):
+                    if is_gift_dialogue(rows[row]):
+                        self.window.open_gift_reactions(record_id=rows[row]["id"], reply=issue.get("reply", 0))
+                    else:
+                        self.window.dialogue.search.clear()
+                        visible_row = sum(not is_gift_dialogue(record) for record in rows[:row])
+                        self.window.dialogue.list.setCurrentRow(visible_row)
+        elif group in ("schedule", "routine"):
             self.window.schedule_tabs.setCurrentIndex(0)
-            if len(parts) > 1 and parts[1].isdigit():
+            self.window.routine.focus_issue(field)
+            if group == "schedule" and len(parts) > 1 and parts[1].isdigit():
                 row = int(parts[1])
                 if 0 <= row < self.window.schedule.table.rowCount():
                     col = _SCHEDULE_COLUMNS.get(parts[2], 0) if len(parts) > 2 else 0
                     self.window.schedule.table.setCurrentCell(row, col)
-                    widget = self.window.schedule.table.cellWidget(row, col)
-                    if widget is not None:
-                        widget.setFocus()
         elif group == "gifts":
+            self.window.gifts.reset_view()
             if len(parts) > 1 and parts[1] in self.window.gifts.lists:
                 self.window.gifts.lists[parts[1]].setFocus()
-            elif len(parts) > 2 and parts[1] == "reactions" and parts[2] in self.window.gifts.reaction_fields:
-                self.window.gifts.reactions_toggle.setChecked(True)
-                self.window.gifts.reaction_fields[parts[2]].setFocus()
+            elif parts[1:2] == ["neutral"]:
+                self.window.gifts.library.setFocus()
         elif destination == "home":
             self.window.world.open_issue(field)
         elif destination == "artwork":
-            self.window.artwork.select_appearance(parts[1] if group == "appearances" and len(parts) > 1 else None)
+            self.window.artwork.open_issue(issue)
         else:
             if group in self.window.identity.fields:
                 self.window.identity.fields[group].setFocus()
@@ -793,6 +855,7 @@ class MainWindow(QMainWindow):
         self.designer.setVisible(self.designer.remembered_visible())
         self.designer.visibilityChanged.connect(self._sync_designer_toggle)
         self._sync_designer_toggle(not self.designer.isHidden())
+        self._connect_designer_workspace_signals()
         self.build_menus()
         self._install_section_shortcuts()
         self._workspace = self.takeCentralWidget()
@@ -853,6 +916,9 @@ class MainWindow(QMainWindow):
                 action.setEnabled(in_workspace)
         for shortcut in self._section_shortcuts:
             shortcut.setEnabled(in_workspace)
+        focus_sc = getattr(self, "_focus_stage_shortcut", None)
+        if focus_sc is not None:
+            focus_sc.setEnabled(in_workspace)
         self.project_history.sync()
 
     def _install_section_shortcuts(self):
@@ -864,6 +930,18 @@ class MainWindow(QMainWindow):
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.activated.connect(lambda k=key: self.open_section(k) if self.workspace_active() else None)
             self._section_shortcuts.append(shortcut)
+        self._focus_stage_shortcut = QShortcut(QKeySequence("Ctrl+\\"), self)
+        self._focus_stage_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._focus_stage_shortcut.activated.connect(self._toggle_focus_stage_shortcut)
+
+    def _toggle_focus_stage_shortcut(self):
+        if not self.workspace_active():
+            return
+        current = self.stack.currentWidget()
+        if hasattr(self, "story") and current is self.section_pages.get("story"):
+            self.story.toggle_focus_stage()
+        else:
+            self.toggle_sidebar()
 
     def _sync_designer_toggle(self, visible):
         toggle = getattr(self, "designer_toggle_button", None)
@@ -890,12 +968,19 @@ class MainWindow(QMainWindow):
         self._sidebar_visible = visible
         self.sidebar.setVisible(visible)
         self._sync_sidebar_chrome()
+        if hasattr(self, "story") and hasattr(self.story, "sync_focus_stage_state"):
+            self.story.sync_focus_stage_state(not visible)
+        if hasattr(self, "routine") and hasattr(self.routine, "sync_focus_stage_state"):
+            self.routine.sync_focus_stage_state(not visible)
         if remember:
             settings = game_import.game_import_settings()
             if hasattr(settings, "setValue"):
                 settings.setValue(SIDEBAR_VISIBLE_KEY, visible)
                 if hasattr(settings, "sync"):
                     settings.sync()
+
+    def _on_focus_stage_toggled(self, focused: bool):
+        self.set_sidebar_visible(not focused)
 
     def toggle_sidebar(self):
         if not self.workspace_active():
@@ -1044,8 +1129,8 @@ class MainWindow(QMainWindow):
         self.sidebar_character_name.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.sidebar_character_name.setToolTip("New character")
         badge_text.addWidget(self.sidebar_character_name)
-        self.sidebar_character_hearts = label("0/8 ♥", "hint")
-        badge_text.addWidget(self.sidebar_character_hearts)
+        self.sidebar_progress = label("", "hint")
+        badge_text.addWidget(self.sidebar_progress)
         badge_layout.addLayout(badge_text, 1)
         side.addWidget(self.character_badge)
 
@@ -1125,23 +1210,36 @@ class MainWindow(QMainWindow):
         separator.setObjectName("workspaceSeparator")
         separator.setFixedHeight(1)
         main.addWidget(separator)
-        heading = QVBoxLayout()
+        self.page_header = QWidget()
+        heading = QVBoxLayout(self.page_header)
+        heading.setContentsMargins(0, 0, 0, 0)
         heading.setSpacing(4)
         self.title_label = label(SECTIONS[0][2], "title", True)
         self.subtitle = label(SECTIONS[0][3], "muted", True)
         heading.addWidget(self.title_label)
         heading.addWidget(self.subtitle)
-        main.addLayout(heading)
+        main.addWidget(self.page_header)
         self.stack = QStackedWidget()
         self.overview = OverviewPage(self)
         self.identity = IdentityPage()
-        self.dialogue = DialoguePage(self)
         self.schedule = SchedulePage()
+        self.routine = RoutineStudioPage(self)
+        self.routine.focusStageToggled.connect(self._on_focus_stage_toggled)
+        self.routine.sync_focus_stage_state(not self._sidebar_visible)
+        self.routine.openSpritesRequested.connect(self._open_artwork_from_routine)
+        self.routine.openPatioRequested.connect(lambda: self.open_section("home"))
         self.gifts = GiftsPage(auto_download=self.auto_download_icons)
         self.gifts.download_stopped.connect(self._finish_icon_close)
+        self.gift_reactions = GiftReactionsPage(self)
+        self.dialogue = DialoguePage(self, gift_reactions=self.gift_reactions)
+        self.gifts.catalog_changed.connect(self.gift_reactions.refresh_catalog)
         self.story = RomancePage(self)
-        self.events = self.story.events
-        self.events.actors.set_project_history(self.project_history)
+        self.story.openDesignerRequested.connect(self.open_designer_with_prompt)
+        self.story.openLifeSectionRequested.connect(lambda: self.open_life_editor("dialogues"))
+        self.story.openLifeRuleRequested.connect(self.open_life_rule)
+        self.story.addLifeRuleRequested.connect(self.add_life_rule)
+        self.story.focusStageToggled.connect(self._on_focus_stage_toggled)
+        self.story.sync_focus_stage_state(not self._sidebar_visible)
         self.artwork = ArtworkPage(self)
         self.life = LifePage(self)
         self.world = WorldPage(self)
@@ -1149,11 +1247,12 @@ class MainWindow(QMainWindow):
         self.world.draft_changed.connect(self.interior_draft_changed)
         self.export_page = ExportPage(self)
         self.playtest = self.export_page.playtest
-        self.dialogue_tabs = QTabWidget()
-        self.dialogue_tabs.setDocumentMode(True)
-        self.dialogue_tabs.addTab(scroll_page(self.dialogue), "Everyday dialogue")
-        self.dialogue_tabs.addTab(self.life.editors["dialogues"], "Story reactions")
-        self.dialogue_tabs.addTab(self.life.editors["spouse_dialogue"], "Marriage dialogue")
+        self.dialogue_tabs = _ConversationTabs()
+        self.dialogue_tabs.add_page(scroll_page(self.dialogue), "Everyday dialogue", "Everyday")
+        self.dialogue_tabs.add_page(self.life.editors["dialogues"], "Story reactions", "Story")
+        self.dialogue_tabs.add_page(self.life.editors["spouse_dialogue"], "Marriage dialogue", "Marriage")
+        self.gift_reactions_tab = self.dialogue_tabs.add_page(scroll_page(self.gift_reactions), "Gift reactions", "Gift reactions")
+        self.dialogue_tabs.currentChanged.connect(self._refresh_gift_preview)
         self.schedule_tabs = QTabWidget()
         self.schedule_tabs.setDocumentMode(True)
         self.schedule_tabs.addTab(scroll_page(self.schedule), "Daily route")
@@ -1162,14 +1261,16 @@ class MainWindow(QMainWindow):
             tabs.currentChanged.connect(lambda *_: self.life.refresh_context() if not self.loading else None)
         self.section_pages = {
             "overview": scroll_page(self.overview), "identity": scroll_page(self.identity), "dialogue": self.dialogue_tabs,
-            "schedule": self.schedule_tabs, "gifts": scroll_page(self.gifts),
-            "story": self.story, "artwork": scroll_page(self.artwork),
+            "schedule": self.routine, "gifts": scroll_page(self.gifts),
+            "story": self.story, "artwork": self.artwork,
             "home": self.world, "export": self.export_page,
         }
         for key, *_ in SECTIONS:
             self.stack.addWidget(self.section_pages[key])
-        for page in (self.identity, self.dialogue, self.schedule, self.gifts, self.story, self.life, self.world):
+        for page in (self.identity, self.dialogue, self.gift_reactions, self.gifts, self.story, self.life, self.world):
             page.changed.connect(self.content_changed)
+        self.schedule.changed.connect(self._on_legacy_schedule_changed)
+        self.routine.changed.connect(self._on_routine_changed)
         self.life.changed.connect(self.story.refresh_context)
         self.artwork.changed.connect(self.artwork_changed)
         main.addWidget(self.stack, 1)
@@ -1188,6 +1289,8 @@ class MainWindow(QMainWindow):
             tabs.currentChanged.connect(self.project_history.close_group)
         for editor in self.history_record_editors():
             editor.list.currentRowChanged.connect(self.project_history.close_group)
+        self.gift_reactions.subjects.currentRowChanged.connect(self.project_history.close_group)
+        self.gift_reactions.replies.currentRowChanged.connect(self.project_history.close_group)
         self.playtest.tests.currentRowChanged.connect(self.project_history.close_group)
         for page in self.route_pages():
             page.set_map_source(self.route_map)
@@ -1195,7 +1298,6 @@ class MainWindow(QMainWindow):
             page.map_panel.gestureFinished.connect(self.project_history.end_gesture)
         self.schedule.table.currentCellChanged.connect(self.project_history.close_group)
         self.life.editors["routines"].schedule.table.currentCellChanged.connect(self.project_history.close_group)
-        self.events.actors.table.currentCellChanged.connect(self.project_history.close_group)
         self.world.location_list.currentRowChanged.connect(self.project_history.close_group)
         self.world.dependency_list.currentRowChanged.connect(self.project_history.close_group)
 
@@ -1231,6 +1333,7 @@ class MainWindow(QMainWindow):
         close.triggered.connect(self.close)
         file_menu.addAction(close)
         self.project_history.install_actions(self.menuBar().addMenu("&Edit"))
+        self.gifts.set_undo_action(self.project_history.undo_action)
         view_menu = self.menuBar().addMenu("&View")
         find = QAction("&Find Stardew Valley…", self)
         find.triggered.connect(self.find_game)
@@ -1270,6 +1373,105 @@ class MainWindow(QMainWindow):
     def open_section(self, key):
         self.navigation.setCurrentRow(SECTION_INDEX[key])
 
+    def _connect_designer_workspace_signals(self):
+        ctx_signal = getattr(self.story, "contextChanged", None)
+        if ctx_signal is not None:
+            ctx_signal.connect(self.designer.refresh_workspace_context)
+        gen_art_signal = getattr(self.story, "generateEventArtworkRequested", None)
+        if gen_art_signal is not None:
+            gen_art_signal.connect(self.request_event_artwork_generation)
+        for tabbed in (
+            self.export_page.tabs,
+            getattr(self.world, "home_stack", None),
+            getattr(self.world, "room_switch", None),
+        ):
+            if tabbed is not None and hasattr(tabbed, "currentChanged"):
+                tabbed.currentChanged.connect(self.designer.refresh_workspace_context)
+        mode_group = getattr(self.routine, "mode_group", None)
+        if mode_group is not None and hasattr(mode_group, "buttonClicked"):
+            mode_group.buttonClicked.connect(self.designer.refresh_workspace_context)
+        self.sync_story_artwork_enabled()
+        self.designer.refresh_workspace_context()
+
+    def sync_story_artwork_enabled(self):
+        """Propagate designer image-generation capability to Heart Events Studio."""
+        if hasattr(self.story, "set_artwork_enabled") and hasattr(self, "designer"):
+            self.story.set_artwork_enabled(self.designer.is_artwork_enabled())
+
+    def workspace_context(self) -> WorkspaceContext:
+        """Return a live WorkspaceContext snapshot of the currently active workspace section."""
+        page = self.stack.currentWidget()
+        section = next(
+            (key for key, widget in self.section_pages.items() if widget is page),
+            "overview",
+        )
+        game_connected = bool(self._connected_game_root())
+
+        if section == "story":
+            getter = getattr(self.story, "workspace_context", None)
+            if callable(getter):
+                ctx = getter()
+                if isinstance(ctx, WorkspaceContext):
+                    if ctx.game_connected != game_connected:
+                        return replace(ctx, game_connected=game_connected)
+                    return ctx
+            ev = self.story.current_event() if hasattr(self.story, "current_event") else None
+            hearts = getattr(self.story, "selected_hearts", None)
+            if ev is None:
+                return WorkspaceContext(
+                    section="story",
+                    view_mode="gallery",
+                    milestone_hearts=hearts if isinstance(hearts, int) else None,
+                    game_connected=game_connected,
+                )
+            step_num = int(getattr(self.story, "_current_step", 0)) + 1
+            step_num = max(1, min(5, step_num))
+            return WorkspaceContext(
+                section="story",
+                view_mode="studio",
+                milestone_hearts=ev.hearts if ev.hearts is not None else (hearts if isinstance(hearts, int) else None),
+                event_id=ev.id,
+                event_title=ev.name or "",
+                event_status=str(ev.status or ""),
+                current_step=step_num,
+                current_step_label=STEP_LABELS.get(step_num, ""),
+                game_connected=game_connected,
+            )
+
+        subtab = ""
+        if section == "dialogue":
+            subtab = {
+                0: "everyday",
+                1: "reactions",
+                2: "marriage",
+                3: "gift_reactions",
+            }.get(self.dialogue_tabs.currentIndex(), "everyday")
+        elif section == "schedule":
+            routine = getattr(self, "routine", None)
+            if routine is not None and hasattr(routine, "mode"):
+                subtab = str(routine.mode() or "daily")
+        elif section == "artwork":
+            variant = getattr(self.artwork, "variant", None)
+            subtab = str(variant) if variant else "default"
+        elif section == "home":
+            home_stack = getattr(self.world, "home_stack", None)
+            room_switch = getattr(self.world, "room_switch", None)
+            if home_stack is not None and home_stack.currentIndex() == 1:
+                subtab = "catalogue"
+            elif room_switch is not None:
+                subtab = {0: "home", 1: "spouse_room", 2: "spouse_patio"}.get(
+                    room_switch.currentIndex(),
+                    "home",
+                )
+        elif section == "export":
+            subtab = {0: "check", 1: "playtest"}.get(self.export_page.tabs.currentIndex(), "check")
+
+        return WorkspaceContext(
+            section=section,
+            subtab=subtab,
+            game_connected=game_connected,
+        )
+
     def open_designer(self):
         """Show the AI designer beside the workspace; its own card explains setup when it's off."""
         self.show_workspace()
@@ -1277,10 +1479,88 @@ class MainWindow(QMainWindow):
         self.designer.raise_()
         self.designer.remember_visible(True)
 
+    def open_designer_with_prompt(self, prompt: str = "", *, send: bool = False):
+        self.open_designer()
+        text = str(prompt or "").strip()
+        if not text:
+            return
+        if send and self.designer.session is not None and self.designer.turn is None:
+            self.designer.send(text)
+        elif hasattr(self.designer, "seed_prompt"):
+            self.designer.seed_prompt(text)
+
+    def request_event_artwork_generation(self, kind: str, asset_id: str, description: str = "") -> bool:
+        """Open AI Designer pre-filled for an EventAsset image, or fall back to painting/building when off or unsupported."""
+        clean_kind = str(kind or "").strip()
+        clean_id = str(asset_id or "").strip()
+        if not clean_kind or not clean_id:
+            return False
+        generatable_kinds = {
+            "outfit",
+            "outfit_portrait",
+            "prop",
+            "temp_actor",
+            "event_outfit_sprite",
+            "event_outfit_portrait",
+            "event_prop",
+            "event_temp_actor",
+        }
+        if clean_kind in generatable_kinds and self.designer.is_artwork_enabled():
+            if not self.loading:
+                self.collect()
+            prompt = build_event_artwork_prompt(self.document, clean_kind, clean_id, description)
+            self.open_designer_with_prompt(prompt, send=False)
+            return True
+        fix_kind = "outfit" if clean_kind in ("outfit_portrait", "event_outfit_portrait", "event_outfit_sprite") else (
+            "prop" if clean_kind == "event_prop" else (
+                "temp_actor" if clean_kind == "event_temp_actor" else clean_kind
+            )
+        )
+        self.open_section("story")
+        if hasattr(self.story, "focus_receipt"):
+            return bool(self.story.focus_receipt(f"story:asset-fix:{fix_kind}:{clean_id}"))
+        return False
+
+    def focus_receipt(self, anchor: str) -> bool:
+        """Route canonical and legacy ``story:...`` receipt anchors into Heart Events Studio or AI artwork."""
+        uri = str(anchor or "").strip()
+        if not uri.startswith("story:"):
+            return False
+        target = parse_story_anchor(uri)
+        self.open_section("story")
+        if target is not None and target.kind == "asset_gen" and target.asset_kind and target.asset_id:
+            generatable_kinds = {"outfit", "outfit_portrait", "prop", "temp_actor"}
+            if target.asset_kind in generatable_kinds and self.designer.is_artwork_enabled():
+                return self.request_event_artwork_generation(target.asset_kind, target.asset_id)
+            fix_kind = "outfit" if target.asset_kind == "outfit_portrait" else target.asset_kind
+            fallback_uri = f"story:asset-fix:{fix_kind}:{target.asset_id}"
+            if target.event_id:
+                fallback_uri += f":event:{target.event_id}"
+            if hasattr(self.story, "focus_receipt") and self.story.focus_receipt(fallback_uri):
+                return True
+            return False
+
+        if hasattr(self.story, "focus_receipt") and self.story.focus_receipt(uri):
+            return True
+        if target is not None:
+            if target.event_id and hasattr(self.story, "open_event") and self.story.open_event(target.event_id):
+                return True
+            if target.hearts is not None and hasattr(self.story, "select_heart"):
+                self.story.select_heart(target.hearts)
+                return True
+        parts = uri.removeprefix("story:").split(":")
+        event_id = parts[1] if len(parts) > 1 else ""
+        if event_id and hasattr(self.story, "open_event") and self.story.open_event(event_id):
+            return True
+        if parts and parts[0].isdigit() and hasattr(self.story, "select_heart"):
+            self.story.select_heart(int(parts[0]))
+            return True
+        return False
+
     def apply_designer_change(self, document, receipt):
         """Land one AI designer change as exactly one Edit → Undo step."""
         self.project_history.close_group()
-        self.restore_project_snapshot(document)
+        self.restore_project_snapshot(document, receipt=receipt)
         self.dirty = True
         self.project_history.record_current(merge_key=None)
         self.project_history.close_group()
@@ -1292,10 +1572,53 @@ class MainWindow(QMainWindow):
         if kind == "routines":
             self.open_section("schedule")
             self.schedule_tabs.setCurrentIndex(1)
+            self.routine.set_mode("daily")
         else:
             self.open_section("dialogue")
             self.dialogue_tabs.setCurrentIndex(2 if kind == "spouse_dialogue" else 1)
         self.life.refresh_context()
+
+    def open_life_rule(self, kind: str, rule_id: str):
+        if kind == "routines":
+            self.open_section("schedule")
+            self.schedule_tabs.setCurrentIndex(1)
+            self.routine.open_rule(rule_id)
+            return
+        target_kind = kind if kind in self.life.editors else "dialogues"
+        self.open_life_editor(target_kind)
+        editor = self.life.editors[target_kind]
+        row = next((idx for idx, rec in enumerate(editor.records) if rec.get("id") == rule_id), -1)
+        if row >= 0:
+            editor.list.setCurrentRow(row)
+
+    def add_life_rule(self, kind: str, event_id: str = ""):
+        if kind == "routines":
+            self.open_section("schedule")
+            self.schedule_tabs.setCurrentIndex(1)
+            self.routine.add_after_event_routine(event_id)
+            return
+        target_kind = kind if kind in self.life.editors else "dialogues"
+        self.open_life_editor(target_kind)
+        editor = self.life.editors[target_kind]
+        editor.add()
+        if event_id and 0 <= editor.current < len(editor.records):
+            editor.records[editor.current]["conditions"]["after_event_id"] = event_id
+            editor.refresh_events(event_id)
+            editor.edit()
+
+    def open_gift_reactions(self, *, taste=None, record_id=None, reply=0):
+        self.open_section("dialogue")
+        self.dialogue_tabs.setCurrentIndex(self.gift_reactions_tab)
+        if taste:
+            self.gift_reactions.select_taste(taste)
+        elif record_id:
+            self.gift_reactions.select_dialogue(record_id)
+        if 0 <= reply < self.gift_reactions.replies.count():
+            self.gift_reactions.replies.setCurrentRow(reply)
+
+    def _refresh_gift_preview(self, index):
+        if not self.loading and index == self.gift_reactions_tab:
+            self.gift_reactions.update_preview()
 
     def navigate(self, index):
         if index < 0:
@@ -1312,8 +1635,10 @@ class MainWindow(QMainWindow):
         self._update_breadcrumb(index)
         self.title_label.setText(title)
         self.subtitle.setText(subtitle)
-        self.title_label.setVisible(key not in UNTITLED_SECTIONS)
-        self.subtitle.setVisible(key not in UNTITLED_SECTIONS)
+        show_header = key not in UNTITLED_SECTIONS
+        self.page_header.setVisible(show_header)
+        self.title_label.setVisible(show_header)
+        self.subtitle.setVisible(show_header)
         if self.loading:
             return
         if key == "overview":
@@ -1322,15 +1647,18 @@ class MainWindow(QMainWindow):
             self.export_page.refresh_tab(self.export_page.tabs.currentIndex())
         elif key == "story":
             self.story.refresh_context()
-            self.events.update_preview()
+        elif key == "artwork":
+            self.artwork.refresh()
         elif key == "dialogue":
             self.dialogue.update_preview()
+            self._refresh_gift_preview(self.dialogue_tabs.currentIndex())
             self.life.refresh_context()
             for editor in self.life.editors.values():
                 if hasattr(editor, "box"):
                     editor.update_box()
         elif key == "schedule":
             self.life.refresh_context()
+            self._refresh_routine_context(refresh_map=False)
         elif key == "home":
             self.world.activate_workspace()
 
@@ -1363,17 +1691,136 @@ class MainWindow(QMainWindow):
         if hasattr(self, "playtest"):
             self.playtest.flush_notes()
         self.document["character"].update(self.identity.dump())
+        gifts = self.gifts.dump()
+        reactions = self.gift_reactions.dump_reactions()
+        if reactions:
+            gifts["reactions"] = reactions
+        elif gifts.get("reactions"):
+            gifts.pop("reactions", None)
         self.document["character"].update(
-            dialogues=self.dialogue.dump(), schedule=self.schedule.dump(), gifts=self.gifts.dump(),
+            dialogues=self.dialogue.dump(), schedule=self.schedule.dump(), gifts=gifts,
             life=self.life.dump(),
         )
-        self.document["character"].update(self.story.dump())
+        had_assets = "event_assets" in self.document
+        self.story.save_into_project(self.document)
+        if getattr(self, "_routine_v2_active", False) or is_v2_routine(self.document["character"].get("routine")):
+            updates = self.routine.dump_character_updates()
+            self.document["character"]["routine"] = updates["routine"]
+            self.document["character"]["schedule"] = updates["schedule"]
+            routine_assets = updates.get("event_assets")
+            if isinstance(routine_assets, dict):
+                self.document["event_assets"] = self._merge_event_assets(
+                    self.document.get("event_assets"),
+                    routine_assets,
+                    prefer_overlay=getattr(self, "_routine_assets_dirty", False),
+                )
+        if not had_assets and not any(
+            bool(v) for k, v in (self.document.get("event_assets") or {}).items() if k != "schema_version"
+        ):
+            self.document.pop("event_assets", None)
         self.document["world"] = self.world.dump()
         snapshot = self._sync_catalog_cache()
         if snapshot is None:
             self.document.pop("item_catalog", None)
         else:
             self.document["item_catalog"] = snapshot
+
+    @staticmethod
+    def _merge_event_assets(base, overlay, *, prefer_overlay: bool = False):
+        if not isinstance(overlay, dict):
+            return base
+        if not isinstance(base, dict):
+            return deepcopy(overlay)
+        if prefer_overlay:
+            merged = deepcopy(overlay)
+            for key in ("clips", "outfits", "props", "temp_actors", "cutscene_maps"):
+                seen = {item.get("id") for item in merged.get(key, []) if isinstance(item, dict)}
+                if key in ("props", "cutscene_maps"):
+                    for item in base.get(key, []):
+                        if isinstance(item, dict) and item.get("id") not in seen:
+                            merged.setdefault(key, []).append(deepcopy(item))
+            return merged
+        merged = deepcopy(base)
+        for key in ("clips", "outfits", "props", "temp_actors", "cutscene_maps"):
+            by_id = {
+                item.get("id"): idx
+                for idx, item in enumerate(merged.get(key, []))
+                if isinstance(item, dict) and item.get("id")
+            }
+            for item in overlay.get(key, []):
+                if not isinstance(item, dict):
+                    continue
+                iid = item.get("id")
+                if iid in by_id:
+                    merged[key][by_id[iid]] = deepcopy(item)
+                else:
+                    merged.setdefault(key, []).append(deepcopy(item))
+        return merged
+
+    def _open_artwork_from_routine(self, frame_index: int = 0, outfit: str = "default") -> None:
+        del frame_index
+        self.open_section("artwork")
+        if outfit and outfit != "default" and hasattr(self.artwork, "select_appearance"):
+            try:
+                self.artwork.select_appearance(outfit)
+            except TypeError:
+                self.artwork.select_appearance()
+
+    def _routine_media_kwargs(self) -> dict:
+        portrait, sprite = self.artwork_paths()
+        appearances = self.artwork_appearances()
+        return {
+            "event_assets": self.document.get("event_assets"),
+            "appearances": appearances,
+            "world": self.document.get("world", {}),
+            "project_root": self.project_file.parent if self.project_file else None,
+            "sprite_path": sprite,
+            "portrait_path": portrait,
+            "game_root": self._connected_game_root(),
+        }
+
+    def _load_routine_page(self, character: dict) -> None:
+        self._routine_v2_active = is_v2_routine(character.get("routine"))
+        self._routine_assets_dirty = False
+        self.routine.load(character, **self._routine_media_kwargs())
+
+    def _refresh_routine_context(self, *, refresh_map: bool = False) -> None:
+        if self.loading:
+            return
+        self.routine.refresh_context(
+            character=self.document.get("character"),
+            refresh_map=refresh_map,
+            **self._routine_media_kwargs(),
+        )
+
+    def _on_routine_changed(self) -> None:
+        if self.loading:
+            return
+        self._routine_v2_active = True
+        self._routine_assets_dirty = True
+        updates = self.routine.dump_character_updates()
+        prev_loading = self.loading
+        self.loading = True
+        try:
+            self.schedule.load(updates["schedule"])
+        finally:
+            self.loading = prev_loading
+        self.content_changed()
+        self._routine_assets_dirty = False
+
+    def _on_legacy_schedule_changed(self) -> None:
+        if self.loading:
+            return
+        self._routine_v2_active = False
+        self.content_changed()
+        prev_loading = self.loading
+        self.loading = True
+        try:
+            char = deepcopy(self.document["character"])
+            char.pop("routine", None)
+            self.routine.load(char, **self._routine_media_kwargs())
+        finally:
+            self.loading = prev_loading
 
     def content_changed(self):
         if self.loading:
@@ -1386,15 +1833,22 @@ class MainWindow(QMainWindow):
         self._progress_timer.start()
 
     def history_record_editors(self):
-        return (self.dialogue, self.events, *self.life.editors.values(), self.events.beats)
+        return (self.dialogue, *self.life.editors.values())
 
     def project_history_context(self):
         selected = []
         for editor in self.history_record_editors():
             index = editor.current
             selected.append(editor.records[index].get("id", index) if 0 <= index < len(editor.records) else None)
+        story_ctx = (
+            getattr(self.story, "_selected_event_id", ""),
+            getattr(self.story, "_selection_kind", ""),
+            getattr(self.story, "_selected_cut", 0),
+            getattr(self.story, "_selected_beat", 0),
+            getattr(self.story, "_selected_cue", None),
+        )
         return (self.stack.currentIndex(), self.dialogue_tabs.currentIndex(), self.schedule_tabs.currentIndex(),
-                self.events.phases.currentIndex(), *selected, self.schedule.table.currentRow(),
+                story_ctx, *selected, self.schedule.table.currentRow(),
                 self.schedule.table.currentColumn(), self.playtest.current_test)
 
     def project_snapshot(self, *, collect=True):
@@ -1437,25 +1891,15 @@ class MainWindow(QMainWindow):
             return False
         path_issues = []
         portrait, sprite = self.artwork_paths(issues=path_issues)
+        from meetcute_core.library import valid_artwork_sheet
+        appearances = self.artwork_appearances(issues=path_issues)
         if path_issues:
             return False
         romanceable = bool(self.document["character"].get("romanceable", True))
-        if portrait is not None:
-            try:
-                info = inspect_artwork(portrait)
-            except ArtworkValidationError:
-                return False
-            if info["width"] != 128 or info["height"] < 192 or info["height"] % 64 != 0:
-                return False
-        if sprite is not None:
-            try:
-                info = inspect_artwork(sprite)
-            except ArtworkValidationError:
-                return False
-            min_h = 416 if romanceable else 128
-            if info["width"] != 64 or info["height"] < min_h or info["height"] % 32 != 0:
-                return False
-        return True
+        appearances[None] = {"portrait": portrait, "sprite": sprite}
+        kiss_index = self.document["character"].get("kiss_sprite_index", 28)
+        return all(valid_artwork_sheet(path, kind, romanceable and variant != "beach", kiss_index)
+                   for variant, sheets in appearances.items() for kind, path in sheets.items() if path)
 
     def project_edited(self):
         """Called by project history after each recorded change, undo or redo."""
@@ -1465,7 +1909,7 @@ class MainWindow(QMainWindow):
             self._progress_timer.start()
 
     def refresh_progress(self, *, validate=False, blockers=None):
-        """Update sidebar hearts, character badge, and the Overview from the current document."""
+        """Update the sidebar and Overview checklist from the current document."""
         self._progress_timer.stop()
         if blockers is None:
             if validate or (not self.loading and self.stack.currentIndex() == SECTION_INDEX["overview"]):
@@ -1488,11 +1932,10 @@ class MainWindow(QMainWindow):
             item.setData(PROGRESS_ROLE, step["done"])
             item.setData(NEXT_ROLE, step["key"] == upcoming_key)
             item.setToolTip(f"{step['title']} · {step['status']}")
-        earned = hearts_earned(steps)
         name = self.document["character"].get("name") or "New character"
         self.sidebar_character_name.setText(name)
         self.sidebar_character_name.setToolTip(name)
-        self.sidebar_character_hearts.setText(f"{earned}/{len(steps)} ♥")
+        self.sidebar_progress.setText(f"{completed_steps(steps)}/{len(steps)} steps")
         self.overview.refresh(steps, blockers=blockers)
         return steps
 
@@ -1503,7 +1946,7 @@ class MainWindow(QMainWindow):
         self.project_history.sync()
         self.project_edited()
 
-    def restore_project_snapshot(self, snapshot):
+    def restore_project_snapshot(self, snapshot, *, receipt=None):
         """Restore authored content in place, retaining the user's workspace."""
         selections = []
         for editor in self.history_record_editors():
@@ -1518,8 +1961,6 @@ class MainWindow(QMainWindow):
             row, column = editor.table.currentRow(), editor.table.currentColumn()
             identity = editor.records[row].get("id") if 0 <= row < len(editor.records) else None
             schedules.append((editor, row, column, identity))
-        story_filters = [(self.events, self.events.search.text(), self.events.filter.currentIndex())]
-        actor_cell = (self.events.actors.table.currentRow(), self.events.actors.table.currentColumn())
         focus = QApplication.focusWidget()
         if focus not in self.findChildren(QWidget):
             focus = None
@@ -1554,16 +1995,28 @@ class MainWindow(QMainWindow):
             self.identity.load(character)
             self.world.load(self.document.get("world", {}), from_history=True)
             self.refresh_locations()
-            self.dialogue.load(character["dialogues"])
             self.schedule.load(character["schedule"])
             self.gifts.load(character["gifts"])
-            self.story.load(character)
+            self.dialogue.load(character["dialogues"], gifts=character["gifts"])
             self.life.load(character)
-            self.story.refresh_context()
+            self._load_routine_page(character)
+            if hasattr(self.story, "refresh_from_external_edit"):
+                self.story.refresh_from_external_edit(
+                    self.document,
+                    project_file=self.project_file,
+                    game_root=self._connected_game_root(),
+                    receipt=receipt,
+                )
+            else:
+                self.story.set_project(
+                    self.document,
+                    project_file=self.project_file,
+                    game_root=self._connected_game_root(),
+                    from_history=True,
+                )
+                self.story.sync_workspace_presentation()
             for editor, identity, index in selections:
-                if editor is self.events and getattr(editor, "romance", False):
-                    fallback = editor.current
-                elif editor.records:
+                if editor.records:
                     fallback = max(0, min(index, len(editor.records) - 1))
                 else:
                     fallback = -1
@@ -1571,25 +2024,7 @@ class MainWindow(QMainWindow):
                                  if identity is not None and record.get("id") == identity),
                                 fallback)
                 editor.list.setCurrentRow(selected)
-            for editor, query, index in story_filters:
-                editor.search.blockSignals(True)
-                editor.filter.blockSignals(True)
-                editor.search.setText(query)
-                editor.filter.setCurrentIndex(index)
-                editor.search.blockSignals(False)
-                editor.filter.blockSignals(False)
-                editor.loading = True
-                try:
-                    editor.apply_filter()
-
-
-                    if editor.list.currentItem() is not None:
-                        editor.list.currentItem().setHidden(False)
-                        if hasattr(editor, "no_matches"):
-                            editor.no_matches.hide()
-                finally:
-                    editor.loading = False
-            cells = [(self.events.actors.table, actor_cell)]
+            cells = []
             for editor, row, column, identity in schedules:
                 if identity is not None:
                     row = next((index for index, record in enumerate(editor.records)
@@ -1615,6 +2050,8 @@ class MainWindow(QMainWindow):
         elif self.stack.currentIndex() == SECTION_INDEX["export"] and self.export_page.tabs.currentIndex() == 0:
             self.export_page.refresh()
         self.refresh_progress()
+        if hasattr(self, "designer") and isValid(self.designer):
+            self.designer.refresh_workspace_context()
         for widget, horizontal, vertical in scrolls:
             if isValid(widget):
                 widget.horizontalScrollBar().setValue(horizontal)
@@ -1659,12 +2096,15 @@ class MainWindow(QMainWindow):
         for selector in self.findChildren(MapSelector):
             if type(selector) is MapSelector:
                 selector.set_extra_locations(locations)
+        if hasattr(self, "routine"):
+            self.routine.refresh_locations(locations)
 
     def artwork_changed(self):
         self._last_validation_issues = None
         self.content_changed()
         self.update_portrait()
         self.story.refresh_context()
+        self._refresh_routine_context(refresh_map=False)
 
     def update_title(self):
         if not self.workspace_active():
@@ -1773,14 +2213,22 @@ class MainWindow(QMainWindow):
         self.identity.load(character)
         self.world.load(self.document.get("world", {}))
         self.refresh_locations()
-        self.dialogue.load(character["dialogues"])
         self.schedule.load(character["schedule"])
         self.gifts.load_catalog_snapshot(document.get("item_catalog"))
         self._sync_catalog_cache()
         self.gifts.load(character["gifts"])
-        self.story.load(character)
+        self.gifts.reset_view()
+        self.dialogue.load(character["dialogues"], gifts=character["gifts"])
+        self.gift_reactions.select_taste("love")
+        self.gift_reactions.replies.setCurrentRow(0)
         self.life.load(character)
-        self.story.refresh_context()
+        self._load_routine_page(character)
+        self.story.set_project(
+            self.document,
+            project_file=self.project_file,
+            game_root=self._connected_game_root(),
+            from_history=False,
+        )
         self.artwork.select_appearance()
         self.artwork.refresh()
         self.update_portrait()
@@ -1796,11 +2244,18 @@ class MainWindow(QMainWindow):
         self._external_dirty = False
         self.project_history.reset(self.project_snapshot())
         self.clear_text_history()
+        if designer is not None and isValid(designer):
+            self.sync_story_artwork_enabled()
+            designer.refresh_workspace_context()
         if self.project_file:
             name = self.document["character"].get("name") or "your character"
             self.statusBar().showMessage(f"Welcome back to {name}'s story.", 12000)
         else:
             self.statusBar().clearMessage()
+
+    def _connected_game_root(self):
+        connection = game_connection()
+        return connection.install().root if connection.state() == "connected" else None
 
     def route_pages(self):
         return (self.schedule, self.life.editors["routines"].schedule)
@@ -1810,8 +2265,7 @@ class MainWindow(QMainWindow):
 
         The job runs off the UI thread, so it reads its own copy of the project.
         """
-        connection = game_connection()
-        game_root = connection.install().root if connection.state() == "connected" else None
+        game_root = self._connected_game_root()
         return partial(load_route_map, deepcopy(self.document), self.project_file, location, game_root=game_root)
 
     def update_portrait(self):
@@ -1826,6 +2280,7 @@ class MainWindow(QMainWindow):
 
         self.sidebar_portrait.set_portrait(path)
         self.dialogue.set_portrait(path)
+        self.gift_reactions.set_portrait(path)
         for editor in self.life.editors.values():
             editor.set_portrait(path)
 
@@ -2016,7 +2471,10 @@ class MainWindow(QMainWindow):
         for page in self.route_pages():
             page.set_map_source(self.route_map)
         if not self.loading:
-            self.story.refresh_context()
+            self.story.set_game_root(self._connected_game_root())
+            self._refresh_routine_context(refresh_map=True)
+            if hasattr(self, "designer") and isValid(self.designer):
+                self.designer.refresh_workspace_context()
 
     def toggle_easy_read(self, enabled):
         set_easy_read(enabled)
@@ -2032,7 +2490,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Getting started", (
             "1. MEETC#TE finds Stardew Valley for you. If it can't, choose View → Find Stardew Valley…\n"
             "2. Choose New character and give them a name.\n"
-            "3. Follow the hearts on Overview: conversations, routine, gifts, heart events, and artwork.\n"
+            "3. Follow the project checklist on Overview.\n"
             "4. Open Play in Stardew to put them in your game. You'll need SMAPI and Content Patcher.\n"
             "5. Start Stardew Valley through SMAPI and go say hello!"))
 
@@ -2114,6 +2572,12 @@ class MainWindow(QMainWindow):
             self.loading = True
             self.world.load(document.get("world", {}))
             self.world.reset_history_resources()
+            self.story.set_project(
+                self.document,
+                project_file=saved,
+                game_root=self._connected_game_root(),
+                from_history=True,
+            )
             self.loading = False
             self._external_dirty = False
             self.autosave.timer.stop()
@@ -2164,8 +2628,15 @@ class MainWindow(QMainWindow):
         path_issues = []
         portrait, sprite = self.artwork_paths(issues=path_issues)
         appearances = self.artwork_appearances(issues=path_issues)
-        issues = validate_character(self.document["character"], portrait, sprite, appearances=appearances,
-                                    world=self.document.get("world"), project_root=self.project_file.parent if self.project_file else None)
+        issues = validate_character(
+            self.document["character"],
+            portrait,
+            sprite,
+            appearances=appearances,
+            world=self.document.get("world"),
+            project_root=self.project_file.parent if self.project_file else None,
+            event_assets=self.document.get("event_assets"),
+        )
         if path_issues:
             invalid_paths = {issue["field"] for issue in path_issues}
             issues = [issue for issue in issues if issue["field"] not in invalid_paths and issue["level"] != "success"] + path_issues
@@ -2174,20 +2645,27 @@ class MainWindow(QMainWindow):
 
 
             nested_fields = {
-                "dialogues": {"id", "trigger", "text"},
+                "dialogues": {"id", "trigger", "text", "alternatives"},
                 "schedule": {"id", "time", "location", "x", "y", "facing", "activity"},
-                "events": {"id", "name", "hearts", "location", "description", "story"},
                 "relationships": {"id", "name", "relation", "description", "story"},
             }
             for group, fields in nested_fields.items():
-                authored[group] = [{key: val for key, val in entry.items() if key in fields} for entry in authored[group]]
-            authored["gifts"] = {key: val for key, val in authored["gifts"].items() if key in {"love", "like", "dislike", "hate"}}
+                authored[group] = [{key: val for key, val in entry.items()
+                                    if key in fields and (key != "alternatives" or is_gift_dialogue(entry))}
+                                   for entry in authored[group]]
+            v1_event_fields = {"id", "name", "hearts", "location", "description", "story"}
+            authored["events"] = [
+                entry if (isinstance(entry, dict) and is_v2_event(entry))
+                else {key: val for key, val in entry.items() if key in v1_event_fields}
+                for entry in authored["events"]
+            ]
+            authored["gifts"] = {key: val for key, val in authored["gifts"].items() if key in {*_TASTE_LABELS, "reactions"}}
             validate_draft(authored)
         except DraftValidationError as exc:
             existing = {issue["field"] for issue in issues if issue["level"] == "error"}
             issues.extend({"level": "error", "field": field, "message": message} for field, message in exc.errors.items() if field not in existing)
         vanilla_ids = {item["id"] for item in self.gifts.base_catalog["items"]}
-        nonvanilla = {self.gifts.key(value) for taste in ("love", "like", "dislike", "hate")
+        nonvanilla = {self.gifts.key(value) for taste in _TASTE_LABELS
                      for value in self.document["character"]["gifts"].get(taste, [])
                      if self.gifts.key(value) not in vanilla_ids}
         if nonvanilla:
@@ -2329,6 +2807,8 @@ class MainWindow(QMainWindow):
             return
         designer_setup.wait_for_checks()
         self._save_window_geometry()
+        if hasattr(self, "story") and hasattr(self.story, "dispose"):
+            self.story.dispose()
         self.project_history.detach()
         self._disconnect_global_signals()
         event.accept()

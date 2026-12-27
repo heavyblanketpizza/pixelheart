@@ -89,7 +89,7 @@ class GiftLayoutTests(QtTestCase):
                 self.settle_layout()
                 self.assert_first_rows_fit()
 
-    def test_resize_and_defaults_rerender_preserve_gifts_and_selection(self):
+    def test_resize_and_expansion_preserve_gifts_and_selection(self):
         self.page.load({
             "love": ["66", "74"],
             "like": ["395", "421"],
@@ -105,16 +105,22 @@ class GiftLayoutTests(QtTestCase):
         dirty = self.window.dirty
         changes = QSignalSpy(self.page.changed)
 
-        for dimensions, show_defaults in (
+        for dimensions, expand in (
             ((1020, 700), True),
             ((1600, 1100), False),
             ((1600, 700), True),
             ((1360, 900), False),
             ((1020, 700), True),
         ):
-            with self.subTest(window=dimensions, defaults=show_defaults):
+            with self.subTest(window=dimensions, expand=expand):
                 self.window.resize(*dimensions)
-                self.page.show_game_defaults.setChecked(show_defaults)
+                if expand:
+                    self.page.headings["love"].click()
+                    self.settle_layout()
+                    self.assertFalse(self.page.library.isVisible())
+                    self.assertTrue(selected_list.isVisible())
+                    self.assertGreater(selected_list.width(), self.page.width() * 0.8)
+                    self.page.headings["love"].click()
                 self.settle_layout()
                 self.assert_first_rows_fit()
                 self.assertEqual(self.page.dump(), before)

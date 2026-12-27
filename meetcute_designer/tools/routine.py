@@ -191,9 +191,40 @@ def stops_detail(count) -> str:
 
 
 def plan_routine(document, input, context):
+    from dataclasses import replace as _dc_replace
+    from meetcute_core.routine import is_v2_routine, new_schedule_rule, new_schedule_stop, parse_routine, serialize_routine
+
     character = document["character"]
     schedule = character.get("schedule")
-    character["schedule"] = build_stops(document, input.get("stops"), schedule if isinstance(schedule, list) else ())
+    built = build_stops(document, input.get("stops"), schedule if isinstance(schedule, list) else ())
+    character["schedule"] = built
+
+    if is_v2_routine(character.get("routine")):
+        pack = parse_routine(character["routine"])
+        v2_stops = tuple(
+            new_schedule_stop(
+                id=row["id"],
+                time_mode="depart",
+                time=int(row["time"]),
+                stop_kind="bed" if str(row["location"]).casefold() == "bed" else "location",
+                location=row["location"],
+                x=int(row["x"]),
+                y=int(row["y"]),
+                facing=row["facing"],
+                note=row.get("activity", ""),
+            )
+            for row in built
+        )
+        spring_rule = pack.rule_by_key("spring")
+        if spring_rule is not None:
+            new_rules = tuple(
+                _dc_replace(r, stops=v2_stops) if r.id == spring_rule.id else r
+                for r in pack.rules
+            )
+        else:
+            new_rules = (new_schedule_rule("season", name="Spring everyday", season="spring", stops=v2_stops), *pack.rules)
+        character["routine"] = serialize_routine(_dc_replace(pack, rules=new_rules))
+
     detail = stops_detail(len(character["schedule"]))
     receipt = {"section": "schedule", "title": "Updated Daily routine", "detail": detail}
     message = (f"Done. {detail}. Stops stand on a default tile until the creator places them on the map "

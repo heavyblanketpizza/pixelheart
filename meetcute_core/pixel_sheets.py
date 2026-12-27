@@ -16,9 +16,17 @@ from PIL import Image
 
 MAX_CANVAS_PIXELS = 4_194_304
 MAX_TILESHEET_SIDE = 2048
-KINDS = {"portrait": "Portrait sheet", "sprite": "Sprite sheet", "tilesheet": "Tilesheet", "furniture": "Furniture"}
-_MIN_ROWS = {"portrait": 3, "sprite": 4, "tilesheet": 1, "furniture": 1}
+KINDS = {
+    "portrait": "Portrait sheet",
+    "sprite": "Sprite sheet",
+    "tilesheet": "Tilesheet",
+    "furniture": "Furniture",
+    "prop": "Prop / Effect sheet",
+    "temp_actor": "Creature / Cameo sheet",
+}
+_MIN_ROWS = {"portrait": 3, "sprite": 4, "tilesheet": 1, "furniture": 1, "prop": 1, "temp_actor": 1}
 _FIXED_SIZE = {"furniture"}
+_CUSTOM_FRAME_KINDS = {"prop", "temp_actor"}
 
 
 class SheetError(ValueError):
@@ -76,36 +84,65 @@ def _check_canvas(width, height):
         raise SheetError("The painter edits sheets of up to 4,194,304 pixels, such as 2048 × 2048.")
 
 
-def sheet_spec(kind, width, height):
+def _check_frame_size(frame_size):
+    if (not isinstance(frame_size, (tuple, list)) or len(frame_size) != 2
+            or type(frame_size[0]) is not int or type(frame_size[1]) is not int
+            or frame_size[0] < 1 or frame_size[1] < 1):
+        raise SheetError("Frame size must be a positive (width, height) pair of integers.")
+    return frame_size[0], frame_size[1]
+
+
+def sheet_spec(kind, width, height, *, frame_size=None):
     """Frame geometry for a sheet; irregular sizes are painted as one frame."""
     if kind not in KINDS:
-        raise SheetError("Choose a portrait sheet, sprite sheet, tilesheet, or furniture.")
+        raise SheetError("Choose a portrait sheet, sprite sheet, tilesheet, furniture, prop, or temp_actor.")
     _check_canvas(width, height)
-    if kind in ("tilesheet", "furniture"):
+    if kind in _CUSTOM_FRAME_KINDS:
+        if frame_size is not None:
+            frame = _check_frame_size(frame_size)
+        elif kind == "temp_actor" and width >= 64 and width % 4 == 0 and height >= (width // 2) and height % (width // 2) == 0:
+            frame = (width // 4, width // 2)
+        else:
+            frame = (width, height)
+    elif kind in ("tilesheet", "furniture"):
         frame = (16, 16)
     elif kind == "portrait":
         frame = (width // 2, width // 2)
     else:
         frame = (width // 4, width // 2)
-    regular = frame[0] > 0 and width % frame[0] == 0 and height % frame[1] == 0 and height >= frame[1]
+    regular = frame[0] > 0 and frame[1] > 0 and width % frame[0] == 0 and height % frame[1] == 0 and height >= frame[1]
     if not regular:
         frame = (width, height)
     return SheetSpec(kind, width, frame[0], frame[1], regular)
 
 
-def new_sheet_size(kind, *, romanceable=False, columns=16, rows=16):
-    """A blank sheet matching the export template for ``kind``."""
+def new_sheet_size(kind, *, romanceable=False, columns=None, rows=None, frame_size=None):
+    """A blank sheet matching the export template or custom frame layout for ``kind``."""
     if kind == "portrait":
         return 128, 192
     if kind == "sprite":
         return 64, 416 if romanceable else 128
     if kind == "tilesheet":
-        size = columns * 16, rows * 16
+        cols = 16 if columns is None else columns
+        row_count = 16 if rows is None else rows
+        if type(cols) is not int or type(row_count) is not int or cols < 1 or row_count < 1:
+            raise SheetError("Tilesheet columns and rows must be positive integers.")
+        size = cols * 16, row_count * 16
         _check_canvas(*size)
         if max(size) > MAX_TILESHEET_SIDE:
             raise SheetError("Tilesheets can be up to 2048 pixels on each side.")
         return size
-    raise SheetError("Choose a portrait sheet, sprite sheet, or tilesheet.")
+    if kind in _CUSTOM_FRAME_KINDS:
+        default_frame = (16, 16) if kind == "prop" else (16, 32)
+        fw, fh = _check_frame_size(frame_size) if frame_size is not None else default_frame
+        cols = (1 if kind == "prop" else 4) if columns is None else columns
+        row_count = 1 if rows is None else rows
+        if type(cols) is not int or type(row_count) is not int or cols < 1 or row_count < 1:
+            raise SheetError("Sheet frame columns and rows must be positive integers.")
+        size = cols * fw, row_count * fh
+        _check_canvas(*size)
+        return size
+    raise SheetError("Choose a portrait sheet, sprite sheet, tilesheet, prop, or temp_actor.")
 
 
 def encode_png(image, *, max_bytes=None):

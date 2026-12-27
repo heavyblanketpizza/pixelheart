@@ -3,7 +3,8 @@
 Artwork references are relative to the JSON file. A reference is either a string
 or ``{"original": path, "prepared": path | None, "selected": "original"}``.
 The selected value may be ``prepared`` when a prepared file is available, or
-``painted`` for a version saved from the pixel painter. A sheet drawn from
+``painted`` for a version saved from the pixel painter, or ``generated`` for an
+approved AI designer preview. A sheet drawn from
 scratch has a ``painted`` path and no original. Optional
 ``artwork.variants`` contains seasonal and beach sets with their own portrait and
 sprite references. Unknown JSON metadata is retained throughout; storage does
@@ -26,10 +27,19 @@ import uuid
 
 from .validation import EDITABLE_FIELDS, NESTED_FIELDS, DraftValidationError, infer_legacy_gender, validate_draft
 from .catalog import validate_catalog, CatalogValidationError
+from .gift_reactions import is_gift_dialogue
 from .provenance import source_metadata
 from .story_planning import normalize_storyline
 from .world import WorldError, normalize_world, world_asset_references, asset_path as world_asset_path, copy_world_assets
 from .pixel_layers import LayerFileError, copy_layer_files
+from .event_assets import (
+    EventAssetError,
+    copy_event_assets,
+    event_asset_file_references,
+    parse_event_assets,
+    resolve_event_asset_path,
+    serialize_event_assets,
+)
 
 
 PROJECT_FORMAT = "meetcute-project"
@@ -37,7 +47,8 @@ PROJECT_VERSION = 1
 PROJECT_FILENAME = "character.json"
 MAX_PROJECT_BYTES = 64 * 1024 * 1024
 ARTWORK_KINDS = {"portrait", "sprite"}
-ARTWORK_VERSIONS = ("original", "prepared", "painted")
+_ARTWORK_FOLDERS = {"original": "originals", "prepared": "prepared", "painted": "painted", "generated": "generated"}
+ARTWORK_VERSIONS = tuple(_ARTWORK_FOLDERS)
 APPEARANCE_VARIANTS = {
     "spring": "Spring",
     "summer": "Summer",
@@ -46,7 +57,7 @@ APPEARANCE_VARIANTS = {
     "beach": "Beach",
 }
 _NESTED_KEYS = {
-    "dialogues": {"id", "trigger", "text", "source", "source_history"},
+    "dialogues": {"id", "trigger", "text", "source", "source_history", "alternatives"},
     "schedule": {"id", "time", "location", "x", "y", "facing", "activity"},
     "events": {"id", "name", "hearts", "location", "description", "story"},
     "relationships": {"id", "name", "relation", "description", "story"},
@@ -242,10 +253,10 @@ def _validate_artwork(record):
             _relative_path(record[key])
     selected = record.get("selected", "original")
     if not isinstance(selected, str) or selected not in ARTWORK_VERSIONS:
-        raise ProjectError("Artwork selection must be 'original', 'prepared' or 'painted'.")
+        raise ProjectError("Artwork selection must be 'original', 'prepared', 'painted' or 'generated'.")
     if record.get(selected) is None:
         raise ProjectError(f"Artwork selection '{selected}' needs a relative file path.")
-    if record.get("original") is None and record.get("painted") is None:
+    if not any(record.get(key) for key in ("original", "painted", "generated")):
         raise ProjectError("An artwork preparation record must preserve its original file path.")
     try:
         record.update(source_metadata(record))
@@ -289,13 +300,21 @@ def _validate_character(character):
             raise ProjectError(f"Character {key} must be nonempty text.")
 
 
+    if character.get("routine") is not None:
+        from .routine import routine_structure_issues
+        r_issues = [i for i in routine_structure_issues(character["routine"]) if i.get("level") == "error"]
+        if r_issues:
+            details = "; ".join(f"{i.get('field', 'routine')}: {i.get('message', '')}" for i in r_issues[:6])
+            raise ProjectError(f"Invalid routine data: {details}")
+
     authored = {key: value for key, value in character.items() if key in EDITABLE_FIELDS}
     for key in ("name", "internal_name", "home_map"):
         if isinstance(authored.get(key), str) and not authored[key].strip():
             authored.pop(key)
     for key, known in _NESTED_KEYS.items():
         if isinstance(authored.get(key), list) and key not in {"events", "relationships"}:
-            authored[key] = [{field: item for field, item in entry.items() if field in known}
+            authored[key] = [{field: item for field, item in entry.items()
+                              if field in known and (field != "alternatives" or is_gift_dialogue(entry))}
                              if isinstance(entry, dict) else entry for entry in authored[key]]
     if isinstance(authored.get("gifts"), dict):
         authored["gifts"] = {key: value for key, value in authored["gifts"].items()
@@ -376,6 +395,11 @@ def _document(value) -> dict:
             document["item_catalog"] = validate_catalog(document["item_catalog"])
         except CatalogValidationError as exc:
             raise ProjectError(f"Invalid saved item catalog: {exc}") from exc
+    if "event_assets" in document:
+        try:
+            document["event_assets"] = serialize_event_assets(parse_event_assets(document["event_assets"]))
+        except EventAssetError as exc:
+            raise ProjectError(f"Invalid saved event assets: {exc}") from exc
     return document
 
 
@@ -392,6 +416,12 @@ def _check_asset_locations(document: dict, file: Path):
             for reference in world_asset_references(document["world"]):
                 world_asset_path(reference, file.parent)
         except WorldError as exc:
+            raise ProjectError(str(exc)) from exc
+    if "event_assets" in document:
+        try:
+            for reference in event_asset_file_references(document["event_assets"]):
+                resolve_event_asset_path(reference, file.parent)
+        except EventAssetError as exc:
             raise ProjectError(str(exc)) from exc
 
 
@@ -510,8 +540,13 @@ def import_painted_artwork(payload: bytes, project_file: str | os.PathLike, kind
     return _copy_artwork("painted.png", project_file, kind, "painted", payload=bytes(payload))
 
 
+def import_generated_artwork(payload: bytes, project_file: str | os.PathLike, kind: str) -> str:
+    """Store an approved, game-sized sheet separately from uploads and paintings."""
+    return _copy_artwork("generated.png", project_file, kind, "generated", payload=bytes(payload))
+
+
 def copy_project(document: dict, source_project_file: str | os.PathLike, destination_project_file: str | os.PathLike) -> Path:
-    """Save As with all original, prepared and painted images and their layer files.
+    """Save As with every artwork version, its layers and verified artist metadata.
 
     The source project is left untouched.
 
@@ -528,19 +563,33 @@ def copy_project(document: dict, source_project_file: str | os.PathLike, destina
         if source_file != destination_file:
             raise ProjectError("Refusing to overwrite the source project through a symlink or alternate path.")
         return save_project(copied, destination_file)
-    for appearance in _artwork_sets(copied["artwork"]):
+    from .artwork_context import copy_artist_context
+    source_root = source_file.parent.resolve()
+    art = copied["artwork"]
+    for variant, appearance in ((None, art), *art.get("variants", {}).items()):
         for kind in ARTWORK_KINDS:
             record = appearance.get(kind)
+            if not record:
+                continue
             if isinstance(record, str):
-                appearance[kind] = import_artwork(_asset_path(record, source_file.parent), destination_file, kind)
-            elif record:
-                for key, category in (("original", "originals"), ("prepared", "prepared"), ("painted", "painted")):
+                record = import_artwork(_asset_path(record, source_file.parent), destination_file, kind)
+                paths = {"original": destination_file.parent / record}
+            else:
+                paths = {}
+                for key, category in _ARTWORK_FOLDERS.items():
                     if record.get(key) is not None:
                         record[key] = _copy_artwork(_asset_path(record[key], source_file.parent), destination_file, kind, category)
+                        paths[key] = destination_file.parent / record[key]
+            appearance[kind] = copy_artist_context(source_root, variant, kind, record, paths)
     if "world" in copied:
         try:
             copy_world_assets(copied["world"], source_file.parent, destination_file.parent)
         except WorldError as exc:
+            raise ProjectError(str(exc)) from exc
+    if "event_assets" in copied:
+        try:
+            copy_event_assets(copied["event_assets"], source_file.parent, destination_file.parent)
+        except EventAssetError as exc:
             raise ProjectError(str(exc)) from exc
     try:
         copy_layer_files(source_file.parent, destination_file.parent)

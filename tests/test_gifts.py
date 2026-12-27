@@ -114,9 +114,9 @@ class GiftEditorTests(QtTestCase):
 
     def test_default_catalog_is_available_without_a_local_game(self):
         self.assertIsNone(self.page.catalog_snapshot())
-        self.assertIn("66", self.list_ids(self.page.library))
-        self.assertIn("395", self.list_ids(self.page.library))
-        self.assertGreater(self.page.library.count(), 100)
+        self.assertIn("66", self.list_ids(self.page.lists["like"]))
+        self.assertIn("395", self.list_ids(self.page.lists["like"]))
+        self.assertEqual(self.page.library.count(), 82)
 
     def test_vanilla_snapshot_without_import_timestamp_loads(self):
         snapshot = deepcopy(self.page.base_catalog)
@@ -124,7 +124,8 @@ class GiftEditorTests(QtTestCase):
         self.assertEqual(snapshot["source"], "vanilla")
         self.page.load_catalog_snapshot(snapshot)
         self.assertEqual(self.page.catalog_snapshot(), snapshot)
-        self.assertEqual(set(self.list_ids(self.page.library)), {item["id"] for item in snapshot["items"]})
+        visible = [key for group in self.page.groups.values() for key in self.list_ids(group)]
+        self.assertCountEqual(visible, [item["id"] for item in snapshot["items"] if item["id"] != "StardropTea"])
         self.assertNotIn("\nImported:", self.page.source_label.toolTip())
 
     def test_dialog_imports_modded_objects_and_filters_explicit_non_gifts(self):
@@ -210,7 +211,8 @@ class GiftEditorTests(QtTestCase):
             self.page.import_game()
         self.assertEqual(self.page.catalog_snapshot(), dialog.catalog)
         self.assertEqual(changes.count(), 1)
-        self.assertEqual(set(self.list_ids(self.page.library)), {"66", "395", MOD_ITEM})
+        self.assertEqual(self.list_ids(self.page.library), [MOD_ITEM])
+        self.assertEqual(set(self.list_ids(self.page.lists["like"])), {"66", "395"})
 
     def test_cancelling_game_import_preserves_catalog_assignments_and_clean_state(self):
         self.use_import()
@@ -226,17 +228,20 @@ class GiftEditorTests(QtTestCase):
         self.assertEqual(self.page.catalog_snapshot(), self.snapshot)
         self.assertEqual(changes.count(), 0)
 
-    def test_search_category_and_unassigned_filters_work_together(self):
+    def test_search_and_type_filter_all_groups_without_creating_duplicates(self):
         self.use_import()
         self.page.search.setText("MOON example.orchard")
         self.assertEqual(self.list_ids(self.page.library), [MOD_ITEM])
+        self.assertEqual(self.page.lists["like"].count(), 0)
+        self.assertIn("Unknown", self.page.library.item(0).text())
         self.page.search.clear()
         self.page.filter.setCurrentIndex(self.page.filter.findText("Cooking"))
-        self.assertEqual(self.list_ids(self.page.library), ["395"])
+        self.assertEqual(self.list_ids(self.page.lists["like"]), ["395"])
+        self.assertEqual(self.page.library.count(), 0)
         self.page.filter.setCurrentIndex(0)
         self.page.assign_items([MOD_ITEM], "love")
-        self.page.unassigned_only.setChecked(True)
-        self.assertEqual(set(self.list_ids(self.page.library)), {"66", "395"})
+        self.assertEqual(self.page.library.count(), 0)
+        self.assertEqual(self.list_ids(self.page.lists["love"]), [MOD_ITEM])
         self.page.assign_items([MOD_ITEM], None)
         self.assertIn(MOD_ITEM, self.list_ids(self.page.library))
 
@@ -301,42 +306,38 @@ class GiftEditorTests(QtTestCase):
 
     def test_assign_button_path_supports_multiple_selection_without_dragging(self):
         self.use_import()
-        for row in range(self.page.library.count()):
-            self.page.library.item(row).setSelected(True)
+        self.page.lists["like"].selectAll()
         self.page.taste_buttons["dislike"].click()
-        self.assertEqual(set(self.list_ids(self.page.lists["dislike"])), {"66", "395", MOD_ITEM})
+        self.assertEqual(set(self.list_ids(self.page.lists["dislike"])), {"66", "395"})
+        self.assertEqual(self.list_ids(self.page.library), [MOD_ITEM])
 
     def test_clear_returns_a_chosen_gift_to_the_shared_taste(self):
         self.use_import()
         self.page.assign_items(["66"], "love")
         self.select(self.page.lists["love"], "66")
-        self.page.taste_buttons["clear"].click()
+        self.page.reset_button.click()
         self.assertEqual(self.page.dump()["love"], [])
 
-    def test_plain_words_for_chosen_and_shared_tastes(self):
+    def test_personal_choices_are_marked_and_sorted_first_without_repeating_defaults(self):
         page = self.page
-        self.assertEqual(page.show_game_defaults.text(), "Show gifts everyone shares")
-        self.assertEqual(page.unassigned_only.text(), "Only gifts not chosen yet")
-        self.assertEqual([page.taste_buttons[key].text() for key in ("love", "like", "dislike", "hate", "clear")],
-                         ["Love", "Like", "Dislike", "Hate", "Clear"])
+        self.assertEqual([choice.text() for choice in page.taste_buttons.values()],
+                         ["Love", "Like", "Neutral", "Dislike", "Hate"])
         page.assign_items(["(O)74"], "love")
-        self.assertRegex(page.counts["love"].text(), r"^1 chosen · \d+ shared$")
-        shared = [page.lists["love"].item(row).text() for row in range(page.lists["love"].count())
-                  if page.lists["love"].item(row).data(Qt.ItemDataRole.UserRole) != "(O)74"]
-        self.assertTrue(shared and all(text.endswith("\nEveryone") for text in shared))
-        page.show_game_defaults.setChecked(False)
-        self.assertEqual(page.counts["love"].text(), "1 chosen")
+        self.assertEqual(self.list_ids(page.lists["love"])[0], "74")
+        self.assertIn("Your choice", page.lists["love"].item(0).data(Qt.ItemDataRole.AccessibleTextRole))
+        self.assertNotIn("Game default", page.lists["love"].item(1).toolTip())
+        self.assertNotIn("Everyone", page.lists["love"].item(1).text())
         self.assertEqual(page.source_label.text(), f"{len(page.items)} gifts from Stardew Valley")
 
     def test_item_list_options_live_in_one_menu(self):
-        actions = [action.text() for action in self.page.item_list_button.menu().actions()]
+        actions = [action.text() for action in self.page.item_list_button.menu().actions() if action.text()]
         self.assertEqual(actions, ["Load items from my game…", "Use the game's usual items", "Use item pictures from my game…"])
         self.assertFalse(self.page.reset_catalog_button.isVisible())
 
     def test_assign_uses_last_taste_selection_instead_of_stale_library_selection(self):
         self.use_import()
         self.page.assign_items(["66"], "love")
-        self.select(self.page.library, "395")
+        self.select(self.page.lists["like"], "395")
         self.select(self.page.lists["love"], "66")
         self.page.taste_buttons["hate"].click()
         self.assertEqual(self.page.dump()["love"], [])
@@ -371,10 +372,29 @@ class GiftEditorTests(QtTestCase):
         dumped["extension"]["preserved"].clear()
         dumped["love"].clear()
         self.assertEqual(gifts, original)
-        self.assertEqual(self.page.dump()["love"], ["(O)66"])
+        self.assertEqual(self.page.dump()["love"], ["Amethyst"])
         self.assertEqual(self.page.dump()["extension"], original["extension"])
         self.assertEqual(self.page.catalog_snapshot(), self.snapshot)
         self.assertEqual(changes.count(), 0)
+
+    def test_unrelated_edits_preserve_exportable_legacy_names_ids_tags_and_unknowns(self):
+        self.use_import()
+        gifts = {"love": ["Coffee", "tag:category_fish", "id:" + MOD_ITEM],
+                 "like": ["66", "Unknown.Mod_Fruit"], "dislike": [], "hate": [],
+                 "neutral": ["(O)309"], "reactions": {"love": ["Wonderful!", "Thank you!"]}}
+        self.page.load(gifts)
+        self.assertEqual(self.page.dump(), gifts)
+        self.assertEqual(self.page.memberships()["395"], "love")
+        self.assertEqual(self.page.memberships()[MOD_ITEM], "love")
+        self.assertEqual(self.page.memberships()["66"], "like")
+        self.page.assign_items(["309"], "dislike")
+        expected = deepcopy(gifts)
+        expected["dislike"] = expected.pop("neutral")
+        self.assertEqual(self.page.dump(), expected)
+        self.page.undo()
+        self.assertEqual(self.page.dump(), gifts)
+        self.page.load({"like": ["395", "id:66", "Moonfruit 🌙"]})
+        self.assertEqual(self.page.dump()["like"], ["395", "(O)66", "(O)" + MOD_ITEM])
 
     def test_more_than_one_hundred_gifts_can_be_assigned_validated_and_saved(self):
         raw = {f"Example.Collection_Item{index}": {"Name": f"Catalog item {index}", "Category": -79} for index in range(125)}

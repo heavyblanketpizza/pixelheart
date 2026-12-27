@@ -2,7 +2,35 @@
 from __future__ import annotations
 
 from meetcute_core.birthdays import SEASONS as BIRTHDAY_SEASONS, birthdays_on, festivals_on
+from meetcute_core.event_assets import EventAssetError, EventAssetPack, parse_event_assets
+from meetcute_core.gift_reactions import dialogue_lines, reaction_lines
 from meetcute_core.life import COLLECTIONS, MOMENTS, new_conditions, normalize_life
+from meetcute_core.story import (
+    ActorFx,
+    ActorMotion,
+    Beat,
+    CameraAction,
+    ChoiceAnchor,
+    Cue,
+    DialogueAnchor,
+    FadeAnchor,
+    MoodAudioAction,
+    OutfitAction,
+    PauseAnchor,
+    PropAction,
+    RawCommand,
+    SceneCut,
+    SpriteAction,
+    StoryEffect,
+    StoryEvent,
+    TileAction,
+    WaitMotionAnchor,
+    WalkAction,
+    is_v2_event,
+    parse_event,
+)
+from meetcute_core.story_compiler import validate_event
+from meetcute_core.story_migration import migrate_v1_event_to_v2
 
 from .catalog import item_names
 
@@ -29,6 +57,50 @@ def _rows(value):
     return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
 
 
+def _gift_name(names, item):
+    return names.get(item[3:] if item.startswith(("(O)", "id:")) else item, item)
+
+
+def _short_replies(replies):
+    parts = [_cut(reply, 80) for reply in replies[:3]]
+    if len(replies) > 3:
+        parts.append(f"…and {len(replies) - 3} more replies")
+    return " · or · ".join(parts)
+
+
+def _reply_details(name, replies):
+    if len(replies) == 1:
+        return [f"  {name}: {replies[0]}"]
+    return [f"  {name} ({len(replies)} replies)", *(f"    {i}. {text}" for i, text in enumerate(replies, 1))]
+
+
+def _safe_event_assets(document: dict) -> EventAssetPack:
+    raw = document.get("event_assets") if isinstance(document, dict) else None
+    if raw is None:
+        return EventAssetPack()
+    try:
+        return parse_event_assets(raw)
+    except (EventAssetError, ValueError, TypeError, KeyError):
+        return EventAssetPack()
+
+
+def _coerce_v2_event(row: dict | StoryEvent, *, world: dict | None, character: dict) -> StoryEvent | None:
+    try:
+        if isinstance(row, StoryEvent):
+            return row
+        if is_v2_event(row):
+            return parse_event(row, world=world, character=character)
+        return migrate_v1_event_to_v2(row, world=world, character=character)
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _hearts_label(hearts: int | None, category: str = "heart") -> str:
+    if type(hearts) is int:
+        return f"{hearts} hearts"
+    return f"{category} event"
+
+
 def condition_captions(conditions, events=()) -> list[str]:
     """A daily-life rule's conditions in plain words, in the core's order; empty when it always applies."""
     conditions = {**new_conditions(), **(conditions if isinstance(conditions, dict) else {})}
@@ -42,7 +114,12 @@ def condition_captions(conditions, events=()) -> list[str]:
         parts.append(str(conditions["relationship"]))
     if conditions["after_event_id"]:
         event = next((row for row in events if isinstance(row, dict) and row.get("id") == conditions["after_event_id"]), None)
-        parts.append(f"after {event.get('name') or 'an untitled event'} ({event.get('hearts', '?')} hearts)" if event else "after a missing event")
+        if event:
+            title = event.get("name") or "an untitled event"
+            hearts = event.get("hearts")
+            parts.append(f"after {title} ({hearts} hearts)" if type(hearts) is int else f"after {title}")
+        else:
+            parts.append("after a missing event")
     if conditions["min_house_upgrade"]:
         parts.append(f"house upgrade {conditions['min_house_upgrade']}+")
     return parts
@@ -58,9 +135,27 @@ def _rule_line(kind, row, events):
             f" · {', '.join(parts) or 'always'} · {tail}")
 
 
+def _asset_summary_parts(pack: EventAssetPack) -> list[str]:
+    parts: list[str] = []
+    for label, coll in (
+        ("clip", pack.clips),
+        ("outfit", pack.outfits),
+        ("prop", pack.props),
+        ("temp_actor", pack.temp_actors),
+        ("cutscene_map", pack.cutscene_maps),
+    ):
+        if coll:
+            ph = sum(1 for item in coll if item.placeholder)
+            ph_note = f" ({ph} placeholder)" if ph else ""
+            parts.append(f"{_plural(len(coll), label)}{ph_note}")
+    return parts
+
+
 def summarize(document: dict, *, limit: int = 10000) -> str:
     document = document if isinstance(document, dict) else {}
     character = document.get("character") if isinstance(document.get("character"), dict) else {}
+    world = document.get("world") if isinstance(document.get("world"), dict) else None
+    assets = _safe_event_assets(document)
     get = character.get
     lines = [
         f"Name: {get('name', '')} (internal {get('internal_name', '')}) · {get('pronouns', '')} · {get('gender', '')}",
@@ -81,7 +176,8 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
 
     dialogues = _rows(get("dialogues"))
     head = lines
-    dialogue_lines = [f"  {row.get('trigger', '')}: {_cut(row.get('text', ''), 80)}" for row in dialogues]
+    previews = [f"  {row.get('trigger', '')}: {_short_replies(dialogue_lines(row))}"
+                for row in dialogues[:MAX_DIALOGUE_LINES]]
     lines = []
 
     names = item_names(document)
@@ -89,31 +185,69 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
     tastes = []
     for taste in ("love", "like", "dislike", "hate"):
         ids = [item for item in gifts.get(taste, []) if isinstance(item, str)] if isinstance(gifts.get(taste), list) else []
-        tastes.append(f"{taste}: {', '.join(names.get(item, item) for item in ids) if ids else 'none'}")
+        tastes.append(f"{taste}: {', '.join(_gift_name(names, item) for item in ids) if ids else 'none'}")
     neutral_ids = [item for item in gifts.get("neutral", []) if isinstance(item, str)] if isinstance(gifts.get("neutral"), list) else []
     if neutral_ids:
-        tastes.append(f"neutral: {', '.join(names.get(item, item) for item in neutral_ids)}")
+        tastes.append(f"neutral: {', '.join(_gift_name(names, item) for item in neutral_ids)}")
     reactions = gifts.get("reactions") if isinstance(gifts.get("reactions"), dict) else {}
     custom_reactions = [taste for taste in ("love", "like", "dislike", "hate", "neutral") if str(reactions.get(taste, "")).strip()]
     if custom_reactions:
         tastes.append(f"custom reactions: {', '.join(custom_reactions)}")
     lines.append("Gifts: " + " · ".join(tastes))
+    for taste in custom_reactions:
+        replies = reaction_lines(reactions[taste])
+        if len(replies) > 1:
+            lines.append(f"  {taste} replies · {_short_replies(replies)}")
 
-    stops = _rows(get("schedule"))
-    lines.append(f"Daily routine ({_plural(len(stops), 'stop')}):")
-    lines.extend(f"  {row.get('time', '')} {row.get('location', '')} {_cut(row.get('activity', ''), 80)}".rstrip()
-                 for row in stops[:MAX_STOPS])
-    if len(stops) > MAX_STOPS:
-        lines.append(f"  …and {len(stops) - MAX_STOPS} more stops")
+    from meetcute_core.routine import is_v2_routine, parse_routine, human_rule_summary
+    if is_v2_routine(get("routine")):
+        rpack = parse_routine(get("routine"))
+        enabled_rules = [r for r in rpack.rules if r.enabled]
+        attending = [fid for fid, fe in rpack.festivals.items() if fe.attends]
+        lines.append(f"Daily routine v2 ({_plural(len(enabled_rules), 'schedule')}, {_plural(len(attending), 'active festival')}):")
+        for rule in enabled_rules[:8]:
+            anim_cnt = sum(1 for st in rule.stops if st.behavior_kind == "animation")
+            anim_note = f", {anim_cnt} anim" if anim_cnt else ""
+            lines.append(f"  [{rule.resolved_schedule_key()}] {rule.name or human_rule_summary(rule)} · {_plural(len(rule.stops), 'stop')}{anim_note}")
+        if len(enabled_rules) > 8:
+            lines.append(f"  …and {len(enabled_rules) - 8} more schedules")
+        if attending:
+            lines.append("  Festivals attending: " + ", ".join(attending))
+    else:
+        stops = _rows(get("schedule"))
+        lines.append(f"Daily routine ({_plural(len(stops), 'stop')}):")
+        lines.extend(f"  {row.get('time', '')} {row.get('location', '')} {_cut(row.get('activity', ''), 80)}".rstrip()
+                     for row in stops[:MAX_STOPS])
+        if len(stops) > MAX_STOPS:
+            lines.append(f"  …and {len(stops) - MAX_STOPS} more stops")
 
     events = _rows(get("events"))
     lines.append(f"Heart events ({len(events)}):")
     if len(events) > MAX_EVENTS:
         lines.append(f"  (first {MAX_EVENTS} shown)")
-    for event in events[:MAX_EVENTS]:
-        story = event.get("story") if isinstance(event.get("story"), dict) else {}
-        lines.append(f"  {event.get('hearts', '')} hearts · {event.get('name', '')} · {story.get('stage', 'idea')}"
-                     f" · {event.get('location', '')} · {_cut(story.get('premise', ''), 120)}")
+    for raw_event in events[:MAX_EVENTS]:
+        ev = _coerce_v2_event(raw_event, world=world, character=character)
+        if ev is None:
+            lines.append(f"  {raw_event.get('hearts', '')} hearts · {raw_event.get('name', '')} · (invalid event record)")
+            continue
+        readiness = validate_event(ev, assets, character=character, world=world)
+        parts = [
+            _hearts_label(ev.hearts, ev.category),
+            ev.name or "Untitled",
+            ev.category,
+            f"{ev.status} (readiness: {readiness.level})",
+            ev.trigger_location,
+            f"id: {ev.id}",
+        ]
+        if len(ev.scenes) > 1:
+            parts.append(f"{len(ev.scenes)} scenes")
+        if ev.notes.premise.strip():
+            parts.append(_cut(ev.notes.premise, 120))
+        lines.append("  " + " · ".join(parts))
+
+    asset_parts = _asset_summary_parts(assets)
+    if asset_parts:
+        lines.append("Event assets: " + " · ".join(asset_parts))
 
     life = normalize_life(get("life") if isinstance(get("life"), dict) else {})
     rules = [(kind, row) for kind in COLLECTIONS for row in _rows(life.get(kind))]
@@ -122,8 +256,8 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
     if len(rules) > MAX_RULES:
         lines.append(f"  …and {len(rules) - MAX_RULES} more rules")
 
-    world = document.get("world") if isinstance(document.get("world"), dict) else {}
-    world_locations = _rows(world.get("locations"))
+    world_dict = world or {}
+    world_locations = _rows(world_dict.get("locations"))
     places = [row for row in world_locations if row.get("internal_name") and not row.get("spouse_room")]
     spouse_rooms = [row for row in world_locations if row.get("spouse_room")]
     places_line = f"Places you designed: {len(places)}"
@@ -143,12 +277,12 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
     tail = lines
 
     def assemble(shown):
-        conversation = [f"Conversations ({_plural(len(dialogues), 'line')}):", *dialogue_lines[:shown]]
-        if len(dialogue_lines) > shown:
-            conversation.append(f"  …and {len(dialogue_lines) - shown} more lines")
+        conversation = [f"Conversations ({_plural(len(dialogues), 'line')}):", *previews[:shown]]
+        if len(dialogues) > shown:
+            conversation.append(f"  …and {len(dialogues) - shown} more lines")
         return "\n".join([*head, *conversation, *tail])
 
-    shown = min(len(dialogue_lines), MAX_DIALOGUE_LINES)
+    shown = len(previews)
     text = assemble(shown)
 
     while len(text) > limit and shown > MIN_DIALOGUE_LINES:
@@ -159,28 +293,151 @@ def summarize(document: dict, *, limit: int = 10000) -> str:
     return text
 
 
-def _beat_lines(beat: dict) -> list[str]:
-    kind = beat.get("kind", "dialogue")
-    actor = beat.get("actor", "$npc")
-    if kind == "dialogue":
-        return [f"    [{actor}] {beat.get('text', '')}"]
-    if kind == "choice":
-        lines = [f"    [choice · {actor}] {beat.get('text', '')}"]
-        for idx, opt in enumerate(beat.get("choices") or [], start=1):
-            if isinstance(opt, dict):
-                delta = opt.get("friendship", 0)
-                delta_str = f" ({delta:+d} pts)" if delta else ""
-                lines.append(f"      Option {idx}: {opt.get('label', '')}{delta_str} -> {opt.get('text', '')}")
-        return lines
-    if kind == "emote":
-        return [f"    [emote · {actor}] #{beat.get('emote', '')}"]
-    if kind == "pause":
-        return [f"    [pause] {beat.get('duration', 500)} ms"]
-    if kind == "friendship":
-        return [f"    [friendship · {actor}] {beat.get('amount', 0):+d} pts"]
-    if kind == "move":
-        return [f"    [move · {actor}] dx={beat.get('x', 0)}, dy={beat.get('y', 0)}, facing={beat.get('facing', 2)}"]
-    return [f"    [{kind}]"]
+def _cue_summary(cue: Cue) -> str:
+    if isinstance(cue, SpriteAction):
+        if cue.mode == "animate":
+            ref = f"clip={cue.clip_id}" if cue.clip_id else f"inline={len(cue.inline_steps)} steps"
+            return f"sprite:animate {cue.actor} ({ref}, {cue.frame_ms}ms, {cue.anim_mode})"
+        if cue.mode == "pose":
+            return f"sprite:pose {cue.actor} frame={cue.frame}{' flip' if cue.flip else ''}"
+        if cue.mode == "kiss_frame":
+            return f"sprite:kiss_frame {cue.actor}"
+        return f"sprite:stop {cue.actor}"
+    if isinstance(cue, ActorMotion):
+        if cue.mode == "face":
+            return f"motion:face {cue.actor} dir={cue.facing}"
+        if cue.mode == "warp":
+            dest = "offstage" if cue.offstage else f"({cue.x},{cue.y})"
+            return f"motion:warp {cue.actor} -> {dest}"
+        if cue.mode in ("position_offset", "draw_offset"):
+            slide = f" x{cue.smooth_steps}@{cue.step_ms}ms" if cue.smooth_steps > 1 else ""
+            return f"motion:{cue.mode} {cue.actor} ({cue.dx_px:+d},{cue.dy_px:+d}px{slide})"
+        if cue.mode == "set_speed":
+            return f"motion:set_speed {cue.actor} {cue.speed}"
+        return "motion:stop_patrols"
+    if isinstance(cue, WalkAction):
+        pts = " -> ".join(f"({w.x},{w.y})" for w in cue.waypoints)
+        mode = "loop" if cue.loop else ("blocking" if cue.blocking else "async")
+        return f"walk({mode}) {cue.actor} {pts}"
+    if isinstance(cue, ActorFx):
+        if cue.effect == "emote":
+            return f"fx:emote {cue.actor} #{cue.emote_id}"
+        if cue.effect == "text_above_head":
+            return f"fx:text_above_head {cue.actor} '{_cut(cue.text, 60)}'"
+        if cue.effect == "farmer_eat":
+            return f"fx:farmer_eat {cue.item_id}"
+        return f"fx:{cue.effect} {cue.actor}"
+    if isinstance(cue, OutfitAction):
+        target = cue.outfit_id or cue.raw_suffix or "restore"
+        return f"outfit {cue.actor} -> {target}"
+    if isinstance(cue, PropAction):
+        if cue.mode == "spawn_prop":
+            return f"prop:spawn {cue.prop_asset_id} at ({cue.x},{cue.y})"
+        if cue.mode == "spawn_item":
+            return f"prop:item {cue.item_id or cue.big_craftable_id} at ({cue.x},{cue.y})"
+        if cue.mode == "spawn_temp_actor":
+            return f"prop:temp_actor {cue.temp_actor_id} ({cue.instance_name or 'default'})"
+        if cue.mode == "remove_prop":
+            return "prop:clear_all" if cue.clear_all else f"prop:remove {cue.instance_id or f'({cue.x},{cue.y})'}"
+        return f"prop:fx_preset {cue.preset}"
+    if isinstance(cue, CameraAction):
+        if cue.mode == "follow_farmer":
+            return "camera:follow_farmer"
+        if cue.mode in ("pan_to_tile", "pan_to_actor"):
+            target = cue.actor or f"({cue.x},{cue.y})"
+            return f"camera:{cue.mode} -> {target} ({cue.duration_ms}ms{' wait' if cue.wait_until_done else ''})"
+        return f"camera:{cue.mode} {cue.actor or f'({cue.x},{cue.y})'}"
+    if isinstance(cue, MoodAudioAction):
+        if cue.mode == "color_pulse":
+            return f"mood:color_pulse {len(cue.pulse_colors)} colors @{cue.pulse_interval_ms}ms"
+        if cue.mode in ("play_music", "play_sound", "stop_sound"):
+            return f"audio:{cue.mode} {cue.track_or_cue}"
+        return f"mood:{cue.mode}"
+    if isinstance(cue, TileAction):
+        return f"tile:{cue.mode} {cue.layer} ({cue.x},{cue.y})"
+    if isinstance(cue, StoryEffect):
+        if cue.mode == "friendship":
+            return f"effect:friendship {cue.actor} {cue.amount:+d}"
+        return f"effect:{cue.mode} {cue.target_id or cue.amount}"
+    if isinstance(cue, RawCommand):
+        return f"raw({len(cue.commands)} cmds): {_cut(' / '.join(cue.commands), 80)}"
+    return str(type(cue).__name__)
+
+
+def _beat_detail_lines(beat: Beat, index: int, indent: str = "      ") -> list[str]:
+    label_part = f" ({beat.label})" if beat.label else ""
+    header = f"{indent}beat[{index}] [id: {beat.id}]{label_part}:"
+    anchor = beat.anchor
+    lines: list[str] = []
+    if anchor is None:
+        lines.append(f"{header} (cues only)")
+    elif isinstance(anchor, DialogueAnchor):
+        if anchor.style == "split_speak":
+            lines.append(f"{header} [split_speak · {anchor.actor}] " + " ~ ".join(anchor.split_texts))
+        else:
+            lines.append(f"{header} [{anchor.style} · {anchor.actor}] {anchor.text}")
+    elif isinstance(anchor, PauseAnchor):
+        lines.append(f"{header} [pause] {anchor.duration_ms}ms")
+    elif isinstance(anchor, WalkAction):
+        lines.append(f"{header} [{_cue_summary(anchor)}]")
+    elif isinstance(anchor, WaitMotionAnchor):
+        target = anchor.actor or "all"
+        lines.append(f"{header} [wait_motion] {anchor.mode} ({target})")
+    elif isinstance(anchor, FadeAnchor):
+        lines.append(f"{header} [fade] {anchor.direction} (speed={anchor.speed})")
+    elif isinstance(anchor, RawCommand):
+        lines.append(f"{header} [raw] {' / '.join(anchor.commands)}")
+    elif isinstance(anchor, ChoiceAnchor):
+        lines.append(f"{header} [choice:{anchor.mode}] {anchor.prompt}")
+        if anchor.mode == "quick_reply":
+            for o_idx, opt in enumerate(anchor.quick_options, start=1):
+                lines.append(f"{indent}  option {o_idx} [id: {opt.id}]: {opt.label} ({_plural(len(opt.beats), 'sub-beat')})")
+                for sb_idx, sb in enumerate(opt.beats):
+                    lines.extend(_beat_detail_lines(sb, sb_idx, indent=indent + "    "))
+        elif anchor.mode == "branch":
+            for o_idx, opt in enumerate(anchor.branch_options, start=1):
+                lines.append(f"{indent}  option {o_idx}: {opt.label} -> branch '{opt.branch_id}'")
+        elif anchor.mode == "conditional_branch":
+            false_part = f" else -> branch '{anchor.if_false_branch_id}'" if anchor.if_false_branch_id else ""
+            lines.append(f"{indent}  if '{anchor.condition_flag_or_answer}' -> branch '{anchor.if_true_branch_id}'{false_part}")
+        elif anchor.mode == "set_split":
+            lines.append(f"{indent}  split options: " + " | ".join(anchor.split_options))
+    else:
+        lines.append(header)
+
+    for cue in beat.cues:
+        lines.append(f"{indent}  + cue [id: {cue.id}] {_cue_summary(cue)}")
+    return lines
+
+
+def _scene_detail_lines(cut: SceneCut, title_prefix: str, indent: str = "    ") -> list[str]:
+    lines = [
+        f"{indent}{title_prefix} [id: {cut.id}] · {cut.name} · map: {cut.map_ref.kind}:{cut.map_ref.target_id}"
+        f" · music: {cut.music} · mood: {cut.ambient_mood.lighting_mode} · transition: {cut.transition_in.kind}"
+    ]
+    if cut.actors:
+        actor_bits = []
+        for a in cut.actors:
+            pos = "offstage" if a.offstage else f"({a.x},{a.y})"
+            extras = []
+            if a.outfit_id:
+                extras.append(f"outfit={a.outfit_id}")
+            if a.initial_clip_id:
+                extras.append(f"clip={a.initial_clip_id}")
+            if a.pixel_offset != (0, 0):
+                extras.append(f"offset={a.pixel_offset}")
+            extra_s = f"[{','.join(extras)}]" if extras else ""
+            actor_bits.append(f"{a.actor_id}@{pos} f={a.facing}{extra_s}")
+        lines.append(f"{indent}  cast ({len(cut.actors)}): " + ", ".join(actor_bits))
+    if cut.initial_props:
+        lines.append(f"{indent}  initial_props ({len(cut.initial_props)})")
+    if cut.beats:
+        lines.append(f"{indent}  beats ({len(cut.beats)}):")
+        for b_idx, beat in enumerate(cut.beats):
+            lines.extend(_beat_detail_lines(beat, b_idx, indent=indent + "    "))
+    else:
+        lines.append(f"{indent}  beats: (empty)")
+    return lines
 
 
 def _detail_identity(document: dict, character: dict) -> list[str]:
@@ -250,7 +507,7 @@ def _detail_dialogue(character: dict) -> list[str]:
         lines.append("  (none)")
         return lines
     for row in dialogues:
-        lines.append(f"  {row.get('trigger', '')}: {row.get('text', '')}")
+        lines.extend(_reply_details(row.get("trigger", ""), dialogue_lines(row)))
     return lines
 
 
@@ -261,23 +518,54 @@ def _detail_gifts(document: dict, character: dict) -> list[str]:
     for taste in ("love", "like", "dislike", "hate", "neutral"):
         ids = [item for item in gifts.get(taste, []) if isinstance(item, str)] if isinstance(gifts.get(taste), list) else []
         if ids:
-            formatted = ", ".join(f"{item} ({names.get(item, item)})" for item in ids)
+            formatted = ", ".join(f"{item} ({_gift_name(names, item)})" for item in ids)
         else:
             formatted = "none"
         lines.append(f"  {taste}: {formatted}")
     reactions = gifts.get("reactions") if isinstance(gifts.get("reactions"), dict) else {}
-    custom = [(taste, str(reactions.get(taste, ""))) for taste in ("love", "like", "dislike", "hate", "neutral")
+    custom = [(taste, reaction_lines(reactions[taste])) for taste in ("love", "like", "dislike", "hate", "neutral")
               if str(reactions.get(taste, "")).strip()]
     lines.append("Custom gift reactions:")
     if custom:
-        for taste, line in custom:
-            lines.append(f"  {taste}: {line}")
+        for taste, replies in custom:
+            lines.extend(_reply_details(taste, replies))
     else:
         lines.append("  (defaults)")
     return lines
 
 
 def _detail_routine(character: dict) -> list[str]:
+    from meetcute_core.routine import is_v2_routine, parse_routine, human_rule_summary
+    if is_v2_routine(character.get("routine")):
+        rpack = parse_routine(character.get("routine"))
+        lines = [f"Daily routine v2 ({_plural(len(rpack.rules), 'schedule')}):"]
+        for rule in rpack.rules:
+            status = "enabled" if rule.enabled else "disabled"
+            lines.append(f"  [{rule.resolved_schedule_key()}] {rule.name or human_rule_summary(rule)} · {status} ({_plural(len(rule.stops), 'stop')}):")
+            for st in rule.stops:
+                extra = []
+                if st.behavior_kind == "animation" and (st.animation_key or st.animation_clip_id):
+                    extra.append(f"anim:{st.animation_key or st.animation_clip_id}")
+                elif st.behavior_kind == "square":
+                    extra.append(f"square_{st.square_w}_{st.square_h}")
+                elif st.behavior_kind == "change_beach":
+                    extra.append("change_beach")
+                elif st.behavior_kind == "change_normal":
+                    extra.append("change_normal")
+                if st.dialogue_text:
+                    extra.append(f'"{_cut(st.dialogue_text, 48)}"')
+                tail = " · " + ", ".join(extra) if extra else ""
+                lines.append(f"    {st.time} {st.location} ({st.x}, {st.y}) facing {st.facing}{tail}")
+        attending = [(fid, fe) for fid, fe in rpack.festivals.items() if fe.attends]
+        lines.append(f"Active festivals attending ({len(attending)}/8):")
+        for fid, fe in attending:
+            y2 = " + Y2 override" if fe.year2_override else ""
+            s_cnt = len(fe.year1.setup.staging if fe.year1.setup else ()) + len(fe.year1.main_event.staging if fe.year1.main_event else ())
+            lines.append(f"  {fid}{y2} · {s_cnt} staging actions")
+        if rpack.special_days.desert_vendor_enabled:
+            lines.append(f"Desert Festival Vendor Booth: enabled ({len(rpack.special_days.desert_vendor_items)} items)")
+        return lines
+
     stops = _rows(character.get("schedule"))
     lines = [f"Daily routine ({_plural(len(stops), 'stop')}):"]
     if not stops:
@@ -290,42 +578,151 @@ def _detail_routine(character: dict) -> list[str]:
     return lines
 
 
-def _detail_events(character: dict) -> list[str]:
+def _detail_event_assets(pack: EventAssetPack) -> list[str]:
+    lines: list[str] = []
+    entries: list[str] = []
+    for c in pack.clips:
+        ph = f" [placeholder: {c.placeholder_description}]" if c.placeholder else ""
+        entries.append(f"  clip [id: {c.id}] {c.name} · actor: {c.target_actor} · {c.frame_ms}ms · {c.mode}{ph}")
+    for o in pack.outfits:
+        ph = f" [placeholder: {o.placeholder_description}]" if o.placeholder else ""
+        entries.append(f"  outfit [id: {o.id}] {o.name} · actor: {o.actor_id} · suffix: {o.suffix}{ph}")
+    for p in pack.props:
+        ph = f" [placeholder: {p.placeholder_description}]" if p.placeholder else ""
+        entries.append(f"  prop [id: {p.id}] {p.name} · slug: {p.slug} · {p.frame_width}x{p.frame_height} ({p.frame_count}f){ph}")
+    for t in pack.temp_actors:
+        ph = f" [placeholder: {t.placeholder_description}]" if t.placeholder else ""
+        entries.append(f"  temp_actor [id: {t.id}] {t.name} (display: {t.display_name or t.name}) · {t.actor_subtype} · {t.frame_width}x{t.frame_height}{ph}")
+    for m in pack.cutscene_maps:
+        ph = f" [placeholder: {m.placeholder_description}]" if m.placeholder else ""
+        env = "outdoors" if m.is_outdoors else "indoors"
+        entries.append(f"  cutscene_map [id: {m.id}] {m.name} · slug: {m.slug} · {m.width}x{m.height} · {env}{ph}")
+    if entries:
+        lines.append(f"Event assets ({len(entries)}):")
+        lines.extend(entries)
+    return lines
+
+
+def _trigger_detail_line(ev: StoryEvent) -> str:
+    tr = ev.trigger
+    bits = [f"time: {tr.time_start}-{tr.time_end}", f"relationship: {tr.relationship}"]
+    if tr.min_hearts is not None:
+        bits.append(f"min_hearts: {tr.min_hearts}")
+    if tr.max_hearts is not None:
+        bits.append(f"max_hearts: {tr.max_hearts}")
+    if tr.min_friendship_points is not None:
+        bits.append(f"min_pts: {tr.min_friendship_points}")
+    if tr.seasons:
+        bits.append("seasons: " + ",".join(tr.seasons))
+    if tr.weathers and tr.weathers != ("any",):
+        bits.append("weathers: " + ",".join(tr.weathers))
+    if tr.weekdays:
+        bits.append("weekdays: " + ",".join(tr.weekdays))
+    if tr.min_house_upgrade:
+        bits.append(f"house: {tr.min_house_upgrade}+")
+    if tr.min_year is not None or tr.max_year is not None:
+        bits.append(f"year: {tr.min_year or 1}-{tr.max_year or '+'}")
+    if tr.min_money:
+        bits.append(f"money: {tr.min_money}+")
+    if tr.require_spouse_bed:
+        bits.append("spouse_bed")
+    if tr.require_npc_present:
+        bits.append("require_npc_present")
+    if tr.prerequisite_event_ids:
+        bits.append("after: " + ",".join(tr.prerequisite_event_ids))
+    if tr.excluded_event_ids:
+        bits.append("not_after: " + ",".join(tr.excluded_event_ids))
+    if tr.required_mail_ids:
+        bits.append("mail: " + ",".join(tr.required_mail_ids))
+    if tr.required_conversation_topics:
+        bits.append("topics: " + ",".join(tr.required_conversation_topics))
+    if tr.required_item_id:
+        bits.append(f"item: {tr.required_item_id}")
+    if tr.repeat != "once":
+        bits.append(f"repeat: {tr.repeat}")
+    return " · ".join(bits)
+
+
+def _detail_events(document: dict, character: dict) -> list[str]:
+    world = document.get("world") if isinstance(document.get("world"), dict) else None
+    assets = _safe_event_assets(document)
+    lines: list[str] = []
+    asset_lines = _detail_event_assets(assets)
+    if asset_lines:
+        lines.extend(asset_lines)
+
     events = _rows(character.get("events"))
-    lines = [f"Heart events ({len(events)}):"]
+    lines.append(f"Heart events ({len(events)}):")
     if not events:
         lines.append("  (none)")
         return lines
-    for event in events:
-        story = event.get("story") if isinstance(event.get("story"), dict) else {}
-        meta = [
-            f"{event.get('hearts', '')} hearts",
-            str(event.get("name", "") or "Untitled"),
-            f"stage: {story.get('stage', 'idea')}",
-            f"place: {event.get('location', '')}",
-            f"relationship: {story.get('relationship', 'any')}",
+
+    for raw_event in events:
+        ev = _coerce_v2_event(raw_event, world=world, character=character)
+        if ev is None:
+            lines.append(f"  [id: {raw_event.get('id', '?')}] {raw_event.get('name', 'Untitled')} · (invalid event record)")
+            continue
+        readiness = validate_event(ev, assets, character=character, world=world)
+        header = [
+            f"id: {ev.id}",
+            _hearts_label(ev.hearts, ev.category),
+            ev.name or "Untitled",
+            f"category: {ev.category}",
+            f"status: {ev.status}",
+            f"readiness: {readiness.level}",
+            f"place: {ev.trigger_location}",
         ]
-        if story.get("season", "any") != "any":
-            meta.append(f"season: {story['season']}")
-        if story.get("weather", "any") != "any":
-            meta.append(f"weather: {story['weather']}")
-        meta.append(f"time: {story.get('time_start', 600)}-{story.get('time_end', 2400)}")
-        if story.get("music", "none") != "none":
-            meta.append(f"music: {story['music']}")
-        lines.append("  " + " · ".join(meta))
-        if str(story.get("premise", "")).strip():
-            lines.append(f"    premise: {story['premise']}")
-        if str(story.get("conflict", "")).strip():
-            lines.append(f"    conflict: {story['conflict']}")
-        if str(story.get("outcome", "")).strip():
-            lines.append(f"    outcome: {story['outcome']}")
-        beats = _rows(story.get("beats"))
-        if beats:
-            lines.append(f"    script ({_plural(len(beats), 'beat')}):")
-            for beat in beats:
-                lines.extend(_beat_lines(beat))
-        else:
-            lines.append("    script: (empty)")
+        if ev.game_event_slug:
+            header.append(f"slug: {ev.game_event_slug}")
+        lines.append("  " + " · ".join(header))
+        lines.append("    trigger: " + _trigger_detail_line(ev))
+        for field_name in ("premise", "conflict", "outcome", "description", "aftermath_notes"):
+            val = getattr(ev.notes, field_name, "")
+            if str(val).strip():
+                lines.append(f"    {field_name}: {val}")
+        if ev.end_behavior.kind != "standard" or ev.end_behavior.return_location:
+            ret = f", return_location={ev.end_behavior.return_location}" if ev.end_behavior.return_location else ""
+            lines.append(f"    end: {ev.end_behavior.kind}{ret}")
+        af = ev.aftermath
+        af_bits = []
+        if af.friendship_deltas:
+            af_bits.append("friendship: " + ", ".join(f"{f.actor} {f.amount:+d}" for f in af.friendship_deltas))
+        if af.items:
+            af_bits.append("items: " + ", ".join(f"{i.item_id}x{i.count}" for i in af.items))
+        if af.mail_tomorrow:
+            af_bits.append("mail_tomorrow: " + ",".join(af.mail_tomorrow))
+        if af.mail_today:
+            af_bits.append("mail_today: " + ",".join(af.mail_today))
+        if af.flags_to_set:
+            af_bits.append("flags: " + ",".join(af.flags_to_set))
+        if af.conversation_topics:
+            af_bits.append("topics: " + ",".join(t.topic_id for t in af.conversation_topics))
+        if af.quests:
+            af_bits.append("quests: " + ",".join(af.quests))
+        if af_bits:
+            lines.append("    aftermath: " + " · ".join(af_bits))
+
+        for s_idx, cut in enumerate(ev.scenes):
+            lines.extend(_scene_detail_lines(cut, f"Scene {s_idx}", indent="    "))
+
+        if ev.branches:
+            lines.append(f"    branches ({len(ev.branches)}):")
+            for bid, branch in ev.branches.items():
+                ending = "rejoins main scene" if branch.rejoin else f"ends ({branch.end_behavior.kind})"
+                lines.append(f"      Branch [id: {bid}] · {branch.name} · {ending}")
+                beat_pos = 0
+                for seg in branch.segments:
+                    if isinstance(seg, SceneCut):
+                        lines.extend(_scene_detail_lines(seg, "Mid-branch Scene", indent="        "))
+                    else:
+                        lines.extend(_beat_detail_lines(seg, beat_pos, indent="        "))
+                        beat_pos += 1
+
+        if readiness.issues:
+            lines.append(f"    diagnostics ({len(readiness.issues)}):")
+            for issue in readiness.issues:
+                fix_s = f" [fix: {issue.fix_action.label}]" if issue.fix_action else ""
+                lines.append(f"      [{issue.level}] {issue.code} ({issue.field}): {issue.message}{fix_s}")
     return lines
 
 
@@ -365,7 +762,7 @@ def summarize_detail(document: dict, *, section: str = "full", limit: int = 4000
         "dialogue": lambda: _detail_dialogue(character),
         "gifts": lambda: _detail_gifts(document, character),
         "routine": lambda: _detail_routine(character),
-        "events": lambda: _detail_events(character),
+        "events": lambda: _detail_events(document, character),
         "life": lambda: _detail_life(character),
     }
     if section == "full":

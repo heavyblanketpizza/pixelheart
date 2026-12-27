@@ -34,9 +34,23 @@ def project_progress(document, *, artwork_valid=None):
     steps.append(_step("dialogue", "Conversations", written == len(needed), f"{written} of {len(needed)} everyday lines",
                        "Write how they say hello, and a line for each day of the week"))
 
-    stops = [row for row in character.get("schedule", []) if isinstance(row, dict)]
-    steps.append(_step("schedule", "Daily routine", len(stops) >= 2, f"{_plural(len(stops), 'stop')} so far",
-                       "Plan where they go during the day"))
+    raw_routine = character.get("routine")
+    from .routine import is_v2_routine, parse_routine
+    if is_v2_routine(raw_routine):
+        pack = parse_routine(raw_routine)
+        enabled_rules = [r for r in pack.rules if r.enabled]
+        total_stops = sum(len(r.stops) for r in enabled_rules)
+        attending = sum(1 for entry in pack.festivals.values() if entry.attends)
+        if attending:
+            status = f"{_plural(len(enabled_rules), 'schedule')} · {_plural(attending, 'festival')}"
+        else:
+            status = f"{_plural(total_stops, 'stop')} across {_plural(len(enabled_rules), 'schedule')}"
+        steps.append(_step("schedule", "Daily routine", total_stops >= 2, status,
+                           "Plan where they go each day and at festivals"))
+    else:
+        stops = [row for row in character.get("schedule", []) if isinstance(row, dict)]
+        steps.append(_step("schedule", "Daily routine", len(stops) >= 2, f"{_plural(len(stops), 'stop')} so far",
+                           "Plan where they go during the day"))
 
     gifts = character.get("gifts", {}) if isinstance(character.get("gifts"), dict) else {}
     loved = len(gifts.get("love", []) or [])
@@ -44,7 +58,14 @@ def project_progress(document, *, artwork_valid=None):
                        "Choose the gifts they love"))
 
     events = [row for row in character.get("events", []) if isinstance(row, dict)]
-    ready = sum(1 for row in events if isinstance(row.get("story"), dict) and row["story"].get("stage") == "ready")
+    ready = sum(
+        1 for row in events
+        if (
+            row.get("status") == "ready"
+            if row.get("schema_version") == 2
+            else isinstance(row.get("story"), dict) and row["story"].get("stage") == "ready"
+        )
+    )
     steps.append(_step("story", "Heart events", ready >= 1, f"{_plural(len(events) - ready, 'draft')}, {ready} ready",
                        "Finish a heart event and mark it ready"))
 
@@ -73,7 +94,7 @@ def project_progress(document, *, artwork_valid=None):
     return steps
 
 
-def hearts_earned(steps):
+def completed_steps(steps):
     return sum(1 for step in steps if step["done"])
 
 

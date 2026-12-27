@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import Qt, QRect, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPixmap, QPen
-from PySide6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget, QPushButton
+from PySide6.QtWidgets import QFrame, QLabel, QPlainTextEdit, QVBoxLayout, QWidget, QPushButton
 
 
 def label(text, style=None, wrap=False):
@@ -19,6 +19,14 @@ def button(text, callback, style=None):
     if style:
         widget.setObjectName(style)
     widget.clicked.connect(callback)
+    return widget
+
+
+def prose(placeholder, height=95):
+    widget = QPlainTextEdit()
+    widget.setPlaceholderText(placeholder)
+    widget.setMinimumHeight(height)
+    widget.setMaximumHeight(height + 35)
     return widget
 
 
@@ -249,6 +257,8 @@ class ArtworkPreview(QWidget):
                 rect = self._scaled_rect(16)
                 mat = rect.adjusted(-4, -4, 4, 4).intersected(self.rect().adjusted(2, 2, -2, -2))
                 painter.fillRect(mat, QColor(COLORS["dialogue_paper"]))
+                smooth = self.pixmap.width() > max(64, rect.width() * self.devicePixelRatioF())
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, smooth)
                 painter.drawPixmap(rect, self.pixmap)
                 painter.setPen(QPen(QColor(COLORS["cedar_mid"]), 1))
                 painter.drawRect(mat.adjusted(0, 0, -1, -1))

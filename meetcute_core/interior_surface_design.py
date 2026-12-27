@@ -68,11 +68,11 @@ def _set_style(style, surface):
 def stage_surface_library(data, surfaces, root):
     """Return a detached design with validated patterns embedded in its atlas.
 
-    Existing columns and tile indexes never change. New, distinct 16-pixel
-    tiles append in row-major order; patterns contain explicit indexes so even
-    a one-column atlas works. Existing surface IDs are refreshed without
-    discarding other library entries. Applied patterns retain their current
-    appearance until the user chooses the refreshed swatch.
+    Existing tile indexes never change. New, distinct 16-pixel tiles append
+    in row-major order. Home library atlases widen only when they would
+    exceed the height limit. Custom sheets keep their original columns.
+    Refreshing a surface ID preserves other library entries and the current
+    appearance of applied patterns until the user picks the refreshed swatch.
 
     All validation and PNG generation finish before one content-addressed
     asset is written. Callers should pass their staging directory while a
@@ -124,8 +124,6 @@ def stage_surface_library(data, surfaces, root):
                         index = fingerprints.get(digest)
                         if index is None:
                             index = old_count + len(additions)
-                            if (index // columns + 1) * 16 > MAX_ATLAS_PIXELS:
-                                raise InteriorError("These patterns would make the tilesheet taller than 4096 pixels. Import fewer patterns.")
                             fingerprints[digest] = index
                             additions.append(pixels)
                         indexes.append(index)
@@ -138,10 +136,26 @@ def stage_surface_library(data, surfaces, root):
         if not additions:
             return normalize_interior(candidate)
 
-        rows = (old_count + len(additions) + columns - 1) // columns
+        count = old_count + len(additions)
+        limit = MAX_ATLAS_PIXELS // 16
+        if count > columns * limit:
+            library_art = existing or candidate.get("room_frame") or candidate.get("architecture_catalog")
+            if old_image is not None and not library_art:
+                raise InteriorError("These patterns would make the tilesheet taller than 4096 pixels. Import fewer patterns.")
+            if count > limit * limit:
+                raise InteriorError(f"These patterns exceed the {MAX_ATLAS_PIXELS} × {MAX_ATLAS_PIXELS} tilesheet limit. Import fewer patterns.")
+            while count > columns * limit:
+                columns = min(columns * 2, limit)
+        rows = (count + columns - 1) // columns
         with Image.new("RGBA", (columns * 16, rows * 16)) as output:
-            if old_image is not None:
+            if old_image is not None and columns == atlas["columns"]:
                 output.paste(old_image, (0, 0))
+            elif old_image is not None:
+                # Keep the same linear IDs for animations, trim and built-ins.
+                for tile in range(old_count):
+                    x, y = tile % atlas["columns"] * 16, tile // atlas["columns"] * 16
+                    with old_image.crop((x, y, x + 16, y + 16)) as image:
+                        output.paste(image, (tile % columns * 16, tile // columns * 16))
             for offset, pixels in enumerate(additions):
                 tile = old_count + offset
                 with Image.frombytes("RGBA", (16, 16), pixels) as image:

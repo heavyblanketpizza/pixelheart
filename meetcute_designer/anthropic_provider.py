@@ -4,12 +4,13 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from .providers import ProviderError, Reply, StreamCancelled, Text, ToolCall, ToolResult, ToolSpec, Turn
+from .thinking import AUTO, model_label
 
 
 DEFAULT_MODEL = "claude-opus-5-5"
 MAX_TOKENS = 16000
 CHECK_TIMEOUT = 10.0
-EFFORT = "medium"
+DEFAULT_THINKING_LEVEL = "MEDIUM"
 MAX_PAUSE_CONTINUATIONS = 3
 _USAGE_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 BETAS = ("server-side-fallback-2026-07-01",)
@@ -34,7 +35,8 @@ def _blocks(turn: Turn) -> list[dict]:
     return blocks
 
 
-def anthropic_request(model: str, system: str, tools: list[ToolSpec], turns: list[Turn]) -> dict:
+def anthropic_request(model: str, system: str, tools: list[ToolSpec], turns: list[Turn],
+                      *, thinking_level: str = DEFAULT_THINKING_LEVEL) -> dict:
     """Keyword arguments for ``client.beta.messages.create``."""
     messages = []
     for turn in turns:
@@ -43,17 +45,19 @@ def anthropic_request(model: str, system: str, tools: list[ToolSpec], turns: lis
             messages.append({"role": "assistant", "content": list(raw["content"])})
         else:
             messages.append({"role": turn.role, "content": _blocks(turn)})
-    return {
+    request = {
         "model": model,
         "max_tokens": MAX_TOKENS,
         "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
         "tools": [{"name": tool.name, "description": tool.description, "input_schema": tool.input_schema, "strict": True}
                   for tool in tools],
         "messages": messages,
-        "output_config": {"effort": EFFORT},
         "betas": list(BETAS),
         "fallbacks": "default",
     }
+    if thinking_level.upper() != AUTO:
+        request["output_config"] = {"effort": thinking_level.lower()}
+    return request
 
 
 def anthropic_reply(response, model: str) -> Reply:
@@ -114,9 +118,12 @@ def _merge_usage(totals: dict[str, int], counts) -> None:
 class AnthropicProvider:
     """Claude Opus by default; the key comes from settings or the SDK's own credential lookup."""
 
-    def __init__(self, *, model: str, api_key: str = "", client=None):
+    provider_id = "anthropic"
+
+    def __init__(self, *, model: str, api_key: str = "", thinking_level: str = DEFAULT_THINKING_LEVEL, client=None):
         self.model = model or DEFAULT_MODEL
         self.api_key = api_key
+        self.thinking_level = thinking_level
         self._client = client
 
     @property
@@ -135,10 +142,10 @@ class AnthropicProvider:
 
     @property
     def label(self) -> str:
-        return self.model
+        return model_label(self.model, self.thinking_level)
 
     def complete(self, *, system: str, tools: list[ToolSpec], turns: list[Turn], on_text=None) -> Reply:
-        request = anthropic_request(self.model, system, tools, turns)
+        request = anthropic_request(self.model, system, tools, turns, thinking_level=self.thinking_level)
         base_messages = list(request["messages"])
         combined_content = []
         combined_usage: dict[str, int] = {}

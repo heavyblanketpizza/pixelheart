@@ -242,7 +242,6 @@ class RouteMapWindowTests(QtTestCase):
         settings = QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat)
         self.enterContext(patch("meetcute.interior_editor.game_import_settings", return_value=settings))
         self.enterContext(patch("meetcute.game_import.game_import_settings", return_value=settings))
-        self.enterContext(patch("meetcute.story_page.EventsPage.update_scene_preview"))
         self.window = MainWindow(auto_download_icons=False)
 
     def tearDown(self):

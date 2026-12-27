@@ -4,13 +4,15 @@ from __future__ import annotations
 from difflib import get_close_matches
 
 from meetcute_core.catalog import CATEGORY_NAMES
+from meetcute_core.exporting import GIFT_IDS
 from meetcute_core.gift_defaults import SPECIAL_GIFT_IDS, vanilla_gift_tastes
+from meetcute_core.gift_reactions import reaction_lines
 from meetcute_core.validation import DraftValidationError, validate_nested
 
 from ..catalog import catalog_items
 from ..providers import ToolSpec
 from . import ToolError, ToolOutcome
-from .dialogue import check_text
+from .dialogue import REPLY_TYPES, check_text
 
 
 TASTES = ("love", "like", "dislike", "hate")
@@ -21,8 +23,9 @@ _REACTION_SCHEMA = {
         {
             "type": "object",
             "properties": {
-                taste: {"type": ["string", "null"],
-                        "description": f"Custom line said when receiving a {taste} gift (no '/' or '{{{{' tokens; empty string resets to default, null keeps existing)."}
+                taste: {"anyOf": REPLY_TYPES,
+                        "description": f"For {taste} gifts, text edits the first reply. A nonempty list replaces all replies. "
+                                       "An empty string resets to default and null keeps existing replies. Avoid '/' and '{{'."}
                 for taste in ALL_TASTES
             },
             "required": list(ALL_TASTES),
@@ -52,15 +55,17 @@ SEARCH_SPEC = ToolSpec(
 )
 GIFTS_SPEC = ToolSpec(
     "set_gifts",
-    "Replace the character's personal gift taste lists with item ids from search_items: love, like, dislike, hate, "
-    "plus optional neutral overrides and custom spoken gift reactions. Unlisted items inherit Stardew Valley's universal "
+    "Change personal gift tastes or write gift reactions. Use null for every taste list when writing only replies. "
+    "An array replaces that list with item ids from search_items. An empty array clears it. "
+    "Items moved to a new list leave their previous list. Unlisted items inherit Stardew Valley's universal "
     "tastes (for example gems, flowers, artisan goods and cooking are universally liked, artifacts disliked, trash hated); "
     "put an item in neutral to override its universal taste back to neutral. Each list holds up to 40 ids and an item may "
-    "appear in only one list.",
+    "appear in only one list. Stardrop Tea has special behavior and cannot be assigned a taste.",
     {
         "type": "object",
         "properties": {
-            **{taste: {"type": "array", "items": {"type": "string"}, "description": f"Item ids they {taste}."}
+            **{taste: {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+                       "description": f"Item ids they {taste}. Use null to keep existing choices."}
                for taste in TASTES},
             "neutral": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
                         "description": "Optional item ids forced to neutral, overriding universal tastes; null keeps existing overrides."},
@@ -147,12 +152,20 @@ def set_gifts(document, input, context):
     existing = document["character"].get("gifts") if isinstance(document["character"].get("gifts"), dict) else {}
     lists, owner = {}, {}
 
+    def item_key(value):
+        value = value.strip()
+        if value.startswith(("(O)", "id:")):
+            return value[3:]
+        return value
+
     def clean_list(taste, ids):
         if not isinstance(ids, list) or len(ids) > MAX_PER_TASTE or any(not isinstance(item, str) for item in ids):
             raise ToolError(f"The {taste} list must hold up to {MAX_PER_TASTE} item ids.")
         cleaned = []
         for item_id in ids:
-            item_id = item_id.strip()
+            item_id = item_key(item_id)
+            if item_id in SPECIAL_GIFT_IDS:
+                raise ToolError("Stardrop Tea follows its own gift rules. Leave it out of all taste lists.")
             if item_id not in known:
                 closest = closest_names(item_id, items)
                 hint = f" Closest items: {', '.join(closest)}" if closest else " Use search_items to find ids."
@@ -160,18 +173,35 @@ def set_gifts(document, input, context):
             if owner.get(item_id, taste) != taste:
                 raise ToolError(f"'{item_id}' appears in more than one list.")
             owner[item_id] = taste
-            if item_id not in cleaned:
-                cleaned.append(item_id)
+            # The exporter accepts bare numeric IDs, but named objects need
+            # their qualifier so they cannot be mistaken for a display name.
+            stored = item_id if item_id.isdigit() else "(O)" + item_id
+            if stored not in cleaned:
+                cleaned.append(stored)
         return cleaned
 
-    for taste in TASTES:
-        lists[taste] = clean_list(taste, input.get(taste))
-    if input.get("neutral") is not None:
-        lists["neutral"] = clean_list("neutral", input.get("neutral"))
-    elif isinstance(existing.get("neutral"), list) and existing["neutral"]:
-        kept_neutral = [item for item in existing["neutral"] if isinstance(item, str) and item.strip() and item.strip() not in owner]
-        if kept_neutral:
-            lists["neutral"] = kept_neutral
+    for taste in ALL_TASTES:
+        if input.get(taste) is not None:
+            lists[taste] = clean_list(taste, input[taste])
+    retained = [taste for taste in ALL_TASTES if taste not in lists and taste in existing]
+    if retained:
+        names = {}
+        for item in items:
+            name = _name(item).casefold()
+            names[name] = item["id"] if name not in names else None
+
+        def saved_key(value):
+            value = value.strip()
+            if value.startswith("tag:"):
+                return value[4:]
+            if value.startswith(("(O)", "id:")) or value in known:
+                return item_key(value)
+            return GIFT_IDS.get(value.casefold()) or names.get(value.casefold()) or value
+
+        for taste in retained:
+            kept = [item for item in existing[taste] if saved_key(item) not in owner]
+            if kept or taste != "neutral":
+                lists[taste] = kept
 
     raw_reactions = input.get("reactions")
     if raw_reactions is not None:
@@ -181,18 +211,25 @@ def set_gifts(document, input, context):
         if unknown_keys:
             raise ToolError("Unknown reaction keys: " + ", ".join(unknown_keys) + ".")
         merged_reactions = dict(existing.get("reactions")) if isinstance(existing.get("reactions"), dict) else {}
-        for taste, line in raw_reactions.items():
-            if line is None:
+        for taste, value in raw_reactions.items():
+            if value is None:
                 continue
-            if not isinstance(line, str) or len(line) > 2000 or "\x00" in line:
-                raise ToolError(f"Reaction for {taste} must be text of at most 2000 characters.")
-            if "/" in line:
-                raise ToolError(f"Reaction for {taste}: remove '/' (Stardew uses '/' to separate gift tastes).")
-            if line.strip():
-                check_text(line, f"reaction ({taste})")
-                merged_reactions[taste] = line.strip()
-            else:
+            if isinstance(value, str) and not value.strip():
                 merged_reactions.pop(taste, None)
+                continue
+            lines = reaction_lines(value)
+            if not lines:
+                raise ToolError(f"Add at least one {taste} reply or send an empty string to restore the default.")
+            for number, line in enumerate(lines, 1):
+                if not isinstance(line, str) or len(line) > 2000 or "\x00" in line:
+                    raise ToolError(f"Reaction for {taste} must be text of at most 2000 characters.")
+                if "/" in line:
+                    raise ToolError(f"Reaction for {taste}: remove '/' (Stardew uses '/' to separate gift tastes).")
+                check_text(line, f"reaction ({taste}, reply {number})")
+            replies = [line.strip() for line in lines]
+            if isinstance(value, str):
+                replies.extend(reaction_lines(merged_reactions.get(taste, []))[1:])
+            merged_reactions[taste] = replies[0] if len(replies) == 1 else replies
         if merged_reactions:
             lists["reactions"] = merged_reactions
     elif isinstance(existing.get("reactions"), dict) and existing["reactions"]:
@@ -202,7 +239,8 @@ def set_gifts(document, input, context):
         validated = validate_nested("gifts", lists)
     except DraftValidationError as exc:
         raise ToolError("; ".join(exc.errors.values())) from None
-    document["character"]["gifts"] = validated
+    extensions = {key: value for key, value in existing.items() if key not in (*ALL_TASTES, "reactions")}
+    document["character"]["gifts"] = {**extensions, **validated}
     detail = (f"{len(validated['love'])} loved · {len(validated['like'])} liked · "
               f"{len(validated['dislike'])} disliked · {len(validated['hate'])} hated")
     if validated.get("neutral"):
@@ -210,6 +248,11 @@ def set_gifts(document, input, context):
     if validated.get("reactions"):
         detail += f" · {len(validated['reactions'])} reaction{'' if len(validated['reactions']) == 1 else 's'}"
     receipt = {"section": "gifts", "title": "Updated Gifts", "detail": detail}
+    if raw_reactions and all(input.get(taste) is None for taste in ALL_TASTES):
+        edited = [taste for taste, value in raw_reactions.items() if value is not None]
+        if edited:
+            receipt = {"section": "dialogue", "title": "Updated Gift reactions", "gift_taste": edited[0],
+                       "detail": ", ".join(taste.title() for taste in edited)}
     return ToolOutcome(document, receipt, f"Done. {detail}.")
 
 

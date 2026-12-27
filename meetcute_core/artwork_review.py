@@ -7,6 +7,7 @@ Reports contain sanitized PNG pixels and display labels, never source paths.
 from __future__ import annotations
 
 import base64
+import hashlib
 from dataclasses import dataclass
 from html import escape
 import io
@@ -16,7 +17,7 @@ import re
 
 from PIL import Image
 
-from .artwork import ArtworkValidationError, _path, _read_png
+from .artwork import ArtworkValidationError, _path, _read_png, portrait_scale
 
 
 MAX_REVIEW_FRAMES = 512
@@ -41,11 +42,14 @@ class ReviewSheet:
     native: bool
     blank_frames: tuple[int, ...]
     warnings: tuple[str, ...]
+    source_sha256: str = ""
 
     @property
     def display_size(self) -> tuple[int, int]:
         """Game-sized display cells, independent of source resolution."""
-        return (64, 64) if self.kind == "portrait" else (16, 32)
+        if self.kind == "portrait":
+            return 64, 64
+        return (self.frame_width, self.frame_height) if self.native else (16, 32)
 
     def frame_rect(self, index: int) -> tuple[int, int, int, int]:
         if type(index) is not int or not 0 <= index < self.frame_count:
@@ -64,7 +68,7 @@ def _check_kind(kind: str) -> None:
 
 
 def load_review_sheet(
-    path: str | PathLike[str], kind: str, label: str = "Artwork"
+    path: str | PathLike[str], kind: str, label: str = "Artwork", *, cell_size: tuple[int, int] | None = None
 ) -> ReviewSheet:
     """Read one safe PNG snapshot and infer its complete proportional grid.
 
@@ -73,12 +77,19 @@ def load_review_sheet(
     snapshot, so a report cannot accidentally disclose embedded source paths.
     """
     _check_kind(kind)
-    _, decoded = _read_png(_path(path, "artwork"))
+    payload, decoded = _read_png(_path(path, "artwork"))
     try:
         width, height = decoded.size
         columns, minimum_width = (2, 128) if kind == "portrait" else (4, 64)
         frame_width = width // columns
         frame_height = frame_width if kind == "portrait" else frame_width * 2
+        if cell_size is not None:
+            if (kind != "sprite" or len(cell_size) != 2
+                    or any(type(n) is not int or n <= 0 for n in cell_size)
+                    or width % cell_size[0] or height % cell_size[1]):
+                raise ArtworkValidationError("Reference geometry does not match this texture.")
+            frame_width, frame_height = cell_size
+            columns, minimum_width = width // frame_width, width
         if (width < minimum_width or width % columns or not frame_height
                 or height < frame_height or height % frame_height):
             shape = "square" if kind == "portrait" else "twice as tall as they are wide"
@@ -97,11 +108,15 @@ def load_review_sheet(
         notes = []
         if not native:
             dw, dh = (64, 64) if kind == "portrait" else (16, 32)
-            notes.append(
-                f"Source cells are {frame_width}×{frame_height}, not native {dw}×{dh}. "
-                "The review displays game-sized cells with nearest-neighbor scaling; "
-                "the source artwork is unchanged."
-            )
+            detail = f"Source cells are {frame_width}×{frame_height}, not native {dw}×{dh}. "
+            if kind == "portrait":
+                if portrait_scale(width, height):
+                    detail += "Scale Up Unofficial displays the original HD artwork in game."
+                else:
+                    detail += "For HD export, use whole multiples of 64 px per expression and at least six expressions."
+            else:
+                detail += "The review displays game-sized cells with nearest-neighbor scaling. The source artwork is unchanged."
+            notes.append(detail)
         minimum_frames = 6 if kind == "portrait" else 16
         if count < minimum_frames:
             notes.append(
@@ -126,6 +141,7 @@ def load_review_sheet(
             height=height, columns=columns, frame_width=frame_width,
             frame_height=frame_height, frame_count=count, native=native,
             blank_frames=tuple(blanks), warnings=tuple(notes),
+            source_sha256=hashlib.sha256(payload).hexdigest(),
         )
     finally:
         decoded.close()
@@ -331,6 +347,11 @@ function activate(tab){
 }
 function draw(canvas,index){
   const sheet=data[canvas.dataset.sheet], ctx=canvas.getContext('2d');
+  // Keep the CSS layout in logical game units and the drawing buffer in source pixels.
+  if(sheet.kind==='portrait'&&!sheet.native){
+    canvas.width=sheet.frameWidth;canvas.height=sheet.frameHeight;
+    canvas.style.imageRendering='auto';
+  }
   ctx.imageSmoothingEnabled=false;ctx.clearRect(0,0,canvas.width,canvas.height);
   ctx.drawImage(images.get(canvas.dataset.sheet),index%sheet.columns*sheet.frameWidth,
     Math.floor(index/sheet.columns)*sheet.frameHeight,sheet.frameWidth,sheet.frameHeight,0,0,canvas.width,canvas.height);
